@@ -28,6 +28,7 @@ data/*.db-wal
 data/*.db-shm
 data/parquet/
 data/raw/
+data/test_sandboxes/
 logs/
 
 # Environments

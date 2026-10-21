@@ -11,8 +11,13 @@ class CapitalReadinessService:
     """Evaluates readiness flags for Strong Quant and Superhuman AI desks."""
 
     def evaluate_desk(self, desk_name: str) -> Dict[str, Any]:
-        positions = sqlite_store.get_paper_positions(desk=desk_name, limit=500)
-        closed_trades = [p for p in positions if p.get("status") == "CLOSED"]
+        positions = sqlite_store.get_paper_positions(desk=desk_name, execution_mode="LIVE_PAPER", exclude_test=True, limit=500)
+        closed_trades = [
+            p for p in positions
+            if p.get("status") == "CLOSED"
+            and p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
+        ]
         total_trades = len(closed_trades)
 
         unmet = []

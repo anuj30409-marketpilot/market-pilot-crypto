@@ -106,6 +106,7 @@ class PaperPosition:
     risk_loss_usd: float = 0.0
     stop_loss_distance_usd: float = 0.0
     desk: str = "QUANT"  # "QUANT" or "SUPERHUMAN"
+    execution_mode: str = "LIVE_PAPER"  # "LIVE_PAPER" | "TEST_SYNTHETIC" | "BACKTEST_REPLAY"
 
     # Copilot Phase 2 Defensive Execution State
     defense_stress_streak_s: int = 0
@@ -163,6 +164,7 @@ class PaperPosition:
             "risk_loss_usd": self.risk_loss_usd,
             "stop_loss_distance_usd": self.stop_loss_distance_usd,
             "desk": self.desk,
+            "execution_mode": self.execution_mode,
             "defense_stress_streak_s": self.defense_stress_streak_s,
             "defense_tier1_applied": self.defense_tier1_applied,
             "sti_stress_streak_s": self.sti_stress_streak_s,
@@ -220,6 +222,7 @@ class PaperEngine:
                         risk_loss_usd=float(r.get("risk_loss_usd") or 0.0),
                         stop_loss_distance_usd=float(r.get("stop_loss_distance_usd") or 0.0),
                         desk=r.get("desk", "QUANT").upper(),
+                        execution_mode=r.get("execution_mode", "LIVE_PAPER"),
                         defense_stress_streak_s=int(r.get("defense_stress_streak_s") or 0),
                         defense_tier1_applied=bool(r.get("defense_tier1_applied") or False),
                     )
@@ -249,6 +252,7 @@ class PaperEngine:
         stop_loss_distance_usd: float = 0.0,
         desk: str = "QUANT",
         order_type: str = "TAKER",
+        execution_mode: str = "LIVE_PAPER",
     ) -> dict:
         """Open a new paper position with realistic orderbook-walk or passive maker fill."""
         symbol = symbol.upper()
@@ -283,6 +287,7 @@ class PaperEngine:
             risk_loss_usd=risk_loss_usd,
             stop_loss_distance_usd=stop_loss_distance_usd,
             desk=normalize_desk(desk),
+            execution_mode=execution_mode,
         )
 
         async with self._lock:
@@ -352,7 +357,15 @@ class PaperEngine:
         )
         return pos.to_dict()
 
-    def get_positions(self, symbol: Optional[str] = None, status: str = "OPEN", desk: Optional[str] = None, version: Optional[str] = None) -> List[dict]:
+    def get_positions(
+        self,
+        symbol: Optional[str] = None,
+        status: str = "OPEN",
+        desk: Optional[str] = None,
+        version: Optional[str] = None,
+        execution_mode: Optional[str] = "LIVE_PAPER",
+        exclude_test: bool = True,
+    ) -> List[dict]:
         v2_start = 1791268500000  # Oct 6, 2026 06:35:00 UTC
         positions = [
             p.to_dict() for p in self._positions.values()
@@ -360,12 +373,20 @@ class PaperEngine:
             and (symbol is None or p.symbol == symbol.upper())
             and (desk is None or desk.upper() == "ALL" or normalize_desk(p.desk) == normalize_desk(desk))
             and (version is None or version.upper() == "ALL" or (version.upper() == "V2" and p.opened_at_ms >= v2_start) or (version.upper() == "V1" and p.opened_at_ms < v2_start))
+            and (execution_mode is None or execution_mode.upper() == "ALL" or getattr(p, "execution_mode", "LIVE_PAPER") == execution_mode.upper())
+            and (not exclude_test or p.exit_reason not in ("TEST_CLOSE", "TEST_DISPATCH"))
         ]
         return sorted(positions, key=lambda x: x["opened_at_ms"], reverse=True)
 
     def _calc_summary(self, positions_list: List[PaperPosition], capital: float, desk_label: str) -> dict:
-        open_pos = [p for p in positions_list if p.status == "OPEN"]
-        closed_pos = [p for p in positions_list if p.status == "CLOSED"]
+        # Exclude synthetic test positions from production summary calculations
+        sanitized = [
+            p for p in positions_list
+            if getattr(p, "execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            and p.exit_reason not in ("TEST_CLOSE", "TEST_DISPATCH")
+        ]
+        open_pos = [p for p in sanitized if p.status == "OPEN"]
+        closed_pos = [p for p in sanitized if p.status == "CLOSED"]
 
         total_unrealised = sum(p.unrealised_pnl for p in open_pos)
         total_realised = sum(p.realised_pnl or 0.0 for p in closed_pos)

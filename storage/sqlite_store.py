@@ -7,16 +7,57 @@ import json
 import sqlite3
 from pathlib import Path
 from typing import List, Optional
-from config.settings import settings
+from config.settings import settings, DATA_DIR
 from core.contracts import Candle1m, DerivativesState, CandidateRecord
 from core.state_machine import FeedStatus
 
 class SQLiteStore:
     def __init__(self, db_path: Optional[Path] = None):
-        self.db_path = db_path or settings.DB_FILE
+        import os
+        import sys
+
+        # Zero-Trust Test Interceptor: Permanently diverts any test execution away from production DB
+        is_test_runtime = (
+            os.getenv("MARKET_PILOT_ENV") == "test"
+            or "PYTEST_CURRENT_TEST" in os.environ
+            or any("test_" in arg or "scripts/test" in arg for arg in sys.argv[:2])
+        )
+
+        if is_test_runtime and (db_path is None or db_path == settings.DB_FILE):
+            self.is_test_mode = True
+            sandbox_dir = settings.DATA_DIR / "test_sandboxes"
+            sandbox_dir.mkdir(parents=True, exist_ok=True)
+            self.db_path = sandbox_dir / f"test_sandbox_{os.getpid()}.db"
+            import atexit
+            def _cleanup_sandbox():
+                try:
+                    if self.db_path.exists():
+                        self.db_path.unlink()
+                except Exception:
+                    pass
+            atexit.register(_cleanup_sandbox)
+        else:
+            self.is_test_mode = False
+            self.db_path = db_path or settings.DB_FILE
+
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
+        import os
+        import sys
+
+        # Runtime Guard: Physical write lockout preventing test processes from touching production DB
+        is_test_runtime = (
+            os.getenv("MARKET_PILOT_ENV") == "test"
+            or "PYTEST_CURRENT_TEST" in os.environ
+            or any("test_" in arg or "scripts/test" in arg for arg in sys.argv[:2])
+        )
+        if is_test_runtime and self.db_path == settings.DB_FILE:
+            sandbox_dir = settings.DATA_DIR / "test_sandboxes"
+            sandbox_dir.mkdir(parents=True, exist_ok=True)
+            self.db_path = sandbox_dir / f"test_sandbox_{os.getpid()}.db"
+            self._init_db()
+
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL;")
@@ -183,6 +224,7 @@ class SQLiteStore:
             self._add_column_if_missing(conn, "crypto_paper_positions", "risk_loss_usd", "REAL DEFAULT 0.0")
             self._add_column_if_missing(conn, "crypto_paper_positions", "stop_loss_distance_usd", "REAL DEFAULT 0.0")
             self._add_column_if_missing(conn, "crypto_paper_positions", "desk", "TEXT DEFAULT 'QUANT'")
+            self._add_column_if_missing(conn, "crypto_paper_positions", "execution_mode", "TEXT DEFAULT 'LIVE_PAPER'")
 
             # Run migrations for derivatives state (Spot-Perp CVD divergence)
             self._add_column_if_missing(conn, "crypto_derivatives_state", "spot_cvd_1m", "REAL DEFAULT 0.0")
@@ -435,7 +477,8 @@ class SQLiteStore:
                 stop_loss_distance_usd REAL DEFAULT 0.0,
                 desk              TEXT NOT NULL DEFAULT 'QUANT',
                 defense_stress_streak_s INTEGER DEFAULT 0,
-                defense_tier1_applied INTEGER DEFAULT 0
+                defense_tier1_applied INTEGER DEFAULT 0,
+                execution_mode    TEXT NOT NULL DEFAULT 'LIVE_PAPER'
             );
 
             CREATE INDEX IF NOT EXISTS idx_paper_pos_symbol_status
@@ -443,11 +486,15 @@ class SQLiteStore:
 
             CREATE INDEX IF NOT EXISTS idx_paper_pos_desk
             ON crypto_paper_positions (desk, status, opened_at_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_paper_pos_exec_mode
+            ON crypto_paper_positions (execution_mode, desk, status, closed_at_ms DESC);
             """)
 
             # Run migrations for paper positions
             self._add_column_if_missing(conn, "crypto_paper_positions", "defense_stress_streak_s", "INTEGER DEFAULT 0")
             self._add_column_if_missing(conn, "crypto_paper_positions", "defense_tier1_applied", "INTEGER DEFAULT 0")
+            self._add_column_if_missing(conn, "crypto_paper_positions", "execution_mode", "TEXT DEFAULT 'LIVE_PAPER'")
 
             conn.commit()
 
@@ -464,6 +511,7 @@ class SQLiteStore:
         payload.setdefault("desk", "QUANT")
         payload.setdefault("defense_stress_streak_s", 0)
         payload.setdefault("defense_tier1_applied", 0)
+        payload.setdefault("execution_mode", "LIVE_PAPER")
 
         with self._get_connection() as conn:
             conn.execute("""
@@ -476,7 +524,8 @@ class SQLiteStore:
                 opened_at_ms, closed_at_ms, last_funding_at_ms,
                 strategy_id, candidate_id, signal_score, expected_edge_bps,
                 regime, max_hold_ms, risk_loss_usd, stop_loss_distance_usd,
-                desk, defense_stress_streak_s, defense_tier1_applied
+                desk, defense_stress_streak_s, defense_tier1_applied,
+                execution_mode
             ) VALUES (
                 :position_id, :symbol, :direction, :notional_usdt, :leverage,
                 :entry_price, :entry_slippage_bps, :entry_fee_usdt, :margin_usdt,
@@ -486,7 +535,8 @@ class SQLiteStore:
                 :opened_at_ms, :closed_at_ms, :last_funding_at_ms,
                 :strategy_id, :candidate_id, :signal_score, :expected_edge_bps,
                 :regime, :max_hold_ms, :risk_loss_usd, :stop_loss_distance_usd,
-                :desk, :defense_stress_streak_s, :defense_tier1_applied
+                :desk, :defense_stress_streak_s, :defense_tier1_applied,
+                :execution_mode
             )
             ON CONFLICT(position_id) DO UPDATE SET
                 mark_price         = excluded.mark_price,
@@ -505,7 +555,8 @@ class SQLiteStore:
                 last_funding_at_ms = excluded.last_funding_at_ms,
                 desk               = excluded.desk,
                 defense_stress_streak_s = excluded.defense_stress_streak_s,
-                defense_tier1_applied   = excluded.defense_tier1_applied
+                defense_tier1_applied   = excluded.defense_tier1_applied,
+                execution_mode     = excluded.execution_mode
             """, payload)
             conn.commit()
 
@@ -536,11 +587,18 @@ class SQLiteStore:
         status: Optional[str] = None,
         desk: Optional[str] = None,
         version: Optional[str] = None,
+        execution_mode: Optional[str] = "LIVE_PAPER",
+        exclude_test: bool = True,
         limit: int = 100,
     ) -> List[dict]:
         with self._get_connection() as conn:
             clauses = []
             params: list = []
+            if execution_mode and execution_mode.upper() != "ALL":
+                clauses.append("execution_mode = ?")
+                params.append(execution_mode.upper())
+            if exclude_test:
+                clauses.append("(exit_reason IS NULL OR exit_reason NOT IN ('TEST_CLOSE', 'TEST_DISPATCH'))")
             if symbol:
                 clauses.append("symbol = ?")
                 params.append(symbol.upper())

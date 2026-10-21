@@ -48,6 +48,7 @@ class Settings(BaseModel):
     MAX_DEPTH_LEVELS: int = 20             # Keep memory bounded
     
     # Storage settings
+    DATA_DIR: Path = DATA_DIR
     DB_FILE: Path = DB_PATH
     PARQUET_BASE: Path = PARQUET_DIR
 

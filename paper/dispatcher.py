@@ -155,11 +155,19 @@ class PortfolioRiskController:
         if new_net > max_net_allowed:
             return False, f"RISK_REJECT_NET_DIRECTIONAL_EXCEEDED (${new_net:.1f} > ${max_net_allowed:.1f})"
 
-        # 5. Daily Drawdown Circuit Breaker Check (last 24 hours)
+        # 5. Daily Drawdown Circuit Breaker Check (last 24 hours, sanitized)
         one_day_ago_ms = now_ms - (24 * 3600 * 1000)
-        recent_closed = [p for p in closed_positions if (p.get("closed_at_ms") or 0) >= one_day_ago_ms]
+        recent_closed = [
+            p for p in closed_positions
+            if (p.get("closed_at_ms") or 0) >= one_day_ago_ms
+            and p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
+        ]
         realised_24h = sum(p.get("realised_pnl") or 0.0 for p in recent_closed)
-        unrealised_24h = sum(p.get("unrealised_pnl") or 0.0 for p in open_positions)
+        unrealised_24h = sum(
+            p.get("unrealised_pnl") or 0.0 for p in open_positions
+            if p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+        )
         net_24h_pnl = realised_24h + unrealised_24h
 
         max_daily_loss = -(account_equity * (DAILY_DRAWDOWN_LIMIT_PCT / 100.0))
@@ -170,9 +178,15 @@ class PortfolioRiskController:
             logger.critical("PORTFOLIO CIRCUIT BREAKER TRIGGERED: %s", self.circuit_breaker_reason)
             return False, f"RISK_REJECT_CIRCUIT_BREAKER_DAILY_DD ({self.circuit_breaker_reason})"
 
-        # 6. Consecutive Loss Circuit Breaker Check (Amendment 4)
+        # 6. Consecutive Loss Circuit Breaker Check (Sanitized against non-market artifacts)
+        valid_market_closed = [
+            p for p in closed_positions
+            if p.get("closed_at_ms")
+            and p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
+        ]
         sorted_closed = sorted(
-            [p for p in closed_positions if p.get("closed_at_ms")],
+            valid_market_closed,
             key=lambda x: x.get("closed_at_ms", 0),
             reverse=True,
         )
@@ -190,8 +204,14 @@ class PortfolioRiskController:
                 remaining_m = (cooldown_end - now_ms) / 60000.0
                 return False, f"RISK_REJECT_CONSECUTIVE_LOSS_COOLDOWN ({streak_losses} consecutive losses; {remaining_m:.1f}m cooldown remaining)"
 
-        # 7. Differentiated Post-Exit Symbol Cooldown Check
-        recent_sym_closed = [p for p in closed_positions if p.get("symbol") == symbol.upper() and p.get("closed_at_ms")]
+        # 7. Differentiated Post-Exit Symbol Cooldown Check (Sanitized)
+        recent_sym_closed = [
+            p for p in closed_positions
+            if p.get("symbol") == symbol.upper()
+            and p.get("closed_at_ms")
+            and p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
+        ]
         if recent_sym_closed:
             latest = max(recent_sym_closed, key=lambda x: x.get("closed_at_ms", 0))
             last_exit_time = latest.get("closed_at_ms", 0)
@@ -323,8 +343,8 @@ class PaperDispatcher:
         summary = paper_engine.get_summary(desk=desk)
         account_equity = summary["capital_usdt"] + summary["net_pnl"]
         # Query open positions scoped to this desk so OVERMIND and QUANT maintain independent $10,000 books
-        desk_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk=desk)
-        closed_positions = sqlite_store.get_paper_positions(status="CLOSED", desk=desk, limit=50)
+        desk_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk=desk, execution_mode="LIVE_PAPER", exclude_test=True)
+        closed_positions = sqlite_store.get_paper_positions(status="CLOSED", desk=desk, execution_mode="LIVE_PAPER", exclude_test=True, limit=50)
 
         # 2. Get live orderbook
         if symbol not in orderbooks:
