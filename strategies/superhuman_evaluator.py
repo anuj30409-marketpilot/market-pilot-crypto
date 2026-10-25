@@ -58,12 +58,13 @@ def evaluate_superhuman_macro_regime(deriv: DerivativesState, ob: OrderbookSnaps
     elif regime == "TRENDING_DOWN" and cvd_z > -1.60:
         rejections.append("REJECT_CVD_DIRECTION_MISMATCH")
 
-    # Spot-Perp CVD Divergence Guard
+    # Spot-Perp CVD Divergence Guard (Auditor Amendment 1: Conjunctive Gate)
     spot_perp_div = getattr(deriv, "spot_perp_divergence_z", 0.0)
+    spot_z = getattr(deriv, "spot_cvd_zscore", 0.0)
     if spot_perp_div != 0.0:
-        if cvd_z >= 0 and spot_perp_div <= -1.20:
+        if cvd_z >= 0 and spot_perp_div <= -1.20 and spot_z <= 0.50:
             rejections.append("REJECT_LEVERAGE_DRIVEN_PUMP")
-        elif cvd_z < 0 and spot_perp_div >= 1.20:
+        elif cvd_z < 0 and spot_perp_div >= 1.20 and spot_z >= -0.50:
             rejections.append("REJECT_SPOT_ACCUMULATION_SQUEEZE")
 
     # Edge calculation: 1.6σ CVD yields ~13.6 bps gross edge; friction is ~10-11 bps
@@ -96,6 +97,17 @@ def evaluate_superhuman_macro_regime(deriv: DerivativesState, ob: OrderbookSnaps
         f"Accepted: Superhuman Macro Regime Impulse {direction} (cvd_z={cvd_z:+.2f})"
         if not rejections else f"Rejected: {', '.join(rejections)}"
     )
+    if not rejections:
+        shadow_notes = []
+        if direction == "LONG" and spot_perp_div <= -1.00 and spot_z <= 0.50:
+            shadow_notes.append(f"SHADOW_TRAP_100(D={spot_perp_div:+.2f})")
+        elif direction == "SHORT" and spot_perp_div >= 1.00 and spot_z >= -0.50:
+            shadow_notes.append(f"SHADOW_SQUEEZE_100(D={spot_perp_div:+.2f})")
+        spot_5m = getattr(deriv, "spot_perp_divergence_5m_z", 0.0)
+        if spot_5m != 0.0:
+            shadow_notes.append(f"D_5m={spot_5m:+.2f}")
+        if shadow_notes:
+            decision_reason += f" [{' '.join(shadow_notes)}]"
 
     return CandidateRecord(
         candidate_id=cand_id,
@@ -367,13 +379,14 @@ def evaluate_superhuman_swing(deriv: DerivativesState, ob: OrderbookSnapshot, tr
             rejections.append("REJECT_CVD_DIRECTION_MISMATCH")
             direction = None
 
-        # 5b. Spot-Perp CVD Divergence Guard
+        # 5b. Spot-Perp CVD Divergence Guard (Auditor Amendment 1: Conjunctive Gate)
         spot_perp_div = getattr(deriv, "spot_perp_divergence_z", 0.0)
+        spot_z = getattr(deriv, "spot_cvd_zscore", 0.0)
         if spot_perp_div != 0.0 and direction is not None:
-            if direction == "LONG" and spot_perp_div <= -1.20:
+            if direction == "LONG" and spot_perp_div <= -1.20 and spot_z <= 0.50:
                 rejections.append("REJECT_LEVERAGE_DRIVEN_PUMP")
                 direction = None
-            elif direction == "SHORT" and spot_perp_div >= 1.20:
+            elif direction == "SHORT" and spot_perp_div >= 1.20 and spot_z >= -0.50:
                 rejections.append("REJECT_SPOT_ACCUMULATION_SQUEEZE")
                 direction = None
 
@@ -396,6 +409,16 @@ def evaluate_superhuman_swing(deriv: DerivativesState, ob: OrderbookSnapshot, tr
             f"SH4 15m {direction} swing pullback: ADX={adx_val:.1f}, ATR_15m={atr_15m_bps:.1f}bps, CVD_z={cvd_z:+.2f}, "
             f"net_edge={expected_net_edge_bps:.1f} bps, book_imb={ob.imbalance_5:+.2f}"
         )
+        shadow_notes = []
+        if direction == "LONG" and spot_perp_div <= -1.00 and spot_z <= 0.50:
+            shadow_notes.append(f"SHADOW_TRAP_100(D={spot_perp_div:+.2f})")
+        elif direction == "SHORT" and spot_perp_div >= 1.00 and spot_z >= -0.50:
+            shadow_notes.append(f"SHADOW_SQUEEZE_100(D={spot_perp_div:+.2f})")
+        spot_5m = getattr(deriv, "spot_perp_divergence_5m_z", 0.0)
+        if spot_5m != 0.0:
+            shadow_notes.append(f"D_5m={spot_5m:+.2f}")
+        if shadow_notes:
+            decision_reason += f" [{' '.join(shadow_notes)}]"
         hypothetical_entry = ob.best_ask if direction == "LONG" else ob.best_bid
     else:
         decision_reason = f"Rejected: {', '.join(rejections)}"

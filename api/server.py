@@ -270,15 +270,34 @@ def get_regime(symbol: str = Query("BTCUSDT")):
     if upper in derivatives_engine.trackers:
         state = derivatives_engine.trackers[upper].get_state()
         if state:
+            from core.macro_calendar import is_macro_volatility_window
+            in_macro, macro_event = is_macro_volatility_window(state.state_time_ms)
             return {
                 "symbol": upper,
                 "regime": state.regime,
                 "funding_zscore": state.funding_zscore_7d,
                 "cvd_zscore": state.cvd_notional_usd_zscore,
+                "spot_cvd_zscore": state.spot_cvd_zscore,
+                "spot_perp_divergence_z": state.spot_perp_divergence_z,
+                "spot_perp_divergence_5m_z": state.spot_perp_divergence_5m_z,
+                "in_macro_volatility_window": in_macro,
+                "active_macro_event": macro_event,
                 "liquidation_intensity": state.liquidation_intensity,
                 "timestamp_ms": state.state_time_ms,
             }
     return {"symbol": upper, "regime": "RANGE", "status": "WARMING_UP"}
+
+
+@app.get("/macro-calendar")
+def get_macro_calendar():
+    """Returns active macro window status and upcoming scheduled high-kurtosis events."""
+    from core.macro_calendar import is_macro_volatility_window, get_upcoming_macro_events
+    in_window, event_name = is_macro_volatility_window()
+    return {
+        "in_macro_volatility_window": in_window,
+        "active_event": event_name,
+        "upcoming_events": get_upcoming_macro_events(limit=5),
+    }
 
 
 # ── ML Meta-Model Governance & Retraining Endpoints ─────────────────────────

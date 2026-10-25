@@ -209,15 +209,44 @@ class SymbolDerivativesTracker:
             return (self.spot_cvd_notional_usd_1m - mean) / std
         return 0.0
 
-    def compute_spot_perp_divergence_z(self) -> float:
+    def compute_spot_perp_divergence_z(self, now_ms: Optional[int] = None) -> float:
         """Computes Spot CVD z-score minus Perp CVD z-score.
 
         Positive (> +1.0) = Spot whale accumulation / absorbing perp shorts.
         Negative (< -1.0) = Leverage-driven perp pump unsupported by spot (retail trap).
+        Fail-safe (Amendment 4): If spot candle is > 120s stale, defaults to 0.0 neutral.
         """
+        now = now_ms or now_utc_ms()
+        if self.last_spot_candle_time_ms > 0 and (now - self.last_spot_candle_time_ms) > 120_000:
+            return 0.0
         if len(self.recent_spot_cvds) < 10 or len(self.recent_cvd_notionals) < 10:
             return 0.0
         return self.compute_spot_cvd_zscore() - self.compute_cvd_zscore()
+
+    def compute_spot_perp_divergence_5m_z(self, now_ms: Optional[int] = None) -> float:
+        """Computes fast 5-minute Spot CVD z-score minus 5-minute Perp CVD z-score.
+
+        Used for shadow telemetry fast-impulse tracking (Amendment 3).
+        Fail-safe (Amendment 4): If spot candle is > 120s stale, defaults to 0.0 neutral.
+        """
+        now = now_ms or now_utc_ms()
+        if self.last_spot_candle_time_ms > 0 and (now - self.last_spot_candle_time_ms) > 120_000:
+            return 0.0
+        if len(self.recent_spot_cvds) < 15 or len(self.recent_cvd_notionals) < 15:
+            return 0.0
+        spot_5m = [sum(self.recent_spot_cvds[i-5:i]) for i in range(5, len(self.recent_spot_cvds) + 1)]
+        perp_5m = [sum(self.recent_cvd_notionals[i-5:i]) for i in range(5, len(self.recent_cvd_notionals) + 1)]
+        if len(spot_5m) < 5 or len(perp_5m) < 5:
+            return 0.0
+        mean_s = sum(spot_5m) / len(spot_5m)
+        var_s = sum((x - mean_s) ** 2 for x in spot_5m) / len(spot_5m)
+        std_s = var_s ** 0.5
+        mean_p = sum(perp_5m) / len(perp_5m)
+        var_p = sum((x - mean_p) ** 2 for x in perp_5m) / len(perp_5m)
+        std_p = var_p ** 0.5
+        z_s = (spot_5m[-1] - mean_s) / (std_s + 1e-9) if std_s > 1e-9 else 0.0
+        z_p = (perp_5m[-1] - mean_p) / (std_p + 1e-9) if std_p > 1e-9 else 0.0
+        return float(z_s - z_p)
 
     def compute_liquidation_intensity(self) -> float:
         if self.liquidation_notional_60s <= 0.0:
@@ -241,7 +270,8 @@ class SymbolDerivativesTracker:
         funding_z = self.compute_funding_zscore()
         cvd_z = self.compute_cvd_zscore()
         spot_z = self.compute_spot_cvd_zscore()
-        spot_perp_div = self.compute_spot_perp_divergence_z()
+        spot_perp_div = self.compute_spot_perp_divergence_z(now_ms)
+        spot_perp_div_5m = self.compute_spot_perp_divergence_5m_z(now_ms)
         liq_intensity = self.compute_liquidation_intensity()
         
         oi_usd = self.open_interest * self.mark_price
@@ -292,6 +322,7 @@ class SymbolDerivativesTracker:
             spot_cvd_1m=self.spot_cvd_1m,
             spot_cvd_zscore=spot_z,
             spot_perp_divergence_z=spot_perp_div,
+            spot_perp_divergence_5m_z=spot_perp_div_5m,
             taker_buy_ratio_1m=self.taker_buy_ratio_1m,
             liquidation_notional_60s=self.liquidation_notional_60s,
             liquidation_intensity=liq_intensity,

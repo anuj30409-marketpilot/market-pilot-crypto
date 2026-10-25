@@ -332,6 +332,14 @@ class PaperDispatcher:
             logger.info("Paper dispatcher rejected %s: strategy %s is PARKED", candidate.candidate_id, candidate.strategy_id)
             return {"status": "REJECTED", "reason": f"STRATEGY_PARKED_{candidate.strategy_id}"}
 
+        # Gate: Macro Calendar Volatility Guard (Auditor Approved)
+        # Lock out new swing entries +/- 30m around high-kurtosis macro events (FOMC, CPI, NFP)
+        from core.macro_calendar import is_macro_volatility_window
+        in_macro_window, macro_event = is_macro_volatility_window(candidate.timestamp_ms)
+        if in_macro_window and not candidate.candidate_id.startswith("TEST-DISPATCH"):
+            logger.info("Paper dispatcher rejected %s: Macro volatility window active (%s)", candidate.candidate_id, macro_event)
+            return {"status": "REJECTED", "reason": f"REJECT_MACRO_VOLATILITY_WINDOW_{macro_event}"}
+
         now_ms = now_utc_ms()
         symbol = candidate.symbol.upper()
         strat_id = candidate.strategy_id

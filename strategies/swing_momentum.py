@@ -306,13 +306,15 @@ def evaluate_swing_momentum(
             rejection_codes.append("REJECT_LOW_VOLATILITY_CHOP")
             direction = None
 
-        # 5d. Spot-Perp CVD Divergence Guard
+        # 5d. Spot-Perp CVD Divergence Guard (Auditor Amendment 1: Conjunctive Gate)
         spot_perp_div = getattr(deriv, "spot_perp_divergence_z", 0.0)
+        spot_z = getattr(deriv, "spot_cvd_zscore", 0.0)
         if direction is not None and spot_perp_div != 0.0:
-            if direction == "LONG" and spot_perp_div <= -1.20:
+            # Conjunctive check: Only reject if Spot flow is neutral/opposing
+            if direction == "LONG" and spot_perp_div <= -1.20 and spot_z <= 0.50:
                 rejection_codes.append("REJECT_LEVERAGE_DRIVEN_PUMP")
                 direction = None
-            elif direction == "SHORT" and spot_perp_div >= 1.20:
+            elif direction == "SHORT" and spot_perp_div >= 1.20 and spot_z >= -0.50:
                 rejection_codes.append("REJECT_SPOT_ACCUMULATION_SQUEEZE")
                 direction = None
 
@@ -342,6 +344,17 @@ def evaluate_swing_momentum(
             f"ADX_15m={adx_val:.1f}, ATR_15m={atr_15m_bps:.1f}bps, CVD_z={cvd_z:+.2f}, "
             f"net_edge={expected_net_edge_bps:.1f} bps"
         )
+        # Shadow telemetry for tighter +/- 1.00 threshold & 5m impulse (Amendment 3)
+        shadow_notes = []
+        if direction == "LONG" and spot_perp_div <= -1.00 and spot_z <= 0.50:
+            shadow_notes.append(f"SHADOW_TRAP_100(D={spot_perp_div:+.2f})")
+        elif direction == "SHORT" and spot_perp_div >= 1.00 and spot_z >= -0.50:
+            shadow_notes.append(f"SHADOW_SQUEEZE_100(D={spot_perp_div:+.2f})")
+        spot_5m = getattr(deriv, "spot_perp_divergence_5m_z", 0.0)
+        if spot_5m != 0.0:
+            shadow_notes.append(f"D_5m={spot_5m:+.2f}")
+        if shadow_notes:
+            decision_reason += f" [{' '.join(shadow_notes)}]"
     else:
         hypothetical_entry = ob.mid_price
         decision_reason = f"Rejected: {', '.join(rejection_codes)}"

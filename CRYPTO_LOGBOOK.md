@@ -552,4 +552,24 @@
   - `test_crypto_copilot.py`: 6/6 PASSED (100%).
 - **Deployment Status:** DEPLOYED TO ORACLE VM 2 (Commit 2d58a03, PID 210217). All 4 synthetic TEST_CLOSE trades purged (count=0). Both Quant and Overmind risk states verified HEALTHY (allowed=True, reason=ACCEPT). Strategy Freeze Protocol ($N \ge 100$) in active effect.
 
+### 2026-10-25: Phase 4 Institutional Spot Microstructure & Macro Volatility Guard (Approved by User & Audited by `independent_quant_auditor`)
+- **Problem & Context:**
+  1. Performance audit of post-release live trading (Oct 21–25, ~90h) revealed 56.52% win rate (13W / 10L, +$171.81 net PnL, 1.88 PF), but clustered into streaks (5W -> 7L -> 5W).
+  2. The 7-loss streak occurred during tight consolidation (Oct 22–23) due to retail leverage traps (perpetual futures buying without spot cash confirmation).
+  3. User requested implementation of Option B (Spot CVD & Microstructure Expansion) and deployed `independent_quant_auditor` to review.
+- **Auditor Determination & 4 Mandatory Amendments:**
+  1. *Amendment 1 (Conjunctive Spot Gate):* Solved unconstrained divergence flaw where heavy institutional rallies (both venues buying) were falsely rejected. Only rejects LONG if Spot is neutral/selling ($Z_{\text{spot}} \le 0.50\sigma$) AND $D_{\text{flow}} \le -1.20\sigma$. Only rejects SHORT if Spot is neutral/buying ($Z_{\text{spot}} \ge -0.50\sigma$) AND $D_{\text{flow}} \ge +1.20\sigma$.
+  2. *Amendment 2 (Zero-Overhead Processing):* Omitted raw `@aggtrade` stream to protect VM 2 (1 vCPU, 1 GB RAM, 600 MB limit) from 2,500 JSON msgs/sec and OOM crash. Uses existing `@kline_1m` stream which ticks every 1–2s intra-minute (< 1 MB RAM overhead).
+  3. *Amendment 3 (FM-5 Strategy Freeze Compliance):* Kept active production gate at $\pm 1.20\sigma$; shadow-logs the tighter $\pm 1.00\sigma$ threshold and 5m impulse metrics in `decision_reason` to preserve $N \ge 100$ sample progression.
+  4. *Amendment 4 (Fail-Safe Freshness & REST Fallback):* Added 120s freshness timeout in `compute_spot_perp_divergence_z()` defaulting to 0.0 neutral on stale feed; added Spot kline polling to `collectors/kline_rest_fallback.py` every 30s.
+  5. *Macro Calendar Volatility Guard (`core/macro_calendar.py`):* Lightweight offline UTC schedule enforcing +/- 30m entry lockout around high-kurtosis macro events (FOMC, CPI, NFP) wired into `paper/dispatcher.py`.
+  6. *API & Telemetry (`api/server.py`):* Exposed `spot_cvd_zscore`, `spot_perp_divergence_z`, `spot_perp_divergence_5m_z`, and active macro window status on `/regime`, added `/macro-calendar` endpoint.
+- **Verification Suites:**
+  - `test_spot_divergence_engine.py`: 4/4 PASSED (100%, hermetic /tmp database).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `test_os_foundation.py`: 6/6 PASSED (100%).
+  - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
+- **Deployment Status:** LOCAL VERIFICATION COMPLETE. Ready for deployment per INV-OPS-001 upon explicit user instruction.
+
+
 

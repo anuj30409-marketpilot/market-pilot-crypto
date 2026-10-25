@@ -1,4 +1,4 @@
-﻿"""REST 1m-kline fallback poller for the crypto desk.
+"""REST 1m-kline fallback poller for the crypto desk.
 
 WHY THIS EXISTS (2026-09-30 incident):
 The Binance USD-M Futures combined WebSocket on Oracle VM2 began delivering
@@ -32,6 +32,7 @@ KLINE_LIMIT = 3
 class KlineRestFallback:
     def __init__(self):
         self.symbols = [s.upper() for s in settings.SYMBOLS_FUTURES]
+        self.spot_symbols = [s.upper() for s in settings.SYMBOLS_SPOT]
 
     async def _fetch(self, symbol: str):
         url = f"{settings.BINANCE_FUTURES_REST}/fapi/v1/klines"
@@ -44,6 +45,19 @@ class KlineRestFallback:
                 logger.warning(f"REST klines {symbol} HTTP {resp.status_code}")
         except Exception as e:
             logger.warning(f"REST klines {symbol} failed: {e}")
+        return []
+
+    async def _fetch_spot(self, symbol: str):
+        url = f"{settings.BINANCE_SPOT_REST}/api/v3/klines"
+        params = {"symbol": symbol, "interval": "1m", "limit": KLINE_LIMIT}
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(url, params=params)
+                if resp.status_code == 200:
+                    return resp.json()
+                logger.warning(f"REST spot klines {symbol} HTTP {resp.status_code}")
+        except Exception as e:
+            logger.warning(f"REST spot klines {symbol} failed: {e}")
         return []
 
     async def _poll_once(self):
@@ -83,6 +97,43 @@ class KlineRestFallback:
                     continue
                 sqlite_store.upsert_candle(candle)
                 derivatives_engine.handle_candle_update(candle, "NORMAL")
+
+        # Spot klines poll (Amendment 4: fail-safe freshness for Spot CVD)
+        for symbol in self.spot_symbols:
+            s_bars = await self._fetch_spot(symbol)
+            if not s_bars:
+                continue
+            tracker = derivatives_engine.trackers.get(symbol)
+            last_spot_open = tracker.last_spot_candle_time_ms if tracker else 0
+            for b in s_bars:
+                try:
+                    open_time = int(b[0])
+                    close_time = int(b[6])
+                    if open_time < last_spot_open:
+                        continue
+                    candle = Candle1m(
+                        symbol=symbol,
+                        market_type="SPOT",
+                        open_time_ms=open_time,
+                        close_time_ms=close_time,
+                        open=float(b[1]),
+                        high=float(b[2]),
+                        low=float(b[3]),
+                        close=float(b[4]),
+                        volume=float(b[5]),
+                        quote_volume=float(b[7]),
+                        trades_count=int(b[8]),
+                        taker_buy_base_volume=float(b[9]),
+                        taker_buy_quote_volume=float(b[10]),
+                        event_time_ms=close_time,
+                        received_at_ms=now_ms,
+                        is_closed=(close_time < now_ms),
+                    )
+                except Exception as e:
+                    logger.warning(f"Bad spot kline row {symbol}: {e}")
+                    continue
+                sqlite_store.upsert_candle(candle)
+                derivatives_engine.handle_spot_candle_update(candle)
 
     async def run(self):
         logger.info(
