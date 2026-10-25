@@ -569,7 +569,7 @@
   - `test_quant_invariants.py`: 6/6 PASSED (100%).
   - `test_os_foundation.py`: 6/6 PASSED (100%).
   - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
-- **Deployment Status:** LOCAL VERIFICATION COMPLETE. Ready for deployment per INV-OPS-001 upon explicit user instruction.
+- **Deployment Status:** DEPLOYED TO ORACLE VM 2 (Commit 3d74d99, PID 240952). All verification suites passed cleanly on VM 2. Both Spot & Futures feeds active, /macro-calendar operational, open positions intact (ETH SHORT +$10.09, BTC SHORT -$2.05). Strategy Freeze Protocol (FM-5) in active effect.
 
 
 
