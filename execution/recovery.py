@@ -52,6 +52,24 @@ class UnknownOrderRecord:
         self.fill_price: Optional[float] = None
         self.resolution_notes: str = ""
 
+    def to_dict(self) -> dict:
+        return {
+            "client_order_id": self.client_order_id,
+            "symbol": self.symbol,
+            "side": self.side,
+            "quantity": self.quantity,
+            "price": self.price,
+            "strategy_id": self.strategy_id,
+            "attempted_at_ms": self.attempted_at_ms,
+            "state": self.state.value if isinstance(self.state, OrderRecoveryState) else str(self.state),
+            "attempts": self.attempts,
+            "last_query_ms": self.last_query_ms,
+            "exchange_order_id": self.exchange_order_id,
+            "fill_price": self.fill_price,
+            "resolution_notes": self.resolution_notes,
+            "updated_at_ms": now_utc_ms(),
+        }
+
 
 class OrderRecoveryEngine:
     """Manages unknown-state orders and enforces recovery invariants."""
@@ -59,6 +77,40 @@ class OrderRecoveryEngine:
     def __init__(self):
         self.pending_orders: Dict[str, UnknownOrderRecord] = {}
         self.quarantined_count = 0
+        self._hydrate_from_db()
+
+    def _persist(self, record: UnknownOrderRecord):
+        try:
+            from storage.sqlite_store import sqlite_store
+            sqlite_store.upsert_recovery_order(record.to_dict())
+        except Exception as e:
+            logger.error("Failed to persist recovery record %s: %s", record.client_order_id, e)
+
+    def _hydrate_from_db(self):
+        try:
+            from storage.sqlite_store import sqlite_store
+            unresolved = sqlite_store.get_unresolved_recovery_orders()
+            for r in unresolved:
+                rec = UnknownOrderRecord(
+                    client_order_id=r["client_order_id"],
+                    symbol=r["symbol"],
+                    side=r["side"],
+                    quantity=float(r["quantity"]),
+                    price=float(r["price"]),
+                    strategy_id=r["strategy_id"],
+                    attempted_at_ms=int(r["attempted_at_ms"]),
+                )
+                rec.state = OrderRecoveryState(r["state"])
+                rec.attempts = int(r.get("attempts", 0))
+                rec.last_query_ms = int(r.get("last_query_ms", 0))
+                rec.exchange_order_id = r.get("exchange_order_id")
+                rec.fill_price = float(r["fill_price"]) if r.get("fill_price") is not None else None
+                rec.resolution_notes = r.get("resolution_notes", "")
+                self.pending_orders[rec.client_order_id] = rec
+            if unresolved:
+                logger.info("Hydrated %d unresolved recovery orders from SQLite ledger.", len(unresolved))
+        except Exception as e:
+            logger.debug("Recovery db hydration notice: %s", e)
 
     def register_unknown_order(
         self,
@@ -79,6 +131,7 @@ class OrderRecoveryEngine:
             attempted_at_ms=now_utc_ms(),
         )
         self.pending_orders[client_order_id] = record
+        self._persist(record)
         logger.warning(
             "REGISTERED UNKNOWN ORDER: %s (%s %s qty=%.4f @ $%.2f) on %s",
             client_order_id, symbol, side, quantity, price, strategy_id
@@ -96,11 +149,13 @@ class OrderRecoveryEngine:
             return OrderRecoveryState.RESOLVED_NOT_PLACED
 
         record.state = OrderRecoveryState.QUERYING_EXCHANGE
+        self._persist(record)
         backoffs = [1.0, 2.0, 4.0]
 
         for attempt, delay in enumerate(backoffs, start=1):
             record.attempts = attempt
             record.last_query_ms = now_utc_ms()
+            self._persist(record)
             await asyncio.sleep(delay)
 
             try:
@@ -113,6 +168,7 @@ class OrderRecoveryEngine:
                         record.state = OrderRecoveryState.RESOLVED_FILLED
                         record.fill_price = float(result.get("avg_fill_price", record.price))
                         record.resolution_notes = f"Order was filled on exchange at {record.fill_price}"
+                        self._persist(record)
                         logger.info("RECOVERY SUCCESS: %s was FILLED", client_order_id)
                         return record.state
 
@@ -124,12 +180,14 @@ class OrderRecoveryEngine:
                             record.resolution_notes = "Order was OPEN, cancelled by recovery engine"
                         else:
                             record.resolution_notes = "Order was OPEN on exchange"
+                        self._persist(record)
                         logger.info("RECOVERY SUCCESS: %s was OPEN (handled)", client_order_id)
                         return record.state
 
                     elif status in ["CANCELLED", "REJECTED", "EXPIRED"]:
                         record.state = OrderRecoveryState.RESOLVED_NOT_PLACED
                         record.resolution_notes = f"Order was {status} on exchange"
+                        self._persist(record)
                         logger.info("RECOVERY SUCCESS: %s was %s", client_order_id, status)
                         return record.state
 
@@ -137,6 +195,7 @@ class OrderRecoveryEngine:
                     # None returned means not found on exchange
                     record.state = OrderRecoveryState.RESOLVED_NOT_PLACED
                     record.resolution_notes = "Not found on exchange after query"
+                    self._persist(record)
                     logger.info("RECOVERY: %s was not found on exchange", client_order_id)
                     return record.state
 
@@ -147,6 +206,7 @@ class OrderRecoveryEngine:
         record.state = OrderRecoveryState.QUARANTINED_CRITICAL
         record.resolution_notes = "Exchange unreachable after 3 attempts. Manual review required."
         self.quarantined_count += 1
+        self._persist(record)
         logger.critical(
             "CRITICAL ORDER RECOVERY FAILURE: %s QUARANTINED! Level 3 Kill Switch triggered.",
             client_order_id

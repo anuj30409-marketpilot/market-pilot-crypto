@@ -130,6 +130,26 @@ class SQLiteStore:
             CREATE INDEX IF NOT EXISTS idx_crypto_deriv_state_time 
             ON crypto_derivatives_state (symbol, state_time_ms DESC);
 
+            CREATE TABLE IF NOT EXISTS crypto_order_recovery_ledger (
+                client_order_id TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                quantity REAL NOT NULL,
+                price REAL NOT NULL,
+                strategy_id TEXT NOT NULL,
+                attempted_at_ms INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                attempts INTEGER DEFAULT 0,
+                last_query_ms INTEGER DEFAULT 0,
+                exchange_order_id TEXT,
+                fill_price REAL,
+                resolution_notes TEXT,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_crypto_order_recovery_state
+            ON crypto_order_recovery_ledger (state, attempted_at_ms DESC);
+
             CREATE TABLE IF NOT EXISTS crypto_candidate_ledger (
                 candidate_id TEXT PRIMARY KEY,
                 timestamp_ms INTEGER NOT NULL,
@@ -215,6 +235,7 @@ class SQLiteStore:
             self._add_column_if_missing(conn, "crypto_candidate_ledger", "execution_venue", "TEXT DEFAULT 'DELTA_INDIA'")
 
             # Run migrations for paper positions
+            self._add_column_if_missing(conn, "crypto_paper_positions", "qty_base", "REAL DEFAULT 0.0")
             self._add_column_if_missing(conn, "crypto_paper_positions", "strategy_id", "TEXT DEFAULT 'STRAT_UNKNOWN'")
             self._add_column_if_missing(conn, "crypto_paper_positions", "candidate_id", "TEXT DEFAULT ''")
             self._add_column_if_missing(conn, "crypto_paper_positions", "signal_score", "REAL DEFAULT 0.0")
@@ -481,7 +502,8 @@ class SQLiteStore:
                 desk              TEXT NOT NULL DEFAULT 'QUANT',
                 defense_stress_streak_s INTEGER DEFAULT 0,
                 defense_tier1_applied INTEGER DEFAULT 0,
-                execution_mode    TEXT NOT NULL DEFAULT 'LIVE_PAPER'
+                execution_mode    TEXT NOT NULL DEFAULT 'LIVE_PAPER',
+                qty_base          REAL DEFAULT 0.0
             );
 
             CREATE INDEX IF NOT EXISTS idx_paper_pos_symbol_status
@@ -498,6 +520,7 @@ class SQLiteStore:
             self._add_column_if_missing(conn, "crypto_paper_positions", "defense_stress_streak_s", "INTEGER DEFAULT 0")
             self._add_column_if_missing(conn, "crypto_paper_positions", "defense_tier1_applied", "INTEGER DEFAULT 0")
             self._add_column_if_missing(conn, "crypto_paper_positions", "execution_mode", "TEXT DEFAULT 'LIVE_PAPER'")
+            self._add_column_if_missing(conn, "crypto_paper_positions", "qty_base", "REAL DEFAULT 0.0")
 
             conn.commit()
 
@@ -515,6 +538,10 @@ class SQLiteStore:
         payload.setdefault("defense_stress_streak_s", 0)
         payload.setdefault("defense_tier1_applied", 0)
         payload.setdefault("execution_mode", "LIVE_PAPER")
+        if "qty_base" not in payload or payload["qty_base"] is None:
+            ep = float(payload.get("entry_price") or 0.0)
+            n_usd = float(payload.get("notional_usdt") or 0.0)
+            payload["qty_base"] = (n_usd / ep) if ep > 0 else 0.0
 
         with self._get_connection() as conn:
             conn.execute("""
@@ -528,7 +555,7 @@ class SQLiteStore:
                 strategy_id, candidate_id, signal_score, expected_edge_bps,
                 regime, max_hold_ms, risk_loss_usd, stop_loss_distance_usd,
                 desk, defense_stress_streak_s, defense_tier1_applied,
-                execution_mode
+                execution_mode, qty_base
             ) VALUES (
                 :position_id, :symbol, :direction, :notional_usdt, :leverage,
                 :entry_price, :entry_slippage_bps, :entry_fee_usdt, :margin_usdt,
@@ -539,7 +566,7 @@ class SQLiteStore:
                 :strategy_id, :candidate_id, :signal_score, :expected_edge_bps,
                 :regime, :max_hold_ms, :risk_loss_usd, :stop_loss_distance_usd,
                 :desk, :defense_stress_streak_s, :defense_tier1_applied,
-                :execution_mode
+                :execution_mode, :qty_base
             )
             ON CONFLICT(position_id) DO UPDATE SET
                 mark_price         = excluded.mark_price,
@@ -559,7 +586,8 @@ class SQLiteStore:
                 desk               = excluded.desk,
                 defense_stress_streak_s = excluded.defense_stress_streak_s,
                 defense_tier1_applied   = excluded.defense_tier1_applied,
-                execution_mode     = excluded.execution_mode
+                execution_mode     = excluded.execution_mode,
+                qty_base           = excluded.qty_base
             """, payload)
             conn.commit()
 
@@ -626,6 +654,40 @@ class SQLiteStore:
                 f"ORDER BY opened_at_ms DESC LIMIT ?",
                 params,
             )
+            return [dict(r) for r in cur.fetchall()]
+
+    def upsert_recovery_order(self, data: dict):
+        """Persists or updates an in-flight unknown order in the recovery ledger."""
+        with self._get_connection() as conn:
+            conn.execute("""
+            INSERT INTO crypto_order_recovery_ledger (
+                client_order_id, symbol, side, quantity, price, strategy_id,
+                attempted_at_ms, state, attempts, last_query_ms,
+                exchange_order_id, fill_price, resolution_notes, updated_at_ms
+            ) VALUES (
+                :client_order_id, :symbol, :side, :quantity, :price, :strategy_id,
+                :attempted_at_ms, :state, :attempts, :last_query_ms,
+                :exchange_order_id, :fill_price, :resolution_notes, :updated_at_ms
+            )
+            ON CONFLICT(client_order_id) DO UPDATE SET
+                state = excluded.state,
+                attempts = excluded.attempts,
+                last_query_ms = excluded.last_query_ms,
+                exchange_order_id = excluded.exchange_order_id,
+                fill_price = excluded.fill_price,
+                resolution_notes = excluded.resolution_notes,
+                updated_at_ms = excluded.updated_at_ms;
+            """, data)
+            conn.commit()
+
+    def get_unresolved_recovery_orders(self) -> List[dict]:
+        """Returns all orders currently in UNKNOWN_PENDING or QUERYING_EXCHANGE states."""
+        with self._get_connection() as conn:
+            cur = conn.execute("""
+            SELECT * FROM crypto_order_recovery_ledger
+            WHERE state IN ('UNKNOWN_PENDING', 'QUERYING_EXCHANGE')
+            ORDER BY attempted_at_ms ASC;
+            """)
             return [dict(r) for r in cur.fetchall()]
 
 

@@ -127,11 +127,17 @@ class PaperPosition:
     def is_liquidated(self) -> bool:
         return self.equity() < self.notional_usdt * MAINTENANCE_MARGIN_RATIO
 
+    @property
+    def qty_base(self) -> float:
+        """Signed or unsigned base token quantity (e.g. 0.05 BTC)."""
+        return (self.notional_usdt / self.entry_price) if self.entry_price > 0 else 0.0
+
     def to_dict(self) -> dict:
         return {
             "position_id": self.position_id,
             "symbol": self.symbol,
             "direction": self.direction,
+            "qty_base": self.qty_base,
             "notional_usdt": self.notional_usdt,
             "leverage": self.leverage,
             "entry_price": self.entry_price,

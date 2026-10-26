@@ -595,6 +595,39 @@
   - `test_os_foundation.py`: 6/6 PASSED (100%).
 - **Deployment Status:** LOCAL VERIFICATION COMPLETE. Ready for deployment per INV-OPS-001 upon explicit user instruction.
 
+### 2026-10-26: Institutional Crypto Broker Abstraction Layer & Execution Recovery Hardening (Audited & Shipped)
+- **Context & Motivation:**
+  1. User inquired: "can we create live broker for crypto to ready for real trade in future?".
+  2. Architecture recommendation was independently reviewed and conditionally approved by `Principal Crypto Systems Auditor` with 7 mandatory prerequisites.
+  3. User explicitly approved implementation of Phase 1.
+- **Architectural Implementation:**
+  1. *Unified Broker Contract (`execution/broker_base.py`):*
+     - Created `BaseCryptoBroker` ABC defining primitives (`open_order`, `close_position`, `cancel_order`, `get_open_orders`, `get_positions`, `get_balance`, `get_rate_limit_health`).
+     - Added typed dataclasses: `OrderRequest`, `OrderExecutionResult`, `BrokerPosition`, `BrokerBalance`.
+     - Standardized deterministic client order ID generator (`MPC_{desk}_{strat}_{sym}_{ts}_{salt}`).
+  2. *PaperBroker Concrete Implementation (`execution/paper_broker.py`):*
+     - Wrapped `PaperEngine` under `BaseCryptoBroker` contract.
+     - Added base contract quantity tracking (`qty_base`) across all positions and orders.
+  3. *Broker Factory & Dual-Key Safety Lockout (`execution/factory.py`):*
+     - Default broker is strictly `PaperBroker`.
+     - Enforces dual-key environment lockout: live mode requires `CRYPTO_EXECUTION_MODE=LIVE_PILOT` AND `ALLOW_LIVE_CRYPTO_EXECUTION=true`.
+     - Integrates `core/readiness.py` gate evaluation: falls back to `PaperBroker` if 16 statistical promotion gates are not met.
+  4. *Auditor Amendment 1: Persistent Order Recovery Ledger (`storage/sqlite_store.py` & `execution/recovery.py`):*
+     - Created SQLite table `crypto_order_recovery_ledger` with WAL mode.
+     - `OrderRecoveryEngine` persists in-flight unknown orders to SQLite on registration and query progression.
+     - Hydrates unresolved orders upon process/systemd restart, eliminating in-memory state loss.
+  5. *Auditor Amendment 2: Base-Quantity Reconciliation Calibration (`reconciliation/engine.py`):*
+     - Calibrated `reconcile_positions` to prioritize signed base contract quantities (`qty_base`), preventing floating notional drift false alarms caused by normal mark price fluctuations.
+  6. *Dispatcher Integration (`paper/dispatcher.py`):*
+     - Refactored `dispatch_candidate` to route orders through `get_crypto_broker()`.
+- **Verification Suites:**
+  - `test_crypto_broker_layer.py`: 5/5 PASSED (100%).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
+  - `test_phase5_control.py`: 3/3 PASSED (100%).
+  - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
+- **Deployment Status:** LOCAL VERIFICATION COMPLETE. Zero live execution enabled (`INV-CRYPTO-001` honoured). Ready for deployment per INV-OPS-001 upon explicit user instruction.
+
 
 
 

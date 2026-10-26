@@ -12,6 +12,7 @@ from core.clock import now_utc_ms
 from core.contracts import CandidateRecord
 from collectors.orderbook import BoundedOrderbook
 from paper.paper_engine import paper_engine, PAPER_CAPITAL_USDT, DEFAULT_LEVERAGE, normalize_desk
+from execution import get_crypto_broker, OrderRequest
 from storage.sqlite_store import sqlite_store
 
 logger = logging.getLogger("paper_dispatcher")
@@ -432,14 +433,19 @@ class PaperDispatcher:
         }
         order_type = "MAKER" if strat_id in MAKER_STRATEGIES else "TAKER"
 
-        exec_result = await paper_engine.open_position(
+        broker = get_crypto_broker()
+        client_order_id = broker.generate_client_order_id(desk, strat_id, symbol)
+        order_req = OrderRequest(
+            client_order_id=client_order_id,
             symbol=symbol,
-            direction=direction,
+            side=direction,
+            order_type=order_type,
             notional_usdt=notional_usdt,
             leverage=DEFAULT_LEVERAGE,
             stop_loss_price=sl_price,
             take_profit_price=tp_price,
-            orderbooks=orderbooks,
+            post_only=(order_type == "MAKER"),
+            desk=desk,
             strategy_id=strat_id,
             candidate_id=candidate.candidate_id,
             signal_score=candidate.signal_score,
@@ -448,13 +454,27 @@ class PaperDispatcher:
             max_hold_ms=max_hold_ms,
             risk_loss_usd=risk_loss_usd,
             stop_loss_distance_usd=sl_distance_usd,
-            desk=desk,
-            order_type=order_type,
+            execution_mode="LIVE_PAPER",
         )
 
-        if "error" in exec_result:
-            logger.error("Paper execution error for %s: %s", candidate.candidate_id, exec_result["error"])
-            return {"status": "FAILED", "reason": exec_result["error"]}
+        res = await broker.open_order(order_req, orderbooks=orderbooks)
+
+        if not res.is_success or res.error:
+            err_msg = res.error or f"Order status {res.status}"
+            logger.error("Broker execution error for %s: %s", candidate.candidate_id, err_msg)
+            return {"status": "FAILED", "reason": err_msg}
+
+        exec_result = res.raw_response or {
+            "position_id": res.position_id,
+            "symbol": res.symbol,
+            "direction": res.side,
+            "entry_price": res.avg_fill_price,
+            "entry_slippage_bps": res.slippage_bps,
+            "entry_fee_usdt": res.fee_usdt,
+            "notional_usdt": notional_usdt,
+            "leverage": DEFAULT_LEVERAGE,
+            "qty_base": res.executed_qty_base,
+        }
 
         # Update candidate hypothetical and actual entry
         candidate.hypothetical_entry = mid_price

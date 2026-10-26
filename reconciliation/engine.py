@@ -91,21 +91,37 @@ class ReconciliationEngine:
                 found_discrepancies.append(disc)
                 logger.critical("RECONCILIATION ERROR: %s direction mismatch (Internal: %s, Exch: %s)!", sym, int_dir, exch_dir)
 
-            # Size variance check
-            int_size = float(int_pos.get("notional_usdt", 0.0))
-            exch_size = float(exch_pos.get("notional_usdt", 0.0))
-            if int_size > 0:
-                var_pct = abs(exch_size - int_size) / int_size
+            # Size variance check (Auditor Amendment 2: prioritize qty_base contracts over floating notional)
+            int_qty = float(int_pos.get("qty_base") or 0.0)
+            exch_qty = float(exch_pos.get("qty_base") or exch_pos.get("quantity") or 0.0)
+
+            if int_qty > 0 and exch_qty > 0:
+                var_pct = abs(exch_qty - int_qty) / int_qty
                 if var_pct > self.size_tolerance_pct:
                     disc = DiscrepancyReport(
                         symbol=sym,
                         discrepancy_type="SIZE_VARIANCE_EXCEEDED",
-                        internal_value=int_size,
-                        exchange_value=exch_size,
+                        internal_value=int_qty,
+                        exchange_value=exch_qty,
                         severity="HIGH"
                     )
                     found_discrepancies.append(disc)
-                    logger.warning("RECONCILIATION WARNING: %s size variance %.2f%% ($%.1f vs $%.1f)", sym, var_pct * 100, int_size, exch_size)
+                    logger.warning("RECONCILIATION WARNING: %s base contract size variance %.2f%% (%.4f vs %.4f qty)", sym, var_pct * 100, int_qty, exch_qty)
+            else:
+                int_size = float(int_pos.get("notional_usdt", 0.0))
+                exch_size = float(exch_pos.get("notional_usdt", 0.0))
+                if int_size > 0:
+                    var_pct = abs(exch_size - int_size) / int_size
+                    if var_pct > self.size_tolerance_pct:
+                        disc = DiscrepancyReport(
+                            symbol=sym,
+                            discrepancy_type="SIZE_VARIANCE_EXCEEDED",
+                            internal_value=int_size,
+                            exchange_value=exch_size,
+                            severity="HIGH"
+                        )
+                        found_discrepancies.append(disc)
+                        logger.warning("RECONCILIATION WARNING: %s size variance %.2f%% ($%.1f vs $%.1f)", sym, var_pct * 100, int_size, exch_size)
 
         # 2. Check for phantom positions on exchange not in internal store
         for sym, exch_pos in exchange_by_sym.items():
