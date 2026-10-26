@@ -37,6 +37,10 @@ async def run_services():
     from execution.parity import parity_engine
     parity_task = asyncio.create_task(parity_engine.run_delta_poller(interval_seconds=3.0))
 
+    # 4c. Start Autonomous Position Reconciliation Loop (audits broker vs local ledger every 15s)
+    from reconciliation.engine import reconciliation_engine
+    recon_task = asyncio.create_task(reconciliation_engine.run_reconciliation_loop(interval_seconds=15.0))
+
     # 5. Continuous Alpha Strategy Evaluator (evaluates S1, S2, S3 every 60s)
     evaluator_task = asyncio.create_task(strategy_evaluator.run_loop())
 
@@ -67,6 +71,7 @@ async def run_services():
         server_task,
         oi_task,
         parity_task,
+        recon_task,
         paper_mark_task,
         paper_funding_task,
         evaluator_task,

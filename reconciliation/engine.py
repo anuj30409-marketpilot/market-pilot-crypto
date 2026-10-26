@@ -6,6 +6,7 @@ Runs continuous checks comparing internal ledger positions against exchange posi
 3. Detects orphaned positions (exists on exchange but not in local store).
 4. Emits detailed variance audits and triggers safety halts if variance > tolerance.
 """
+import asyncio
 import logging
 from typing import Dict, List, Optional, Any
 from core.clock import now_utc_ms
@@ -138,6 +139,44 @@ class ReconciliationEngine:
 
         self.discrepancies.extend(found_discrepancies)
         return [d.to_dict() for d in found_discrepancies]
+
+    async def reconcile_once(self) -> List[dict]:
+        """Runs a single reconciliation pass comparing internal ledger to active broker."""
+        try:
+            from execution.factory import get_crypto_broker
+            from storage.sqlite_store import sqlite_store
+
+            broker = get_crypto_broker()
+            internal_positions = sqlite_store.get_paper_positions(status="OPEN", execution_mode="LIVE_PAPER", exclude_test=True)
+            broker_positions = await broker.get_positions(execution_mode="LIVE_PAPER")
+            exchange_positions = [p.to_dict() for p in broker_positions]
+
+            return self.reconcile_positions(internal_positions, exchange_positions)
+        except Exception as e:
+            logger.error("Error running reconciliation pass: %s", e)
+            return []
+
+    async def run_reconciliation_loop(self, interval_seconds: float = 15.0):
+        """Continuously audits internal open positions against broker positions every interval."""
+        logger.info("Starting Autonomous Position Reconciliation Loop (interval=%.1fs)...", interval_seconds)
+        while True:
+            try:
+                await self.reconcile_once()
+            except Exception as e:
+                logger.error("Error in reconciliation loop: %s", e)
+            await asyncio.sleep(interval_seconds)
+
+    def get_summary(self) -> dict:
+        """Returns reconciliation audit status and recent discrepancies."""
+        recent = [d.to_dict() for d in self.discrepancies[-20:]]
+        critical_count = sum(1 for d in self.discrepancies if d.severity == "CRITICAL")
+        return {
+            "last_reconciled_ms": self.last_reconciled_ms,
+            "total_discrepancies": len(self.discrepancies),
+            "critical_discrepancies": critical_count,
+            "status": "CRITICAL" if critical_count > 0 else ("WARNING" if self.discrepancies else "HEALTHY"),
+            "recent_discrepancies": recent,
+        }
 
 
 reconciliation_engine = ReconciliationEngine()

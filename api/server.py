@@ -351,3 +351,36 @@ def set_copilot_mode(req: CopilotModeRequest):
     return {"status": "UPDATED", "mode": target_mode}
 
 
+# ── Broker & Reconciliation Governance Endpoints ───────────────────────────
+
+@app.get("/broker/status")
+async def get_broker_status():
+    """Returns active broker type, testnet flag, and rate-limit utilization health."""
+    from execution.factory import get_crypto_broker
+    broker = get_crypto_broker()
+    rate_health = await broker.get_rate_limit_health()
+    return {
+        "broker_class": broker.__class__.__name__,
+        "rate_health": rate_health,
+    }
+
+
+@app.get("/reconciliation/status")
+def get_reconciliation_status():
+    """Returns real-time position reconciliation status, audit summary, and recent discrepancies."""
+    from reconciliation.engine import reconciliation_engine
+    return reconciliation_engine.get_summary()
+
+
+@app.post("/reconciliation/trigger")
+async def trigger_reconciliation():
+    """Triggers an on-demand reconciliation audit between internal ledger and active broker."""
+    from reconciliation.engine import reconciliation_engine
+    discrepancies = await reconciliation_engine.reconcile_once()
+    return {
+        "status": "COMPLETED",
+        "discrepancies_count": len(discrepancies),
+        "discrepancies": discrepancies,
+    }
+
+

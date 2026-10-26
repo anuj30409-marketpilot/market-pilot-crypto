@@ -656,6 +656,31 @@
   - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
 - **Deployment Status:** LOCAL VERIFICATION COMPLETE. Testnet-ready (zero capital risk). Ready for deployment per INV-OPS-001 upon explicit user instruction.
 
+### 2026-10-26 (Part 3): Continuous Position Reconciliation Background Supervisor & API Telemetry (Shipped)
+- **Context & Motivation:**
+  1. Wired the continuous 15-second `ReconciliationEngine` background loop into `main.py` asyncio supervisor.
+  2. Exposed `/broker/status`, `/reconciliation/status`, and `/reconciliation/trigger` in `api/server.py` for live monitoring and manual audit triggering.
+- **Architectural Implementation:**
+  1. *Continuous Background Supervisor (`main.py`):*
+     - Added `recon_task = asyncio.create_task(reconciliation_engine.run_reconciliation_loop(interval_seconds=15.0))` to `run_services()`.
+     - Automatically compares active broker positions against SQLite internal positions every 15s.
+  2. *Reconciliation Engine Loops (`reconciliation/engine.py`):*
+     - Added `reconcile_once()` and `run_reconciliation_loop()`.
+     - Added `get_summary()` returning health status (`HEALTHY`, `WARNING`, `CRITICAL`), total discrepancy counter, and recent discrepancy telemetry.
+  3. *API Governance Endpoints (`api/server.py`):*
+     - `GET /broker/status`: Returns active broker class name and rate-limit consumption telemetry.
+     - `GET /reconciliation/status`: Returns current reconciliation audit health and recent discrepancies.
+     - `POST /reconciliation/trigger`: Manually triggers an on-demand audit cycle.
+- **Verification Suites:**
+  - FastAPI TestClient: `/broker/status` (200 OK), `/reconciliation/status` (200 OK), `/reconciliation/trigger` (200 OK).
+  - `test_binance_broker.py`: 5/5 PASSED (100%).
+  - `test_crypto_broker_layer.py`: 5/5 PASSED (100%).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
+  - `test_phase5_control.py`: 3/3 PASSED (100%).
+  - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
+- **Deployment Status:** LOCAL VERIFICATION COMPLETE. Ready for deployment to VM 2 per INV-OPS-001 upon explicit user instruction.
+
 
 
 
