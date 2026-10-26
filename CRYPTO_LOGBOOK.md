@@ -571,5 +571,30 @@
   - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
 - **Deployment Status:** DEPLOYED TO ORACLE VM 2 (Commit 3d74d99, PID 240952). All verification suites passed cleanly on VM 2. Both Spot & Futures feeds active, /macro-calendar operational, open positions intact (ETH SHORT +$10.09, BTC SHORT -$2.05). Strategy Freeze Protocol (FM-5) in active effect.
 
+### 2026-10-26: Cross-Desk Directional Symbol Mutex (Option B — Audited & Shipped)
+- **Problem & Context:**
+  1. User reported that after the last release, win rate was maintained but "profit are less and losses are high".
+  2. Forensic telemetry audit of the 10 trades since Oct 25 release confirmed:
+     - Average Win was +$17.66 (+46.0 bps avg) while Average Loss was -$23.66 (-61.6 bps avg), resulting in Payoff Ratio 0.75:1 and -$29.98 net PnL.
+     - Root cause was 201 bps BTC range compression where trades couldn't reach +160 to +200 bps full TP runners. Ratchet armor locked +24 to +84 bps gains (+88.30 saved), capping win size.
+     - Single largest loss was Parallel Twin Execution: QUANT + OVERMIND simultaneous BTC LONG stop-out costing -$51.77 (43.8% of all recent losses).
+  3. Option C (tightening SL to 45 bps) was strictly rejected by `independent_quant_auditor` for violating Invariant 2 and FM-5. Option B was approved with 2 amendments.
+- **Architectural Implementation:**
+  1. *Amendment 1 (Strictly Directional & Same-Symbol Mutex in `paper/dispatcher.py`):*
+     - If another desk holds an open position with identical symbol AND identical direction, candidate is rejected with `REJECT_CROSS_DESK_DUPLICATE_DIRECTION`.
+     - Cross-symbol (BTC LONG + ETH LONG) and market-neutral (BTC LONG + BTC SHORT) across desks remain allowed.
+  2. *Amendment 2 (Strict Per-Desk Capital & Risk Isolation):*
+     - Desk equity, margin utilization, notional limits, and daily drawdown circuit breakers remain strictly scoped to `desk=desk`.
+  3. *FM-5 Compliance:*
+     - Strategy indicators, Donchian periods, SL/TP distances, and ratchet tiers remain 100% frozen.
+- **Verification Suites:**
+  - `test_cross_desk_mutex.py`: 3/3 PASSED (100%, hermetic /tmp database).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `test_spot_divergence_engine.py`: 4/4 PASSED (100%).
+  - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
+  - `test_os_foundation.py`: 6/6 PASSED (100%).
+- **Deployment Status:** LOCAL VERIFICATION COMPLETE. Ready for deployment per INV-OPS-001 upon explicit user instruction.
+
+
 
 

@@ -373,7 +373,23 @@ class PaperDispatcher:
 
         direction = self.infer_direction(candidate)
 
-        # 4. Check Portfolio-level Risk Limits (Isolated Per-Desk Check)
+        # 4a. Cross-Desk Directional Symbol Mutex (Auditor Approved: Option B & Amendment 1)
+        # Prevents QUANT and OVERMIND from opening the exact same side on the exact same asset simultaneously
+        # (e.g. if QUANT holds BTC LONG, OVERMIND cannot also BTC LONG, eliminating duplicate twin stop-outs)
+        all_firm_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk="ALL", execution_mode="LIVE_PAPER", exclude_test=True)
+        for pos in all_firm_open_positions:
+            pos_desk = normalize_desk(pos.get("desk", "QUANT"))
+            if pos_desk != desk and pos.get("symbol") == symbol and pos.get("direction") == direction:
+                logger.info(
+                    "Paper dispatcher rejected %s: Cross-desk duplicate direction on %s %s already held by %s desk",
+                    candidate.candidate_id, symbol, direction, pos_desk
+                )
+                return {
+                    "status": "REJECTED",
+                    "reason": f"REJECT_CROSS_DESK_DUPLICATE_DIRECTION ({symbol} {direction} already held by {pos_desk} desk)"
+                }
+
+        # 4b. Check Portfolio-level Risk Limits (Isolated Per-Desk Check - Amendment 2)
         allowed, risk_reason = self.risk_controller.check_portfolio_limits(
             symbol=symbol,
             direction=direction,
