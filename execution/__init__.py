@@ -11,12 +11,14 @@ from execution.broker_base import (
     OrderStatus,
 )
 from execution.paper_broker import PaperBroker, paper_broker
+from execution.binance_broker import BinanceFuturesBroker
 from execution.factory import get_crypto_broker
 
 __all__ = [
     "BaseCryptoBroker",
     "PaperBroker",
     "paper_broker",
+    "BinanceFuturesBroker",
     "get_crypto_broker",
     "OrderRequest",
     "OrderExecutionResult",

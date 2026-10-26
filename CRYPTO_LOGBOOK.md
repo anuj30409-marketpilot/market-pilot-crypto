@@ -628,6 +628,34 @@
   - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
 - **Deployment Status:** LOCAL VERIFICATION COMPLETE. Zero live execution enabled (`INV-CRYPTO-001` honoured). Ready for deployment per INV-OPS-001 upon explicit user instruction.
 
+### 2026-10-26 (Part 2): Binance Futures Broker Testnet/Sandbox Adapter Implementation (Audited & Shipped)
+- **Context & Motivation:**
+  1. Following Phase 1 completion, user selected the recommended next step: Option 1 (Build `BinanceFuturesBroker` on Testnet Sandbox).
+  2. Implements institutional-grade live venue adapter targeting Binance USD(M) Futures API with default Testnet safety gating.
+- **Architectural Implementation:**
+  1. *BinanceFuturesBroker Adapter (`execution/binance_broker.py`):*
+     - Inherits `BaseCryptoBroker` ABC and exports via `execution/__init__.py`.
+     - Defaults safely to Binance Futures Testnet (`https://testnet.binancefuture.com`) unless `BINANCE_FUTURES_TESTNET=false` is explicitly set.
+     - Implements HMAC-SHA256 authenticated query signing with `recvWindow=5000` and timestamp drift compensation.
+  2. *Auditor Amendment 3: Server-Side Resting Stop-Loss Protection:*
+     - Automatically submits exchange-native resting `STOP_MARKET` (`reduceOnly=true`, `closePosition=true`) order upon position fill to protect capital against network or VM dropouts.
+  3. *Auditor Amendment 1: In-Flight Timeout Recovery Integration:*
+     - On HTTP 408/500 or network timeout during order dispatch, immediately registers the in-flight order with `order_recovery_engine.register_unknown_order()` to persist into SQLite `crypto_order_recovery_ledger`, eliminating blind resubmissions and double-fills.
+  4. *Token-Bucket Rate Limiter Tracking:*
+     - Parses `x-mbx-used-weight-1m` HTTP response headers.
+     - Triggers automatic 500ms throttling if weight consumption exceeds 80% (1,920 / 2,400 weight).
+  5. *Base Contract Quantity & Precision:*
+     - Enforces symbol-specific lot step sizes (`0.001` BTC/ETH) and tick sizes (`0.10` BTC, `0.01` ETH).
+     - Standardizes `qty_base` contract tracking on positions.
+- **Verification Suites:**
+  - `test_binance_broker.py`: 5/5 PASSED (100%).
+  - `test_crypto_broker_layer.py`: 5/5 PASSED (100%).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
+  - `test_phase5_control.py`: 3/3 PASSED (100%).
+  - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
+- **Deployment Status:** LOCAL VERIFICATION COMPLETE. Testnet-ready (zero capital risk). Ready for deployment per INV-OPS-001 upon explicit user instruction.
+
 
 
 
