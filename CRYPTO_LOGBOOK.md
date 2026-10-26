@@ -681,6 +681,37 @@
   - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
 - **Deployment Status:** DEPLOYED TO ORACLE VM 2 (Commit b4d12d8, PID 252304). Service active (running), memory 291.4M / 600.0M. All 5 test suites passed 100% on VM 2. Endpoints /broker/status and /reconciliation/status operational and HEALTHY (total_discrepancies=0). Strategy Freeze Protocol (FM-5) and Paper Invariant (INV-CRYPTO-001) in active effect.
 
+### 2026-10-26 (Part 4): Binance Futures WebSocket User Data Stream & Microstructure Concurrency Hardening (Approved & Implemented)
+- **Context & Audit Determination:**
+  1. Independent Architectural Review by Principal Risk Auditor (`crypto_expert_reviewer`) issued **AMENDED APPROVAL**:
+     - Approved prioritizing Horizon 2 (WebSocket User Data Stream) over Horizon 3 (Delta India) to eliminate 15s REST polling latency and rate-limit drain.
+     - Mandated 4 critical microstructure amendments to address concurrency hazards, `listenKey` expiration, reconnect drops, and REST-versus-WebSocket race conditions.
+  2. Parallel Horizon 4 Baseline Audit:
+     - Evaluated `core/readiness.py` across 439 closed paper trades on Oracle VM 2 (Quant: 236 trades, Superhuman: 203 trades).
+     - Confirmed both desks have achieved sample size maturity ($N \ge 120$). Confirmed real capital remains strictly locked (`$0.00` / `LOCKED`) per `INV-CRYPTO-001` while statistical expectancy matures.
+- **Architectural Implementation:**
+  1. *Binance User Data Stream Engine (`execution/binance_ws_user.py`):*
+     - *Auditor Amendment 1 (25-Minute Proactive Keep-Alive):* Runs background loop issuing `PUT /fapi/v1/listenKey` every 25m. On HTTP 400 / code `-1125`, dynamically generates a fresh key via `POST` and hot-reconnects.
+     - *Auditor Amendment 2 (Snapshot-on-Reconnect Gate):* On every WebSocket connect/reconnect, immediately invokes registered snapshot callbacks (`reconcile_once`) to audit open orders and positions, eliminating telemetry drop windows.
+     - *Auditor Amendment 3 (In-Flight Fill Staging Buffer):* Staged buffer resolves race conditions where `ORDER_TRADE_UPDATE` arrives before the REST `POST /fapi/v1/order` returns. Enforces monotonic status progression (`NEW` -> `PARTIALLY_FILLED` -> `FILLED`).
+     - *Auditor Amendment 4 (Desk Demultiplexing):* Inspects client order prefix to demultiplex events cleanly between `QUANT` (`MPC_QUANT_*`) and `OVERMIND` (`MPC_OVERMIND_*`) per `INV-CRYPTO-010`.
+     - *Silent Freeze Watchdog (`FM-4`):* Monitors 60s frame silence to detect and recycle frozen sockets.
+  2. *Broker Integration (`execution/binance_broker.py`):*
+     - Accepts optional `user_data_stream`.
+     - Added `attach_user_data_stream()` wiring the Snapshot-on-Reconnect gate.
+     - `open_order()` absorbs pre-staged fills from the in-flight buffer.
+     - `get_rate_limit_health()` includes WebSocket stream observability telemetry.
+- **Verification Suites:**
+  - `test_binance_ws_user.py`: 5/5 PASSED (100%).
+  - `test_binance_broker.py`: 5/5 PASSED (100%).
+  - `test_crypto_broker_layer.py`: 5/5 PASSED (100%).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
+  - `test_phase5_control.py`: 3/3 PASSED (100%).
+  - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
+- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 2 upon explicit user instruction (INV-OPS-001).
+
+
 
 
 

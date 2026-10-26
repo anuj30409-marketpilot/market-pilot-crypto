@@ -56,6 +56,7 @@ class BinanceFuturesBroker(BaseCryptoBroker):
         api_secret: Optional[str] = None,
         testnet: Optional[bool] = None,
         client: Optional[httpx.AsyncClient] = None,
+        user_data_stream: Optional[Any] = None,
     ):
         self.api_key = api_key or os.getenv("BINANCE_API_KEY", "")
         self.api_secret = api_secret or os.getenv("BINANCE_API_SECRET", "")
@@ -68,6 +69,7 @@ class BinanceFuturesBroker(BaseCryptoBroker):
 
         self.base_url = TESTNET_REST_URL if self.testnet else PRODUCTION_REST_URL
         self._client = client
+        self.user_data_stream = user_data_stream
 
         # Rate Limiting & Weight Tracking
         self.used_weight_1m = 0
@@ -77,12 +79,33 @@ class BinanceFuturesBroker(BaseCryptoBroker):
         # Resting Stop Loss Orders registry: position_id -> exchange_order_id
         self._resting_stop_orders: Dict[str, str] = {}
 
+        if self.user_data_stream:
+            self.attach_user_data_stream(self.user_data_stream)
+
         logger.info(
-            "Initialized BinanceFuturesBroker (Venue: %s, BaseURL: %s, AuthConfigured: %s)",
+            "Initialized BinanceFuturesBroker (Venue: %s, BaseURL: %s, AuthConfigured: %s, StreamAttached: %s)",
             "TESTNET" if self.testnet else "PRODUCTION",
             self.base_url,
             bool(self.api_key and self.api_secret),
+            bool(self.user_data_stream),
         )
+
+    def attach_user_data_stream(self, stream: Any) -> None:
+        """Attaches WebSocket User Data Stream and wires Snapshot-on-Reconnect gate."""
+        self.user_data_stream = stream
+        if hasattr(stream, "register_reconnect_snapshot_callback"):
+            stream.register_reconnect_snapshot_callback(self._on_stream_reconnect_snapshot)
+        logger.info("Attached BinanceUserDataStream to BinanceFuturesBroker.")
+
+    async def _on_stream_reconnect_snapshot(self) -> None:
+        """Mandatory Snapshot-on-Reconnect Gate: Audits open orders and positions on reconnect (Amendment 2)."""
+        logger.info("Executing Snapshot-on-Reconnect audit pass on Binance Futures...")
+        try:
+            positions = await self.get_positions()
+            from reconciliation.engine import reconciliation_engine
+            reconciliation_engine.reconcile_once(external_positions=positions)
+        except Exception as e:
+            logger.error("Error executing Snapshot-on-Reconnect pass: %s", e)
 
     # ── Authentication & Network Layer ───────────────────────────────────────
 
@@ -258,6 +281,19 @@ class BinanceFuturesBroker(BaseCryptoBroker):
         exch_status = data.get("status", "NEW").upper()
         avg_price = float(data.get("avgPrice") or data.get("price") or 0.0)
         executed_qty = float(data.get("executedQty") or formatted_qty)
+
+        # Auditor Amendment 3: Absorb early WebSocket fill from In-Flight Staging Buffer
+        if self.user_data_stream and hasattr(self.user_data_stream, "has_in_flight_fill"):
+            if await self.user_data_stream.has_in_flight_fill(client_order_id):
+                staged = await self.user_data_stream.consume_in_flight_fill(client_order_id)
+                if staged:
+                    if staged.get("avg_price", 0.0) > 0.0:
+                        avg_price = staged["avg_price"]
+                    if staged.get("cumulative_filled_qty", 0.0) > 0.0:
+                        executed_qty = staged["cumulative_filled_qty"]
+                    staged_status = staged.get("order_status", "").upper()
+                    if staged_status in ("FILLED", "PARTIALLY_FILLED", "CANCELED"):
+                        exch_status = staged_status
 
         result_status = OrderStatus.FILLED if exch_status in ("FILLED", "NEW") else exch_status
 
@@ -486,10 +522,10 @@ class BinanceFuturesBroker(BaseCryptoBroker):
         )
 
     async def get_rate_limit_health(self) -> Dict[str, Any]:
-        """Returns Binance API weight utilization status."""
+        """Returns Binance API weight utilization status and WebSocket stream telemetry."""
         used_pct = round((self.used_weight_1m / self.max_weight_1m) * 100.0, 2)
         status = "CRITICAL" if used_pct >= 85.0 else ("WARNING" if used_pct >= 70.0 else "NORMAL")
-        return {
+        res: Dict[str, Any] = {
             "venue": "BINANCE_FUTURES",
             "testnet": self.testnet,
             "status": status,
@@ -498,3 +534,6 @@ class BinanceFuturesBroker(BaseCryptoBroker):
             "used_weight_pct": used_pct,
             "last_updated_ms": self.last_weight_update_ms,
         }
+        if self.user_data_stream and hasattr(self.user_data_stream, "get_stream_health"):
+            res["user_stream"] = self.user_data_stream.get_stream_health()
+        return res
