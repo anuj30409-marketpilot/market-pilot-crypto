@@ -679,7 +679,7 @@
   - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
   - `test_phase5_control.py`: 3/3 PASSED (100%).
   - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
-- **Deployment Status:** LOCAL VERIFICATION COMPLETE. Ready for deployment to VM 2 per INV-OPS-001 upon explicit user instruction.
+- **Deployment Status:** DEPLOYED TO ORACLE VM 2 (Commit b4d12d8, PID 252304). Service active (running), memory 291.4M / 600.0M. All 5 test suites passed 100% on VM 2. Endpoints /broker/status and /reconciliation/status operational and HEALTHY (total_discrepancies=0). Strategy Freeze Protocol (FM-5) and Paper Invariant (INV-CRYPTO-001) in active effect.
 
 
 
