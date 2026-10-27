@@ -1009,6 +1009,35 @@
   - **Strategy SH3:** 346 evaluated (48 active under v2.0). Carter squeeze compression active in $0\%$ during post-deployment chop. Filtered 10 leverage traps lacking spot backing (mean spot divergence $z = -2.17\sigma$).
 - **Deployment Status:** COMMITTED & DEPLOYED TO VM 2. Script active on Oracle VM 2 with telemetry export to `data/shadow_discovery_summary.json`.
 
+### 2026-10-27 (Part 8): 3-Page Code-Split Crypto Frontend Architecture & Live Broker Gateway Console (Audited, Shipped & Deployed)
+- **Context & Motivation:**
+  1. Operator identified architectural gap: while real Delta Exchange India broker integration, 15-second continuous reconciliation, and parity verification existed on the backend, the frontend had no dedicated production page or tab.
+  2. Performance mandate: Code-split crypto navigation into 3 independent pages loaded via `React.lazy()` to prevent canvas and DOM rendering contention between TradingView Lightweight Charts, L2 orderbooks, and paper/broker trading monitoring.
+  3. Design requirement: Institutional Light Theme console adhering to `light.css` design system.
+  4. Principal Systems Auditor (`crypto_expert_reviewer`, subagent `1b05953f-d6af-4732-82de-af3b03ae10c2`) issued **APPROVAL WITH 6 MANDATORY AMENDMENTS**. User gave explicit approval ("approved").
+- **Architectural Implementation Details:**
+  1. *3-Page Code-Split Routing (`frontend-v3/src/app/router.tsx`):*
+     - `/v3/crypto` $\implies$ `CryptoMarketPage.tsx`: Real-time L2 orderbooks, CVD flow, 1m candle charts (TradingView Lightweight Charts), and signal candidate ledger (`CryptoCandidateLedger`).
+     - `/v3/crypto/paper` $\implies$ `CryptoPaperPage.tsx`: Dedicated $20,000 dual-desk paper simulation desk (Strong Quant + Overmind AI) with AI Copilot defense, completely isolated from chart canvas DOM overhead.
+     - `/v3/crypto/broker` $\implies$ `CryptoLiveBrokerPage.tsx`: Production Delta Gateway command center, 16 Capital Readiness Gates, 15s Continuous Position Reconciliation, and Delta Testnet Shadow Latency SLA monitor.
+  2. *Sub-Navigation Strip (`frontend-v3/src/features/crypto/CryptoSubNav.tsx`):*
+     - Unified pill sub-navigation bar across all 3 pages with real-time derived USDT/INR domestic rate (`₹89.50`) and Section 194S 1% TDS badge.
+  3. *All 6 Auditor Amendments Implemented in `CryptoLiveBrokerPage.tsx`:*
+     - *Amendment 1 (Full 16-Gate Matrix with Toggles):* Horizon toggles (`EPOCH_2`, `ROLLING_100`, `ALL_TIME`) and Desk toggles (`Strong Quant`, `Overmind AI`) dynamically querying `GET /capital-readiness?epoch=${horizon}` with sample progress bar and gate status cards.
+     - *Amendment 2 (In-Flight Disabled State & Cache Invalidation):* Manual reconciliation trigger button shows spinner (`⏳`) and disables during pending mutation, followed by instant cache invalidation of `["crypto", "reconciliation"]` and `["crypto", "broker"]`.
+     - *Amendment 3 (Red Alert Discrepancy Callout):* Prominent emergency discrepancy banner rendered immediately if `total_discrepancies > 0`.
+     - *Amendment 4 (Telemetry Staleness & Disconnect Latch):* Visual stale indicator latch triggered if telemetry timestamps exceed $15\text{s}$ (Parity) or $30\text{s}$ (Reconciliation).
+     - *Amendment 5 (Permanent Live Dispatch Lockout Banner):* Explicit institutional amber banner declaring `$0.00 Real Capital Risk` and strict testnet sandbox lock under `INV-CRYPTO-001`.
+     - *Amendment 6 (Strict Light Theme Design Tokens):* Styled with `#f8fafc` background, slate typography, and semantic badge tokens conforming to `light.css`.
+  4. *Cross-Desk Isolation & Institutional Policy Card (`frontend-v3/src/pages/LiveBrokerPage.tsx`):*
+     - Added dedicated "Crypto Perpetuals (Delta India / Binance)" institutional card under Institutional Allocation Policy in `/v3/broker` showing `₹0 Real ($20k Paper)` allocation, `Sec 194S: 1% TDS` metadata, and direct link to `/v3/crypto/broker`, preserving complete physical and logical isolation from Indian equities (INV-CRYPTO-010).
+- **Verification & Deployment:**
+  - `oxlint`: 0 warnings, 0 errors across 198 files.
+  - Node test suite: 6/6 tests PASSED (100%).
+  - Vite production build: 304 modules transformed, 137ms build time. All 3 chunks independently split (`CryptoLiveBrokerPage-*.js` 21.8 kB, `CryptoPaperPage-*.js` 33.3 kB, `CryptoMarketPage-*.js` 13.5 kB).
+  - Deployed to Oracle VM 1 (`marketpilotanuj.duckdns.org`) via verified `deploy/deploy_vm1_mac.sh`.
+  - All public endpoints verified healthy: `/v3/crypto` (HTTP 200), `/v3/crypto/paper` (HTTP 200), `/v3/crypto/broker` (HTTP 200), `/v3/broker` (HTTP 200).
+
 
 
 
