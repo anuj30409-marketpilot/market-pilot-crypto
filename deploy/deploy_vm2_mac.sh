@@ -26,10 +26,10 @@ cd /home/ubuntu/market-pilot-crypto && \
 git checkout main -f && \
 git merge deploy-staging --ff-only && \
 .venv/bin/pip install -q -r requirements.txt && \
-.venv/bin/python scripts/test_phase1_stability.py && \
-.venv/bin/python scripts/test_phase2_readiness_parity.py && \
-.venv/bin/python scripts/test_phase3_execution_reconciliation.py && \
-.venv/bin/python scripts/test_quant_invariants.py && \
+PYTHONPATH=. .venv/bin/python scripts/test_phase1_stability.py && \
+PYTHONPATH=. .venv/bin/python scripts/test_phase2_readiness_parity.py && \
+PYTHONPATH=. .venv/bin/python scripts/test_phase3_execution_reconciliation.py && \
+PYTHONPATH=. .venv/bin/python scripts/test_quant_invariants.py && \
 sudo systemctl restart crypto-pilot.service && \
 sleep 5 && \
 sudo systemctl status crypto-pilot.service --no-pager -l && \
