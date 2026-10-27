@@ -264,7 +264,7 @@ class PaperEngine:
         symbol = symbol.upper()
 
         # Get live orderbook levels for slippage / maker fill
-        fill = self._simulate_entry(symbol, direction, notional_usdt, orderbooks, order_type=order_type)
+        fill = self._simulate_entry(symbol, direction, notional_usdt, orderbooks, order_type=order_type, strategy_id=strategy_id)
         if fill is None:
             return {"error": "Orderbook unavailable — cannot simulate entry"}
 
@@ -325,10 +325,16 @@ class PaperEngine:
             if pos.status != "OPEN":
                 return {"error": f"Position already {pos.status}"}
 
-            fill = self._simulate_exit(pos, orderbooks, gap_risk=gap_risk)
-            exit_price = fill.avg_price if fill else pos.mark_price
-            exit_fee = fill.fee_usdt if fill else pos.notional_usdt * TAKER_FEE_BPS / 10_000
-            exit_slippage = fill.slippage_bps if fill else 0.0
+            # Auditor Amendment 2: Resting TAKE_PROFIT is Maker (2.0 bps); all defensive stops are Taker (4.0 bps)
+            if reason == "TAKE_PROFIT" and pos.take_profit_price:
+                exit_price = pos.take_profit_price
+                exit_fee = pos.notional_usdt * (MAKER_FEE_BPS / 10_000)
+                exit_slippage = 0.0
+            else:
+                fill = self._simulate_exit(pos, orderbooks, gap_risk=gap_risk)
+                exit_price = fill.avg_price if fill else pos.mark_price
+                exit_fee = fill.fee_usdt if fill else pos.notional_usdt * TAKER_FEE_BPS / 10_000
+                exit_slippage = fill.slippage_bps if fill else 0.0
 
             # Realised PnL = gross price move - both fees - funding paid
             if pos.direction == "LONG":
@@ -522,7 +528,8 @@ class PaperEngine:
 
     def _simulate_entry(
         self, symbol: str, direction: str, notional: float,
-        orderbooks: Optional[Dict], order_type: str = "TAKER"
+        orderbooks: Optional[Dict], order_type: str = "TAKER",
+        strategy_id: str = "STRAT_UNKNOWN",
     ) -> Optional[FillResult]:
         if not orderbooks or symbol not in orderbooks:
             return None
@@ -533,7 +540,11 @@ class PaperEngine:
         # Passive Maker Order: Post limit at best bid/ask, earning 2.0 bps maker fee
         if order_type.upper() == "MAKER":
             best_price = snap.best_bid if direction.upper() == "LONG" else snap.best_ask
-            return simulate_maker_fill(direction.upper(), notional, best_price, mid)
+            # Auditor Amendment 1: Macro momentum impulse carries higher toxicity (2.0 bps adverse selection)
+            haircut_bps = 2.0 if "MACRO" in strategy_id.upper() else 1.0
+            return simulate_maker_fill(
+                direction.upper(), notional, best_price, mid, adverse_selection_bps=haircut_bps
+            )
 
         if direction.upper() == "LONG":
             levels = get_ask_levels(ob)
@@ -730,10 +741,15 @@ class PaperEngine:
 
         if hit:
             # Close inline — we're already under the lock
-            exit_price = mark
-            exit_fee = pos.notional_usdt * TAKER_FEE_BPS / 10_000
-            if gap:
-                exit_fee *= 1.5  # Gap risk on SL
+            # Auditor Amendment 2: Resting TAKE_PROFIT is Maker (2.0 bps); all defensive stops are Taker (4.0 bps)
+            if reason == "TAKE_PROFIT":
+                exit_price = pos.take_profit_price if pos.take_profit_price else mark
+                exit_fee = pos.notional_usdt * (MAKER_FEE_BPS / 10_000)
+            else:
+                exit_price = mark
+                exit_fee = pos.notional_usdt * (TAKER_FEE_BPS / 10_000)
+                if gap:
+                    exit_fee *= 1.5  # Gap risk on SL
             if pos.direction == "LONG":
                 gross = (exit_price - pos.entry_price) / pos.entry_price * pos.notional_usdt
             else:

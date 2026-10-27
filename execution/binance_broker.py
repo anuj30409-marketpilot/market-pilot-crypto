@@ -324,7 +324,46 @@ class BinanceFuturesBroker(BaseCryptoBroker):
                 )
             )
 
+        # Auditor Amendment 1: Macro momentum impulse Post-Only cancellation timeout (30s)
+        if order_res.status == OrderStatus.NEW and is_maker and "MACRO" in (request.strategy_id or "").upper():
+            asyncio.create_task(
+                self._monitor_maker_timeout(
+                    symbol=symbol,
+                    client_order_id=client_order_id,
+                    timeout_sec=30.0,
+                )
+            )
+
         return order_res
+
+    async def _monitor_maker_timeout(
+        self,
+        symbol: str,
+        client_order_id: str,
+        timeout_sec: float = 30.0,
+    ) -> None:
+        """Auditor Amendment 1: Automatically cancels unfilled macro impulse post-only orders after timeout."""
+        await asyncio.sleep(timeout_sec)
+        try:
+            status_code, data, err = await self._send_request(
+                "GET", "/fapi/v1/order",
+                params={"symbol": symbol.upper(), "origClientOrderId": client_order_id},
+                signed=True
+            )
+            if not err and isinstance(data, dict):
+                current_status = str(data.get("status", "")).upper()
+                if current_status in ("NEW", "PARTIALLY_FILLED"):
+                    logger.info(
+                        "Macro impulse Maker order %s unfilled after %.0fs; cancelling to prevent adverse selection.",
+                        client_order_id, timeout_sec
+                    )
+                    await self._send_request(
+                        "DELETE", "/fapi/v1/order",
+                        params={"symbol": symbol.upper(), "origClientOrderId": client_order_id},
+                        signed=True
+                    )
+        except Exception as e:
+            logger.warning("Error monitoring maker timeout for %s: %s", client_order_id, e)
 
     async def _place_resting_stop_loss(
         self,

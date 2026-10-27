@@ -310,15 +310,15 @@ class PaperDispatcher:
         if candidate.decision != "ACCEPT":
             return {"status": "SKIPPED", "reason": f"Candidate decision is {candidate.decision}"}
 
-        # Gate: Enforce minimum net edge hurdle (5.0 bps) to prevent taker fee friction bleed
-        min_net_edge_bps = 5.0
+        # Gate: Enforce minimum net edge hurdle (10.0 bps) to prevent taker fee friction bleed (Auditor Approved)
+        min_net_edge_bps = 10.0
         cand_net_edge = getattr(candidate, "expected_net_edge_bps", 0.0)
         if cand_net_edge < min_net_edge_bps:
             logger.warning(
                 "Paper dispatcher rejected %s (%s): net edge %.2f bps < minimum %.2f bps hurdle",
                 candidate.candidate_id, candidate.strategy_id, cand_net_edge, min_net_edge_bps
             )
-            return {"status": "REJECTED", "reason": f"INSUFFICIENT_NET_EDGE_{cand_net_edge:.1f}BPS_LT_5BPS"}
+            return {"status": "REJECTED", "reason": f"INSUFFICIENT_NET_EDGE_{cand_net_edge:.1f}BPS_LT_10BPS"}
 
         # Gate: Parked Strategies Quarantine (Institutional Restructuring & Auditor Amendment 4)
         # S1, S2, S3, SH2, and SH3 are parked to focus 100% of capital on proven swing/macro impulse alpha (SH1, SH4, S4).
@@ -422,12 +422,12 @@ class PaperDispatcher:
             candidate.candidate_id, strat_id, symbol, direction, desk, notional_usdt, risk_loss_usd, DEFAULT_RISK_PER_TRADE_PCT
         )
 
-        # Strategy execution style (Auditor Amendment 3):
-        # Pullback/carry strategies (S4, SH4, S1, S2) use passive MAKER limits (cuts entry fee by 50% to 2.0 bps).
-        # SH1 (1.60 sigma directional CVD impulse breakout) remains TAKER to avoid missed fills / adverse selection.
+        # Strategy execution style (Auditor Amendment 1 & Post-N>=100 Optimization):
+        # All swing/macro strategies (S4, SH4, SH1) use passive MAKER limits (cuts entry fee by 50% to 2.0 bps).
         MAKER_STRATEGIES = {
             "STRAT_FUNDING_REVERSION_V1",
             "STRAT_SUPERHUMAN_SWING_V1",
+            "STRAT_SUPERHUMAN_MACRO_REGIME_V1",
             "STRAT_SWING_MOMENTUM_V1",
             "STRAT_ORDERBOOK_MOMENTUM_V1",
         }

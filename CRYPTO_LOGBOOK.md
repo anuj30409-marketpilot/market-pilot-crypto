@@ -711,6 +711,34 @@
   - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
 - **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 2 upon explicit user instruction (INV-OPS-001).
 
+### 2026-10-27: Taker-to-Maker Post-Only Migration & Alpha Pruning (Approved & Implemented)
+- **Context & Audit Determination:**
+  1. Statistical Maturity Milestone: 439 closed paper trades recorded on Oracle VM 2 (236 Quant, 203 Superhuman). Logbook Rule FM-5 ($N \ge 100$ Strategy Freeze Protocol) formally satisfied and unlocked.
+  2. Forensic Empirical Findings: Taker fees ($463.24) accounted for 54.5% of total net drawdown (-$849.81). Macro swing alpha ($SH4$ gross +$20.76, `TIME_STOP` gross +$276.21) proved structurally sound, while $S1$ (-$176.44 net loss across 47 trades) suffered structural carry drift.
+  3. Independent Architectural Review by Principal Risk Auditor (`crypto_expert_reviewer`) issued **APPROVAL WITH 3 MANDATORY AMENDMENTS**.
+- **Architectural Implementation:**
+  1. *Strategy Pruning (`paper/dispatcher.py`):*
+     - Permanently parked $S1$ (`STRAT_FUNDING_REVERSION_V1`) in `PARKED_STRATEGIES` alongside $S2$ and $S3$, halting capital bleed.
+     - Raised `min_net_edge_bps` conviction hurdle from $5.0\text{ bps}$ to **$10.0\text{ bps}$** to eliminate churn on market noise.
+  2. *Auditor Amendment 1 (Macro Impulse Maker Guardrails):*
+     - Added `STRAT_SUPERHUMAN_MACRO_REGIME_V1` to `MAKER_STRATEGIES` in `paper/dispatcher.py` (cutting entry fee from 4.0 bps to 2.0 bps).
+     - Applied a 2.0 bps adverse selection haircut in `paper/slippage.py` (vs 1.0 bps for pullbacks) to penalize momentum fills.
+     - Enforced a 30-second cancellation timeout in `execution/binance_broker.py` to prevent stale fills on trend reversals.
+  3. *Auditor Amendment 2 (Resting Take-Profit Maker Invariant & Ratchet Segregation):*
+     - Updated `paper/paper_engine.py` (`close_position` and `_check_sl_tp`) so resting `TAKE_PROFIT` exits are billed at the **Maker fee tier (2.0 bps)** with 0.0 slippage, matching exchange limit order realities.
+     - Strictly segregated and preserved all defensive stops (`STOP_LOSS`, `RATCHET_PROFIT_LOCK`, `STAGNATION_EXIT`) under the **Taker fee tier (4.0 bps + 1.5x gap risk)**.
+- **Verification Suites:**
+  - `test_maker_migration_and_pruning.py`: 4/4 PASSED (100%).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
+  - `test_binance_ws_user.py`: 5/5 PASSED (100%).
+  - `test_binance_broker.py`: 5/5 PASSED (100%).
+  - `test_crypto_broker_layer.py`: 5/5 PASSED (100%).
+  - `test_phase5_control.py`: 3/3 PASSED (100%).
+  - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
+- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 2 upon explicit user instruction (INV-OPS-001).
+
+
 
 
 

@@ -42,20 +42,21 @@ def simulate_maker_fill(
     notional_usdt: float,               # How much USDT to buy/sell
     best_price: float,                  # Best bid (for BUY) or best ask (for SELL)
     mid_price: float,
+    adverse_selection_bps: float = ADVERSE_SELECTION_HAIRCUT_BPS,
 ) -> FillResult:
     """Simulates a non-optimistic passive Maker fill at top-of-book.
 
     Captures the passive limit price with zero book-walk slippage, earns maker fee tier (2.0 bps),
-    and applies an institutional 1.0 bps adverse selection penalty to ensure paper rigor.
+    and applies an institutional adverse selection penalty (1.0 - 2.0 bps) to ensure paper rigor.
     """
     if best_price <= 0.0:
         best_price = mid_price
 
     # Adverse selection penalty: buyer fills slightly higher than un-shocked limit, seller slightly lower
     if side == "BUY":
-        fill_price = best_price * (1.0 + (ADVERSE_SELECTION_HAIRCUT_BPS / 10_000))
+        fill_price = best_price * (1.0 + (adverse_selection_bps / 10_000))
     else:
-        fill_price = best_price * (1.0 - (ADVERSE_SELECTION_HAIRCUT_BPS / 10_000))
+        fill_price = best_price * (1.0 - (adverse_selection_bps / 10_000))
 
     slippage_bps = abs((fill_price - mid_price) / mid_price * 10_000)
     fee_usdt = notional_usdt * (MAKER_FEE_BPS / 10_000)
