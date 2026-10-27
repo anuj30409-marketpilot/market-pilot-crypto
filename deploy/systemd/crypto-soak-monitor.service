@@ -1,0 +1,14 @@
+[Unit]
+Description=Market Pilot Crypto Epoch 2 Live Soak Telemetry Monitor
+After=network.target crypto-pilot.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/market-pilot-crypto
+ExecStart=/home/ubuntu/market-pilot-crypto/.venv/bin/python scripts/soak_telemetry_watchdog.py --epoch 2 --gates --output data/epoch2_telemetry_snapshot.json
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

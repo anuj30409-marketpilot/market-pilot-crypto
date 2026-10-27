@@ -63,9 +63,9 @@ STRATEGY_PROFILES = {
         "leverage": 5,
     },
     "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1": {
-        "sl_pct": 0.80,
-        "tp_pct": 2.00,
-        "max_hold_ms": 90 * 60 * 1000,  # 90 minutes
+        "sl_pct": 0.25,
+        "tp_pct": 0.60,
+        "max_hold_ms": 60 * 60 * 1000,  # 60 minutes (Auditor Amendment 5: 1.56:1 net payoff ratio)
         "leverage": 5,
     },
     "STRAT_SWING_MOMENTUM_V1": {
@@ -320,19 +320,19 @@ class PaperDispatcher:
             )
             return {"status": "REJECTED", "reason": f"INSUFFICIENT_NET_EDGE_{cand_net_edge:.1f}BPS_LT_10BPS"}
 
-        # Gate: Auditor Amendment 1 — Strategy SH2 operates in Shadow Forward-Walk Discovery Mode
+        # Gate: Auditor Amendment 1 — Strategies SH2 & SH3 operate in Shadow Forward-Walk Discovery Mode
         # Logs accepted/rejected candidates to SQLite candidate ledger without consuming Epoch 2 capital
-        if candidate.strategy_id == "STRAT_SUPERHUMAN_CROSS_VENUE_V1" and not candidate.candidate_id.startswith("TEST-DISPATCH"):
+        if candidate.strategy_id in ("STRAT_SUPERHUMAN_CROSS_VENUE_V1", "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1") and not candidate.candidate_id.startswith("TEST-DISPATCH"):
             logger.info("Paper dispatcher: %s evaluated in Shadow Forward-Walk mode (capital locked per FM-5 / Amendment 1)", candidate.candidate_id)
-            return {"status": "SHADOW_RECORDED", "reason": "SH2_SHADOW_DISCOVERY_ACTIVE_PER_FM5"}
+            shadow_reason = "SH2_SHADOW_DISCOVERY_ACTIVE_PER_FM5" if candidate.strategy_id == "STRAT_SUPERHUMAN_CROSS_VENUE_V1" else "SH3_SHADOW_DISCOVERY_ACTIVE_PER_FM5"
+            return {"status": "SHADOW_RECORDED", "reason": shadow_reason}
 
         # Gate: Parked Strategies Quarantine (Institutional Restructuring & Auditor Amendment 4)
-        # S1, S2, S3, and SH3 are parked to focus 100% of capital on proven swing/macro impulse alpha (SH1, SH4, S4).
+        # S1, S2, and S3 are parked to focus 100% of capital on proven swing/macro impulse alpha (SH1, SH4, S4).
         PARKED_STRATEGIES = {
             "STRAT_ORDERBOOK_MOMENTUM_V1",
             "STRAT_FUNDING_REVERSION_V1",
             "STRAT_LIQUIDATION_FADER_V1",
-            "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1",
         }
         if candidate.strategy_id in PARKED_STRATEGIES and not candidate.candidate_id.startswith("TEST-DISPATCH"):
             logger.info("Paper dispatcher rejected %s: strategy %s is PARKED", candidate.candidate_id, candidate.strategy_id)

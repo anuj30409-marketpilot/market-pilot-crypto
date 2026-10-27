@@ -1,0 +1,10 @@
+[Unit]
+Description=Market Pilot Crypto Epoch 2 Live Soak Telemetry Timer (30-Minute Cadence)
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*:00/30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

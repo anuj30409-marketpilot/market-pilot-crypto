@@ -342,6 +342,7 @@ def main():
     parser.add_argument("--since-hours", type=float, default=None, help="Look back N hours instead of epoch default")
     parser.add_argument("--gates", action="store_true", help="Include live Capital Readiness Gates evaluation")
     parser.add_argument("--json", action="store_true", help="Output raw JSON instead of report")
+    parser.add_argument("--output", default=None, help="Atomic output destination path (writes .tmp then renames per Amendment 4)")
     args = parser.parse_args()
 
     # Determine baseline epoch timestamp
@@ -391,9 +392,18 @@ def main():
 
     res = analyze_soak_telemetry(trades, since_ms, readiness_report=readiness_report)
 
+    if args.output:
+        out_p = Path(args.output)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = out_p.with_suffix(f".tmp.{os.getpid()}")
+        with open(tmp_p, "w") as f:
+            json.dump(res, f, indent=2)
+        os.replace(tmp_p, out_p)
+        print(f"Atomic telemetry snapshot saved to {out_p}")
+
     if args.json:
         print(json.dumps(res, indent=2))
-    else:
+    elif not args.output:
         print_report(res)
 
 

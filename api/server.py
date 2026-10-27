@@ -435,4 +435,38 @@ def get_parity_status():
     }
 
 
+# ── Delta Testnet Shadow Telemetry & Latency SLA (Phase 2 & Track A) ──────────
+
+@app.get("/shadow/status")
+def get_shadow_status():
+    """Returns real-time Delta Testnet shadow execution and latency SLA vitals (< 2ms in-memory read)."""
+    from execution.shadow_bridge import shadow_bridge
+    return shadow_bridge.get_telemetry()
+
+
+# ── Epoch 2 Live Soak Telemetry & Gate Status (Phase 1 & Track B) ─────────────
+
+@app.get("/soak/status")
+def get_soak_status():
+    """Returns live soak telemetry snapshot (two-leg fee savings and gate progress) with fallback."""
+    import json
+    from pathlib import Path
+    snapshot_path = Path("data/epoch2_telemetry_snapshot.json")
+    if snapshot_path.exists():
+        try:
+            with open(snapshot_path, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+
+    # Safe fallback if snapshot is pending initial background generation (Amendment 4)
+    return {
+        "status": "WARMING_UP",
+        "epoch": 2,
+        "message": "Epoch 2 telemetry snapshot generating on 30m background cadence.",
+        "since_utc": "2026-10-27 09:56:40 UTC",
+    }
+
+
+
 

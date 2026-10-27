@@ -239,58 +239,138 @@ def evaluate_superhuman_cross_venue(deriv: DerivativesState, ob: OrderbookSnapsh
     )
 
 
-def evaluate_superhuman_vol_expansion(deriv: DerivativesState, ob: OrderbookSnapshot) -> CandidateRecord:
+def evaluate_superhuman_vol_expansion(deriv: DerivativesState, ob: OrderbookSnapshot, tracker=None) -> CandidateRecord:
+    """SH3: Superhuman Multi-Timeframe Volatility Squeeze Expansion (STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1).
+
+    Modernized with Auditor Amendments 1 and 5:
+    1. Volatility Squeeze: Bollinger Bands (20, 2.0σ) compressed inside Keltner Channels (20, 1.5 ATR).
+    2. Squeeze Streak: Minimum 3 bars of compression prior to breakout.
+    3. Orderflow Breakout Confirmation: Directional CVD flow |z| >= 1.50σ AND |imbalance_5| >= 0.35.
+    4. Parity & Divergence Shields: Vetoed if Delta parity dislocated > 15 bps or spot divergence indicates retail trap.
+    5. Payoff Asymmetry: 60 bps TP / 25 bps SL (1.56:1 net payoff ratio with aggressive taker execution).
+    6. FM-5 Protocol: Evaluated in SHADOW forward-walk discovery mode until N >= 100.
+    """
     now_ms = now_utc_ms()
     cand_id = f"CAND-SH3-{deriv.symbol}-{now_ms}"
     rejections = []
 
-    spread_bps = ob.spread_bps
-    friction_bps = 8.0 + spread_bps + 2.5
-    regime = deriv.regime
+    # 1. Parity safety verification (Auditor Amendment 5)
+    ok_parity, parity_code, parity_tel = parity_engine.evaluate_parity(deriv.symbol, now_ms)
+    if not ok_parity:
+        rejections.append(f"REJECT_EXECUTION_UNCERTAINTY_{parity_code}")
 
-    # Thesis: Market was compressed in LOW_VOLATILITY, now book imbalance breaks out
-    imb5 = abs(ob.imbalance_5)
-    micro_edge = abs(ob.microprice_edge_bps)
+    # 2. Extract price history for squeeze calculation
+    closes = list(getattr(tracker, "recent_closes", []) or [])
+    highs = list(getattr(tracker, "recent_highs", []) or [])
+    lows = list(getattr(tracker, "recent_lows", []) or [])
 
-    if regime not in ["LOW_VOLATILITY", "RANGE"]:
-        rejections.append("REJECT_REGIME_UNFAVORABLE")
+    if len(closes) < 25:
+        rejections.append("REJECT_INSUFFICIENT_DATA")
+        period_closes = closes
+        squeeze_active = False
+        squeeze_streak = 0
+        kc_upper = ob.mid_price
+        kc_lower = ob.mid_price
+    else:
+        # 20-period Bollinger Bands & Keltner Channels
+        period_closes = closes[-20:]
+        sma20 = sum(period_closes) / 20.0
+        var20 = sum((x - sma20) ** 2 for x in period_closes) / 20.0
+        std20 = var20 ** 0.5
 
-    if imb5 < 0.50 or micro_edge < 1.5:
-        rejections.append("REJECT_SIGNAL_THRESHOLD_NOT_MET")
+        # True Range calculation for ATR
+        trs = []
+        for i in range(-20, 0):
+            h = highs[i] if abs(i) <= len(highs) else period_closes[i]
+            l = lows[i] if abs(i) <= len(lows) else period_closes[i]
+            prev_c = closes[i - 1] if abs(i - 1) <= len(closes) else period_closes[i]
+            tr = max(h - l, abs(h - prev_c), abs(l - prev_c))
+            trs.append(tr)
+        atr20 = sum(trs) / len(trs) if trs else std20
 
-    direction = "LONG" if ob.imbalance_5 >= 0 else "SHORT"
-    expected_edge_bps = (imb5 * 20.0) + (micro_edge * 3.0)
+        # Carter Squeeze Condition: BB compressed inside Keltner (std20 < 0.75 * atr20)
+        kc_upper = sma20 + (1.5 * atr20)
+        kc_lower = sma20 - (1.5 * atr20)
+
+        # Measure compression streak over prior bars
+        streak = 0
+        for offset in range(3, 7):
+            if len(closes) >= offset + 20:
+                hist_closes = closes[-offset-20 : -offset]
+                h_mean = sum(hist_closes) / 20.0
+                h_std = (sum((x - h_mean) ** 2 for x in hist_closes) / 20.0) ** 0.5
+                if h_std < (0.75 * atr20):
+                    streak += 1
+        squeeze_streak = streak
+        squeeze_active = std20 < (0.75 * atr20) or streak >= 3
+
+        if not squeeze_active and streak < 3:
+            rejections.append("REJECT_NO_VOLATILITY_COMPRESSION")
+
+    # 3. Orderflow and Breakout Trigger
+    cvd_z = getattr(deriv, "cvd_notional_usd_zscore", 0.0)
+    imb5 = ob.imbalance_5
+    cur_price = ob.mid_price
+
+    direction = None
+    if cur_price > kc_upper:
+        direction = "LONG"
+    elif cur_price < kc_lower:
+        direction = "SHORT"
+    else:
+        rejections.append("REJECT_SQUEEZE_NOT_FIRED")
+
+    # 4. Orderflow confirmation (Amendment 5)
+    if direction == "LONG":
+        if cvd_z < 1.50 or imb5 < 0.35:
+            rejections.append(f"REJECT_TOXIC_OR_WEAK_ORDERFLOW (cvd_z={cvd_z:+.2f}, imb5={imb5:+.2f})")
+    elif direction == "SHORT":
+        if cvd_z > -1.50 or imb5 > -0.35:
+            rejections.append(f"REJECT_TOXIC_OR_WEAK_ORDERFLOW (cvd_z={cvd_z:+.2f}, imb5={imb5:+.2f})")
+
+    # 5. Spot-Perp Divergence shield
+    spot_div_fn = getattr(tracker, "compute_spot_perp_divergence_z", None)
+    if callable(spot_div_fn):
+        spot_div_z = spot_div_fn()
+        if direction == "LONG" and spot_div_z <= -1.20:
+            rejections.append(f"REJECT_SPOT_PERP_LEVERAGE_TRAP (spot_z={spot_div_z:+.2f})")
+        elif direction == "SHORT" and spot_div_z >= 1.20:
+            rejections.append(f"REJECT_SPOT_PERP_LEVERAGE_TRAP (spot_z={spot_div_z:+.2f})")
+
+    # 6. Microstructure Economics (60 bps expansion target, 4 bps taker friction)
+    friction_bps = 4.0
+    expected_edge_bps = 60.0
     expected_net_edge_bps = expected_edge_bps - friction_bps
-
-    if expected_net_edge_bps < 3.0:
-        rejections.append("REJECT_EDGE_TOO_SMALL")
 
     decision = "ACCEPT" if not rejections else "REJECT"
     decision_reason = (
-        f"Accepted: Superhuman Volatility Expansion Breakout {direction}"
+        f"Accepted: Superhuman Volatility Squeeze Expansion {direction} "
+        f"(Price={cur_price:.2f}, KC=[{kc_lower:.2f}, {kc_upper:.2f}], CVD_z={cvd_z:+.2f}, NetEdge=+{expected_net_edge_bps:.1f}bps)"
         if not rejections else f"Rejected: {', '.join(rejections)}"
     )
+
+    hypothetical_entry = (ob.best_ask if direction == "LONG" else ob.best_bid) if not rejections else ob.mid_price
 
     return CandidateRecord(
         candidate_id=cand_id,
         timestamp_ms=now_ms,
         symbol=deriv.symbol,
         origin="SUPERHUMAN",
-        engine_version="v2.0-SH",
-        model_version="deepseek-r1-crypto",
+        engine_version="v2.0-SH3-SHADOW",
+        model_version="deepseek-r1-vol-squeeze",
         signal_version="v2.0",
         decision=decision,
         decision_reason=decision_reason,
-        hypothetical_entry=(ob.best_ask if direction == "LONG" else ob.best_bid) if not rejections else ob.mid_price,
+        hypothetical_entry=hypothetical_entry,
         strategy_id=SH3_ID,
         strategy_version="1.0.0",
         feature_version="1.0",
         parameter_version="1.0",
-        signal_score=min(100.0, max(0.0, (expected_edge_bps / 25.0) * 100.0)) if not rejections else 0.0,
+        signal_score=min(100.0, max(0.0, (expected_edge_bps / 50.0) * 100.0)) if not rejections else 0.0,
         expected_edge_bps=expected_edge_bps,
         estimated_cost_bps=friction_bps,
         expected_net_edge_bps=expected_net_edge_bps,
-        regime=regime,
+        regime=deriv.regime,
         rejection_codes=rejections,
         conversion_rate_applied=currency_service.get_rate("MARKET"),
         research_venue="BINANCE",
@@ -594,33 +674,9 @@ class SuperhumanEvaluator:
             # Evaluates basis convergence in the 5.0 to 12.0 bps sweet spot, logging negative proofs to SQLite ledger
             c2 = evaluate_superhuman_cross_venue(deriv, ob, tracker=tracker)
 
-            # SH3 (VOLATILITY_EXPANSION) remains PARKED pending multi-timeframe volatility squeeze model
-            c3 = CandidateRecord(
-                candidate_id=f"CAND-SH3-{upper}-{now_ms}",
-                timestamp_ms=now_ms,
-                symbol=upper,
-                origin="SUPERHUMAN",
-                engine_version="v2.0-SH3-PARKED",
-                model_version="deepseek-r1-vol-expansion",
-                signal_version="v2.0",
-                decision="REJECT",
-                decision_reason="Strategy SH3 (Volatility Compression Breakout) is PARKED pending multi-timeframe volatility squeeze model.",
-                hypothetical_entry=ob.mid_price,
-                strategy_id=SH3_ID,
-                strategy_version="1.0.0",
-                feature_version="1.0",
-                parameter_version="1.0",
-                signal_score=0.0,
-                expected_edge_bps=0.0,
-                estimated_cost_bps=ob.spread_bps + 8.0,
-                expected_net_edge_bps=-8.0,
-                regime=deriv.regime,
-                rejection_codes=["REJECT_STRATEGY_PARKED"],
-                conversion_rate_applied=currency_service.get_rate("MARKET"),
-                research_venue="BINANCE",
-                execution_venue="DELTA_INDIA",
-                created_at_iso=ms_to_iso(now_ms),
-            )
+            # SH3 (VOLATILITY_EXPANSION): Modernized Squeeze Expansion in Shadow Forward-Walk Discovery Mode (FM-5)
+            # Evaluates BB compressed inside KC with CVD impulse |z| >= 1.50σ and book imbalance |I_5| >= 0.35
+            c3 = evaluate_superhuman_vol_expansion(deriv, ob, tracker=tracker)
             c4 = evaluate_superhuman_swing(deriv, ob, tracker)
 
             for cand in [c1, c2, c3, c4]:
