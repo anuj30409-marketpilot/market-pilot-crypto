@@ -27,6 +27,7 @@ MAX_CONCURRENT_POSITIONS = 4
 MAX_POSITIONS_PER_SYMBOL = 1   # Strict Asset Mutex: Max 1 position per asset across ALL desks
 MAX_POSITION_NOTIONAL_USDT = 4000.0  # 40% max equity notional cap ($4,000 on $10k)
 DAILY_DRAWDOWN_LIMIT_PCT = 2.50  # 2.50% daily DD circuit breaker ($250 on $10k)
+TOTAL_DRAWDOWN_LIMIT_PCT = 8.00  # 8.00% total peak-to-trough circuit breaker ($800 on $10k per Auditor Mandate)
 CONSECUTIVE_LOSS_LIMIT = 3
 COOLDOWN_AFTER_LOSSES_MS = 4 * 3600 * 1000  # 4 hours
 
@@ -84,21 +85,32 @@ STRATEGY_PROFILES = {
 
 
 class PortfolioRiskController:
-    """Enforces multi-level portfolio risk boundaries and circuit breakers."""
+    """Enforces multi-level portfolio risk boundaries and circuit breakers per desk."""
 
     def __init__(self):
-        self.circuit_breaker_active = False
-        self.circuit_breaker_reason = ""
-        self.circuit_breaker_until_ms = 0
+        self.circuit_breaker_active: Dict[str, bool] = {"QUANT": False, "OVERMIND": False, "ALL": False}
+        self.circuit_breaker_reason: Dict[str, str] = {"QUANT": "", "OVERMIND": "", "ALL": ""}
+        self.circuit_breaker_until_ms: Dict[str, int] = {"QUANT": 0, "OVERMIND": 0, "ALL": 0}
         self.strategy_cooldowns: Dict[str, int] = {}
 
-    def is_healthy(self, now_ms: int) -> Tuple[bool, str]:
-        if self.circuit_breaker_active:
-            if now_ms < self.circuit_breaker_until_ms:
-                return False, f"CIRCUIT_BREAKER_ACTIVE: {self.circuit_breaker_reason}"
+    def is_healthy(self, now_ms: int, desk: str = "ALL") -> Tuple[bool, str]:
+        desk_norm = normalize_desk(desk)
+        # 1. Firm-wide breaker check
+        if self.circuit_breaker_active.get("ALL", False):
+            if now_ms < self.circuit_breaker_until_ms.get("ALL", 0):
+                return False, f"CIRCUIT_BREAKER_ACTIVE_ALL: {self.circuit_breaker_reason.get('ALL', '')}"
             else:
-                self.circuit_breaker_active = False
-                self.circuit_breaker_reason = ""
+                self.circuit_breaker_active["ALL"] = False
+                self.circuit_breaker_reason["ALL"] = ""
+
+        # 2. Desk-specific breaker check (INV-CRYPTO-010 complete isolation)
+        if self.circuit_breaker_active.get(desk_norm, False):
+            if now_ms < self.circuit_breaker_until_ms.get(desk_norm, 0):
+                return False, f"CIRCUIT_BREAKER_ACTIVE_{desk_norm}: {self.circuit_breaker_reason.get(desk_norm, '')}"
+            else:
+                self.circuit_breaker_active[desk_norm] = False
+                self.circuit_breaker_reason[desk_norm] = ""
+
         return True, "HEALTHY"
 
     def check_portfolio_limits(
@@ -110,8 +122,10 @@ class PortfolioRiskController:
         closed_positions: List[dict],
         account_equity: float,
         now_ms: int,
+        desk: str = "QUANT",
     ) -> Tuple[bool, str]:
-        healthy, reason = self.is_healthy(now_ms)
+        desk_norm = normalize_desk(desk)
+        healthy, reason = self.is_healthy(now_ms, desk=desk_norm)
         if not healthy:
             return False, reason
 
@@ -173,11 +187,31 @@ class PortfolioRiskController:
 
         max_daily_loss = -(account_equity * (DAILY_DRAWDOWN_LIMIT_PCT / 100.0))
         if net_24h_pnl < max_daily_loss:
-            self.circuit_breaker_active = True
-            self.circuit_breaker_reason = f"24h Drawdown limit hit (${net_24h_pnl:.2f} < ${max_daily_loss:.2f})"
-            self.circuit_breaker_until_ms = now_ms + (24 * 3600 * 1000)
-            logger.critical("PORTFOLIO CIRCUIT BREAKER TRIGGERED: %s", self.circuit_breaker_reason)
-            return False, f"RISK_REJECT_CIRCUIT_BREAKER_DAILY_DD ({self.circuit_breaker_reason})"
+            self.circuit_breaker_active[desk_norm] = True
+            self.circuit_breaker_reason[desk_norm] = f"24h Drawdown limit hit on {desk_norm} (${net_24h_pnl:.2f} < ${max_daily_loss:.2f})"
+            self.circuit_breaker_until_ms[desk_norm] = now_ms + (24 * 3600 * 1000)
+            logger.critical("PORTFOLIO CIRCUIT BREAKER TRIGGERED FOR %s: %s", desk_norm, self.circuit_breaker_reason[desk_norm])
+            return False, f"RISK_REJECT_CIRCUIT_BREAKER_DAILY_DD ({self.circuit_breaker_reason[desk_norm]})"
+
+        # 5b. Total Peak-to-Trough Drawdown Circuit Breaker Check (8.0% firm limit - Auditor Mandate)
+        initial_desk_capital = PAPER_CAPITAL_USDT  # $10,000 USDT per desk
+        total_realised = sum(
+            p.get("realised_pnl") or 0.0 for p in closed_positions
+            if p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
+        )
+        total_unrealised = sum(
+            p.get("unrealised_pnl") or 0.0 for p in open_positions
+            if p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+        )
+        cumulative_desk_pnl = total_realised + total_unrealised
+        max_total_loss = -(initial_desk_capital * (TOTAL_DRAWDOWN_LIMIT_PCT / 100.0))
+        if cumulative_desk_pnl < max_total_loss:
+            self.circuit_breaker_active[desk_norm] = True
+            self.circuit_breaker_reason[desk_norm] = f"Total peak-to-trough Drawdown limit hit on {desk_norm} (${cumulative_desk_pnl:.2f} < ${max_total_loss:.2f})"
+            self.circuit_breaker_until_ms[desk_norm] = now_ms + (7 * 24 * 3600 * 1000)
+            logger.critical("TOTAL DRAWDOWN CIRCUIT BREAKER TRIGGERED FOR %s: %s", desk_norm, self.circuit_breaker_reason[desk_norm])
+            return False, f"RISK_REJECT_CIRCUIT_BREAKER_TOTAL_DD ({self.circuit_breaker_reason[desk_norm]})"
 
         # 6. Consecutive Loss Circuit Breaker Check (Sanitized against non-market artifacts)
         valid_market_closed = [
@@ -346,6 +380,13 @@ class PaperDispatcher:
             logger.info("Paper dispatcher rejected %s: Macro volatility window active (%s)", candidate.candidate_id, macro_event)
             return {"status": "REJECTED", "reason": f"REJECT_MACRO_VOLATILITY_WINDOW_{macro_event}"}
 
+        # Gate: Spot Telemetry Freshness & Leverage Trap Shield Guard (Auditor Approved)
+        from collectors.derivatives import derivatives_engine
+        tracker = derivatives_engine.trackers.get(candidate.symbol.upper())
+        if tracker and tracker.is_spot_telemetry_stale(candidate.timestamp_ms) and not candidate.candidate_id.startswith("TEST-DISPATCH"):
+            logger.warning("Paper dispatcher rejected %s: Spot telemetry stale (>120s) on %s", candidate.candidate_id, candidate.symbol)
+            return {"status": "REJECTED", "reason": "REJECT_SPOT_TELEMETRY_STALE"}
+
         now_ms = now_utc_ms()
         symbol = candidate.symbol.upper()
         strat_id = candidate.strategy_id
@@ -413,6 +454,7 @@ class PaperDispatcher:
             closed_positions=closed_positions,
             account_equity=account_equity,
             now_ms=now_ms,
+            desk=desk,
         )
 
         if not allowed:
@@ -490,6 +532,32 @@ class PaperDispatcher:
             "leverage": DEFAULT_LEVERAGE,
             "qty_base": res.executed_qty_base or quantized_qty_base,
         }
+
+        # Auditor P0-2 Fix: If executed via live real broker, hydrate position into lifecycle supervisor
+        if getattr(broker, "venue", "") != "PAPER_SIMULATOR":
+            pos_id = res.position_id or res.exchange_order_id or client_order_id
+            await paper_engine.hydrate_live_position(
+                position_id=pos_id,
+                symbol=symbol,
+                direction=direction,
+                notional_usdt=notional_usdt,
+                leverage=DEFAULT_LEVERAGE,
+                entry_price=res.avg_fill_price or mid_price,
+                entry_slippage_bps=res.slippage_bps or 0.0,
+                entry_fee_usdt=res.fee_usdt or 0.0,
+                stop_loss_price=sl_price,
+                take_profit_price=tp_price,
+                strategy_id=strat_id,
+                candidate_id=candidate.candidate_id,
+                signal_score=candidate.signal_score,
+                expected_edge_bps=candidate.expected_edge_bps,
+                regime=candidate.regime,
+                max_hold_ms=max_hold_ms,
+                risk_loss_usd=risk_loss_usd,
+                stop_loss_distance_usd=sl_distance_usd,
+                desk=desk,
+                execution_mode="LIVE_EXCHANGE",
+            )
 
         # Update candidate hypothetical and actual entry
         candidate.hypothetical_entry = mid_price

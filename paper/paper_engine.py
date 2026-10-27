@@ -310,6 +310,67 @@ class PaperEngine:
         )
         return pos.to_dict()
 
+    async def hydrate_live_position(
+        self,
+        position_id: str,
+        symbol: str,
+        direction: str,
+        notional_usdt: float,
+        leverage: int = DEFAULT_LEVERAGE,
+        entry_price: float = 0.0,
+        entry_slippage_bps: float = 0.0,
+        entry_fee_usdt: float = 0.0,
+        stop_loss_price: Optional[float] = None,
+        take_profit_price: Optional[float] = None,
+        strategy_id: str = "STRAT_UNKNOWN",
+        candidate_id: str = "",
+        signal_score: float = 0.0,
+        expected_edge_bps: float = 0.0,
+        regime: str = "RANGE",
+        max_hold_ms: Optional[int] = None,
+        risk_loss_usd: float = 0.0,
+        stop_loss_distance_usd: float = 0.0,
+        desk: str = "QUANT",
+        execution_mode: str = "LIVE_EXCHANGE",
+    ) -> dict:
+        """Hydrates a verified live exchange broker fill into the lifecycle supervisor."""
+        margin = notional_usdt / leverage
+        pos = PaperPosition(
+            position_id=position_id,
+            symbol=symbol.upper(),
+            direction=direction.upper(),
+            notional_usdt=notional_usdt,
+            leverage=leverage,
+            entry_price=entry_price,
+            entry_slippage_bps=entry_slippage_bps,
+            entry_fee_usdt=entry_fee_usdt,
+            margin_usdt=margin,
+            mark_price=entry_price,
+            total_fees_usdt=entry_fee_usdt,
+            stop_loss_price=stop_loss_price,
+            take_profit_price=take_profit_price,
+            strategy_id=strategy_id,
+            candidate_id=candidate_id,
+            signal_score=signal_score,
+            expected_edge_bps=expected_edge_bps,
+            regime=regime,
+            max_hold_ms=max_hold_ms,
+            risk_loss_usd=risk_loss_usd,
+            stop_loss_distance_usd=stop_loss_distance_usd,
+            desk=normalize_desk(desk),
+            execution_mode=execution_mode,
+        )
+        async with self._lock:
+            self._positions[pos.position_id] = pos
+            sqlite_store.upsert_paper_position(pos.to_dict())
+            if candidate_id:
+                sqlite_store.update_candidate_paper_execution(candidate_id, entry_price=entry_price)
+        logger.info(
+            f"[LIVE HYDRATE] {pos.symbol} {pos.direction} notional=${pos.notional_usdt:.2f} "
+            f"entry={pos.entry_price:.2f} SL={pos.stop_loss_price} TP={pos.take_profit_price} desk={pos.desk} mode={pos.execution_mode}"
+        )
+        return pos.to_dict()
+
     async def close_position(
         self,
         position_id: str,

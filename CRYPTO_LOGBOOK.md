@@ -1035,8 +1035,44 @@
   - `oxlint`: 0 warnings, 0 errors across 198 files.
   - Node test suite: 6/6 tests PASSED (100%).
   - Vite production build: 304 modules transformed, 137ms build time. All 3 chunks independently split (`CryptoLiveBrokerPage-*.js` 21.8 kB, `CryptoPaperPage-*.js` 33.3 kB, `CryptoMarketPage-*.js` 13.5 kB).
-  - Deployed to Oracle VM 1 (`marketpilotanuj.duckdns.org`) via verified `deploy/deploy_vm1_mac.sh`.
-  - All public endpoints verified healthy: `/v3/crypto` (HTTP 200), `/v3/crypto/paper` (HTTP 200), `/v3/crypto/broker` (HTTP 200), `/v3/broker` (HTTP 200).
+### 2026-10-27 (Part 9): 4-Phase Master Institutional Hardening & Remediation Deployment (Audited & Shipped)
+- **Context & Motivation:**
+  1. Operator requested an exhaustive 360-degree review of the entire crypto architecture from all technical, fundamental, and quantitative angles.
+  2. Three specialized domain auditors were deployed in parallel:
+     - `Principal Quant & Alpha Architect` (Subagent `5eed6d5a`): Alpha expectancy, payoff ratios, taker fee sink (63.6% of drawdown), and SH3 friction underestimation.
+     - `Principal Microstructure & Execution Engineer` (Subagent `fbf35578`): 3 P0 blockers (Recovery early-abort ghost fills, Live order lifecycle disconnect, Reconciliation symbol mismatch & twin overwrite).
+     - `Principal Risk Controller & Infrastructure Auditor` (Subagent `4d0805d2`): 16 Capital Readiness Gates parity, Parquet append OOM/disk bleed on 1GB Oracle VM 2, and shared risk controller singleton.
+  3. User explicitly approved implementation ("need to work on all plan accordinly").
+- **Implementation Across All 4 Phases:**
+  1. *Phase 1 (VM 2 Stability & Risk Isolation):*
+     - `storage/parquet_store.py`: Refactored to write independent immutable part files (`part_h{hour}_{first}_{last}_{ts}.parquet`) without re-reading existing hourly files, eliminating the O(N) memory spike and cgroup 600MB OOM hazard. Added automated 7-day partition pruning (`prune_older_than(days=7)`).
+     - `collectors/derivatives.py`: Added `is_spot_telemetry_stale()` flagging `quarantine_state="DEGRADED_SPOT_STALE"` on feed drops $> 120\text{s}$.
+     - `paper/dispatcher.py`: Partitioned circuit breakers per desk (`self.circuit_breaker_active: Dict[str, bool] = {"QUANT": False, "OVERMIND": False, "ALL": False}`). Added 8.0% peak-to-trough total drawdown circuit breaker (`TOTAL_DRAWDOWN_LIMIT_PCT = 8.00%`). Added `REJECT_SPOT_TELEMETRY_STALE` gate.
+  2. *Phase 2 (Promotion Gate Parity & Statistical Rigor):*
+     - `core/readiness.py`: Synchronized all 16 gates with `scripts/validate_gates.py`:
+       * Gate 6 (WFE): Fixed calculation to require positive in-sample expectancy (`first_exp > 0`).
+       * Gate 8 (Slippage Stress): Stresses both entry and exit slippage ($2.0\times$ round-trip).
+       * Gate 9 (Parameter Stability): Trend CTA calibrated: allows $\text{WR} \ge 33\%$ if $PF \ge 1.50$ and $E_{\text{net}} > 0$.
+       * Gate 11 (Bootstrap): Implemented real 500-iteration Monte Carlo resampling (`ci_lower > 0`).
+       * Gate 12 (PRR): Real Paper Reality Ratio comparing realized vs expected edge ($PRR \ge 0.70$).
+       * Gate 15 (Holding Duration): Verifies duration compliance while respecting Floating Time-Stop runner exemption.
+       * Gate 16 (Operational Integrity): Verifies `order_recovery_engine.quarantined_count == 0` and `reconciliation_engine.critical_discrepancies == 0`.
+       * Extracted `evaluate_trades(...)` for direct unit testing and offline simulation.
+  3. *Phase 3 (Live Execution & Reconciliation Hardening):*
+     - `execution/recovery.py`: Fixed P0-1 ghost fill bug. `recover_order` no longer aborts on `None` on attempt 1; retries across backoffs ($1\text{s}, 2\text{s}, 4\text{s}, 8\text{s}, 16\text{s}$) over a 30-second window. Added `run_recovery_worker()` supervisor background task.
+     - `main.py`: Started `order_recovery_engine.run_recovery_worker()` in primary async services runner.
+     - `reconciliation/engine.py`: Added `canonical_symbol()` mapping (`BTCUSD` $\leftrightarrow$ `BTCUSDT`, `ETHUSD` $\leftrightarrow$ `ETHUSDT`). Grouped positions by canonical symbol to aggregate base contract quantity across twin desk positions without dictionary clobbering.
+     - `paper/paper_engine.py` & `paper/dispatcher.py`: Added `hydrate_live_position()`. When orders are placed via real brokers, fills are hydrated directly into the supervisor for mark-price SL/TP tracking, ratchets, STI, and time-stop monitoring.
+  4. *Phase 4 (Strategy SH3 Squeeze Recalibration):*
+     - `strategies/superhuman_evaluator.py`: Recalibrated friction to 10.0 bps ($8.0\text{ bps taker RT} + \text{spread} + \text{slippage}$) and grounded expected edge dynamically in volatility ($2.0 \times \text{ATR}_{15\text{m}}$).
+- **Verification Suites:**
+  - `scripts/test_phase1_stability.py`: 4/4 PASSED (100%).
+  - `scripts/test_phase2_readiness_parity.py`: 3/3 PASSED (100%).
+  - `scripts/test_phase3_execution_reconciliation.py`: 5/5 PASSED (100%).
+  - `scripts/test_sh3_squeeze.py`: 6/6 PASSED (100%).
+  - `scripts/test_quant_invariants.py`: 6/6 PASSED (100%).
+  - All existing test suites (`test_soak_watchdog.py`, `test_sh2_convergence.py`, `test_shadow_discovery_analyzer.py`, `test_spot_divergence_engine.py`, `test_phase4_dispatcher.py`): 100% PASSED.
+- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE (0 errors, 100% test pass). Ready for deployment to Oracle VM 2 per INV-OPS-001.
 
 
 

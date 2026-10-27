@@ -12,7 +12,7 @@ When an order request times out or disconnects:
 import asyncio
 import logging
 from enum import Enum
-from typing import Dict, Optional, Callable, Awaitable
+from typing import Dict, Optional, Callable, Awaitable, List
 from core.clock import now_utc_ms
 
 logger = logging.getLogger("execution.recovery")
@@ -149,6 +149,7 @@ class OrderRecoveryEngine:
         client_order_id: str,
         exchange_query_fn: Callable[[str], Awaitable[Optional[dict]]],
         cancel_order_fn: Optional[Callable[[str], Awaitable[bool]]] = None,
+        backoffs: Optional[List[float]] = None,
     ) -> OrderRecoveryState:
         record = self.pending_orders.get(client_order_id)
         if not record:
@@ -156,9 +157,10 @@ class OrderRecoveryEngine:
 
         record.state = OrderRecoveryState.QUERYING_EXCHANGE
         self._persist(record)
-        backoffs = [1.0, 2.0, 4.0]
+        delays = backoffs if backoffs is not None else [1.0, 2.0, 4.0, 8.0, 16.0]
 
-        for attempt, delay in enumerate(backoffs, start=1):
+        attempt_errors = 0
+        for attempt, delay in enumerate(delays, start=1):
             record.attempts = attempt
             record.last_query_ms = now_utc_ms()
             self._persist(record)
@@ -198,37 +200,67 @@ class OrderRecoveryEngine:
                         return record.state
 
                 else:
-                    # None returned means not found on exchange
-                    record.state = OrderRecoveryState.RESOLVED_NOT_PLACED
-                    record.resolution_notes = "Not found on exchange after query"
-                    self._persist(record)
-                    logger.info("RECOVERY: %s was not found on exchange", client_order_id)
-                    return record.state
+                    # None returned means order not yet visible on exchange (replication lag)
+                    logger.info("Recovery attempt %d: %s not yet indexed on exchange, retrying after backoff...", attempt, client_order_id)
+                    continue
 
             except Exception as e:
+                attempt_errors += 1
                 logger.error("Recovery query attempt %d failed for %s: %s", attempt, client_order_id, e)
 
-        # If exhausted all retries without resolution: QUARANTINE!
-        # Auditor Amendment 3: Testnet shadow orders NEVER trip the Level 3 Kill Switch
-        if record.execution_mode == "TESTNET_SHADOW":
-            record.state = OrderRecoveryState.QUARANTINED_SHADOW
-            record.resolution_notes = "Testnet shadow sandbox unreachable after 3 attempts. Isolated from live kill switch."
+        # If exchange query failed due to continuous network/API errors -> QUARANTINE
+        if attempt_errors >= len(delays):
+            if record.execution_mode == "TESTNET_SHADOW":
+                record.state = OrderRecoveryState.QUARANTINED_SHADOW
+                record.resolution_notes = f"Testnet sandbox unreachable after {len(delays)} attempts with errors. Sandbox isolated."
+                self._persist(record)
+                return record.state
+
+            record.state = OrderRecoveryState.QUARANTINED_CRITICAL
+            record.resolution_notes = f"Exchange unreachable after {len(delays)} query attempts with errors. Manual review required."
+            self.quarantined_count += 1
             self._persist(record)
-            logger.warning(
-                "SHADOW ORDER RECOVERY TIMEOUT: %s marked QUARANTINED_SHADOW (sandbox isolated, production kill switch NOT tripped).",
-                client_order_id
-            )
+            logger.critical("CRITICAL ORDER RECOVERY FAILURE: %s QUARANTINED! Level 3 Kill Switch triggered.", client_order_id)
             return record.state
 
-        record.state = OrderRecoveryState.QUARANTINED_CRITICAL
-        record.resolution_notes = "Exchange unreachable after 3 attempts. Manual review required."
-        self.quarantined_count += 1
+        # If queries succeeded and exchange confirmed order is NOT present:
+        record.state = OrderRecoveryState.RESOLVED_NOT_PLACED
+        record.resolution_notes = f"Not found on exchange after {len(delays)} query retries over 30s"
         self._persist(record)
-        logger.critical(
-            "CRITICAL ORDER RECOVERY FAILURE: %s QUARANTINED! Level 3 Kill Switch triggered.",
-            client_order_id
-        )
+        logger.info("RECOVERY: %s confirmed NOT placed on exchange after %d retries", client_order_id, len(delays))
         return record.state
+
+    async def run_recovery_worker(self):
+        """Continuous background supervisor that processes any unresolved unknown orders."""
+        logger.info("Order recovery supervisor worker started.")
+        while True:
+            try:
+                await asyncio.sleep(5)
+                unresolved = [
+                    rec for rec in list(self.pending_orders.values())
+                    if rec.state in (OrderRecoveryState.UNKNOWN_PENDING, OrderRecoveryState.QUERYING)
+                ]
+                for rec in unresolved:
+                    from execution import get_crypto_broker
+                    broker = get_crypto_broker()
+                    if hasattr(broker, "get_open_orders"):
+                        async def _query_fn(cid):
+                            orders = await broker.get_open_orders(rec.symbol)
+                            for o in orders:
+                                if o.get("client_order_id") == cid or o.get("order_id") == cid:
+                                    return {"status": "OPEN", "order_id": o.get("order_id")}
+                            positions = await broker.get_positions()
+                            for p in positions:
+                                if p.get("symbol") == rec.symbol and float(p.get("qty_base") or 0.0) > 0:
+                                    return {"status": "FILLED", "avg_fill_price": p.get("entry_price")}
+                            return None
+
+                        async def _cancel_fn(oid):
+                            await broker.cancel_order(rec.symbol, oid)
+
+                        await self.recover_order(rec.client_order_id, _query_fn, _cancel_fn)
+            except Exception as e:
+                logger.debug("Recovery supervisor tick: %s", e)
 
 
 order_recovery_engine = OrderRecoveryEngine()

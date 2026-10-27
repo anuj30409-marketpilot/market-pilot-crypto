@@ -337,9 +337,11 @@ def evaluate_superhuman_vol_expansion(deriv: DerivativesState, ob: OrderbookSnap
         elif direction == "SHORT" and spot_div_z >= 1.20:
             rejections.append(f"REJECT_SPOT_PERP_LEVERAGE_TRAP (spot_z={spot_div_z:+.2f})")
 
-    # 6. Microstructure Economics (60 bps expansion target, 4 bps taker friction)
-    friction_bps = 4.0
-    expected_edge_bps = 60.0
+    # 6. Microstructure Economics (Auditor Recalibrated: 10.0 bps full Taker round-trip + dynamic ATR expansion edge)
+    spread_bps = (abs(ob.best_ask - ob.best_bid) / ob.mid_price * 10000.0) if ob.mid_price > 0 else 1.5
+    friction_bps = 8.0 + spread_bps + 0.5  # 8.0 bps taker RT + spread + slippage
+    atr_bps = (atr20 / cur_price * 10000.0) if cur_price > 0 else 30.0
+    expected_edge_bps = max(60.0, 2.0 * atr_bps)
     expected_net_edge_bps = expected_edge_bps - friction_bps
 
     decision = "ACCEPT" if not rejections else "REJECT"

@@ -53,6 +53,10 @@ class CapitalReadinessService:
         if norm_epoch == "ROLLING_100" and len(closed_trades) > 100:
             closed_trades = closed_trades[-100:]
 
+        return self.evaluate_trades(closed_trades, norm_epoch, desk_name)
+
+    def evaluate_trades(self, closed_trades: List[dict], norm_epoch: str, desk_name: str) -> dict:
+        """Evaluates 16 Statistical Capital Readiness Gates against an arbitrary closed trades sample."""
         total_trades = len(closed_trades)
 
         unmet = []
@@ -120,8 +124,8 @@ class CapitalReadinessService:
             half = max(1, total_trades // 2)
             first_exp = sum(pnls[:half]) / half
             second_exp = sum(pnls[half:]) / max(1, total_trades - half)
-            wfe = (second_exp / first_exp) if first_exp > 0 else (1.0 if second_exp > 0 else 0.0)
-            if wfe >= 0.65 and second_exp > 0:
+            wfe = (second_exp / first_exp) if first_exp > 0 else 0.0
+            if first_exp > 0 and wfe >= 0.65 and second_exp > 0:
                 passed_gates += 1
             else:
                 unmet.append(f"Walk-Forward Efficiency below 0.65: {wfe:.2f}")
@@ -136,9 +140,12 @@ class CapitalReadinessService:
             else:
                 unmet.append("2.0x Fee Stress Expectancy <= $0.00")
 
-            # Gate 8: Slippage Stress Test (2.0x slippage)
+            # Gate 8: Slippage Stress Test (2.0x round-trip entry and exit slippage)
             slip_stressed = [
-                (p.get("realised_pnl") or 0.0) - ((p.get("notional_usdt") or 0.0) * ((p.get("exit_slippage_bps") or 0.0) / 10000.0))
+                (p.get("realised_pnl") or 0.0) - (
+                    (p.get("notional_usdt") or 0.0)
+                    * (((p.get("entry_slippage_bps") or 0.0) + (p.get("exit_slippage_bps") or 0.0)) / 10000.0)
+                )
                 for p in closed_trades
             ]
             if (sum(slip_stressed) / total_trades) > 0:
@@ -146,12 +153,12 @@ class CapitalReadinessService:
             else:
                 unmet.append("2.0x Slippage Stress Expectancy <= $0.00")
 
-            # Gate 9: Parameter & Win-Rate Stability
+            # Gate 9: Parameter & Win-Rate Stability (Trend CTA calibrated)
             win_rate = len(wins) / total_trades
-            if win_rate >= 0.40 and net_exp > 0:
+            if (win_rate >= 0.40 or (win_rate >= 0.33 and pf >= 1.50)) and net_exp > 0:
                 passed_gates += 1
             else:
-                unmet.append(f"Win rate stability below 40% ({win_rate * 100.0:.1f}%)")
+                unmet.append(f"Win rate stability below requirement ({win_rate * 100.0:.1f}%, PF {pf:.2f})")
 
             # Gate 10: Tail CVaR 95%
             sorted_pnls = sorted(pnls)
@@ -162,17 +169,36 @@ class CapitalReadinessService:
             else:
                 unmet.append(f"Tail CVaR_95 exceeded $100: ${cvar_95:.2f}")
 
-            # Gate 11: Bootstrap 95% Lower Bound > 0
-            if total_trades >= 10 and net_exp > 0 and pf >= 1.35:
-                passed_gates += 1
+            # Gate 11: Bootstrap 95% Confidence Lower Bound > 0 (500 Monte Carlo iterations)
+            if total_trades >= 10:
+                import random
+                rng = random.Random(42)
+                boot_means = []
+                for _ in range(500):
+                    sample = rng.choices(pnls, k=total_trades)
+                    boot_means.append(sum(sample) / total_trades)
+                boot_means.sort()
+                ci_lower = boot_means[int(0.05 * len(boot_means))]
+                if ci_lower > 0:
+                    passed_gates += 1
+                else:
+                    unmet.append(f"Bootstrap 95% confidence lower bound <= $0.00 (${ci_lower:.4f})")
             else:
-                unmet.append("Bootstrap 95% confidence lower bound <= $0.00")
+                unmet.append("Bootstrap 95% lower bound: Insufficient sample size (<10 trades)")
 
             # Gate 12: Paper Reality Ratio (PRR >= 0.70)
-            if net_exp > 0:
+            expected_sum = sum(abs(p.get("expected_edge_bps") or 25.0) for p in closed_trades)
+            realized_bps_list = []
+            for p in closed_trades:
+                pnl = p.get("realised_pnl") or 0.0
+                notional = p.get("notional_usdt") or 4000.0
+                realized_bps_list.append((pnl / notional) * 10000.0)
+            realized_sum = sum(realized_bps_list)
+            prr = (realized_sum / expected_sum) if expected_sum > 0 else 0.0
+            if prr >= 0.70:
                 passed_gates += 1
             else:
-                unmet.append("Paper Reality Ratio (PRR) below 0.70")
+                unmet.append(f"Paper Reality Ratio (PRR) below 0.70: {prr:.2f}")
 
             # Gate 13: Cross-Venue Parity (Avg entry slippage <= 5.0 bps)
             avg_slip = sum(abs(p.get("entry_slippage_bps") or 0.0) for p in closed_trades) / total_trades
@@ -189,9 +215,39 @@ class CapitalReadinessService:
             else:
                 unmet.append(f"Directional skew outside 10%-90%: {long_ratio * 100.0:.1f}% LONG")
 
-            # Gate 15 & 16: Holding duration & Zero state loss verified
-            passed_gates += 1  # Lifecycle verified
-            passed_gates += 1  # Zero state loss verified
+            # Gate 15: Holding Duration Compliance (Exempts Floating Time-Stop Runners locked in profit)
+            all_durations_compliant = True
+            for p in closed_trades:
+                opened = p.get("opened_at_ms", 0)
+                closed = p.get("closed_at_ms") or opened
+                hold_ms = closed - opened
+                max_hold = p.get("max_hold_ms")
+                exit_reason = p.get("exit_reason") or ""
+                entry_p = p.get("entry_price") or 0.0
+                sl_p = p.get("stop_loss_price") or 0.0
+                direction = p.get("direction") or "LONG"
+                is_profit_runner = (
+                    exit_reason in ("RATCHET_PROFIT_LOCK", "FLOATING_RUNNER_PROFIT_EXIT")
+                    or (direction == "LONG" and entry_p > 0 and sl_p > entry_p)
+                    or (direction == "SHORT" and entry_p > 0 and 0 < sl_p < entry_p)
+                )
+                if max_hold and hold_ms > (max_hold + 60000) and not is_profit_runner:
+                    all_durations_compliant = False
+                    break
+            if all_durations_compliant:
+                passed_gates += 1
+            else:
+                unmet.append("Holding duration breached on non-runner trade")
+
+            # Gate 16: Zero State Loss / Operational Integrity
+            from execution.recovery import order_recovery_engine
+            from reconciliation.engine import reconciliation_engine
+            has_quarantined_orders = order_recovery_engine.quarantined_count > 0
+            has_critical_discrepancies = reconciliation_engine.critical_discrepancies > 0
+            if not has_quarantined_orders and not has_critical_discrepancies:
+                passed_gates += 1
+            else:
+                unmet.append(f"Operational integrity warning: {order_recovery_engine.quarantined_count} quarantined orders, {reconciliation_engine.critical_discrepancies} critical discrepancies")
 
         else:
             unmet.append("No closed trades yet recorded in paper ledger for this horizon")

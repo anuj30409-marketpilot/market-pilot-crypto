@@ -209,6 +209,11 @@ class SymbolDerivativesTracker:
             return (self.spot_cvd_notional_usd_1m - mean) / std
         return 0.0
 
+    def is_spot_telemetry_stale(self, now_ms: Optional[int] = None) -> bool:
+        """Returns True if spot candle stream is stale (> 120s without update)."""
+        now = now_ms or now_utc_ms()
+        return self.last_spot_candle_time_ms > 0 and (now - self.last_spot_candle_time_ms) > 120_000
+
     def compute_spot_perp_divergence_z(self, now_ms: Optional[int] = None) -> float:
         """Computes Spot CVD z-score minus Perp CVD z-score.
 
@@ -217,7 +222,7 @@ class SymbolDerivativesTracker:
         Fail-safe (Amendment 4): If spot candle is > 120s stale, defaults to 0.0 neutral.
         """
         now = now_ms or now_utc_ms()
-        if self.last_spot_candle_time_ms > 0 and (now - self.last_spot_candle_time_ms) > 120_000:
+        if self.is_spot_telemetry_stale(now):
             return 0.0
         if len(self.recent_spot_cvds) < 10 or len(self.recent_cvd_notionals) < 10:
             return 0.0
@@ -287,6 +292,9 @@ class SymbolDerivativesTracker:
         else:
             pct = 50.0
 
+        is_spot_stale = self.is_spot_telemetry_stale(now_ms)
+        effective_quarantine = "DEGRADED_SPOT_STALE" if (is_spot_stale and quarantine_state == "NORMAL") else quarantine_state
+
         regime_state = classify_regime(
             symbol=self.symbol,
             recent_closes=self.recent_closes,
@@ -296,7 +304,7 @@ class SymbolDerivativesTracker:
             funding_zscore=funding_z,
             liquidation_intensity=liq_intensity,
             cvd_notional_zscore=cvd_z,
-            feed_quarantine=(quarantine_state != "NORMAL"),
+            feed_quarantine=(effective_quarantine != "NORMAL"),
             feed_latency_ms=0,
             timestamp_ms=now_ms,
         )
@@ -328,7 +336,7 @@ class SymbolDerivativesTracker:
             liquidation_intensity=liq_intensity,
             liquidation_oi_impact=liq_oi_impact,
             regime=regime_state.primary_regime.value,
-            quarantine_state=quarantine_state,
+            quarantine_state=effective_quarantine,
             state_time_ms=self.last_candle_time_ms or now_ms,
             created_at_iso=ms_to_iso(now_ms)
         )
