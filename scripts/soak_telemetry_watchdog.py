@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Market Pilot Crypto: 24–48h Live Soak & Forensic Telemetry Watchdog.
+"""Market Pilot Crypto: Live Soak & Forensic Telemetry Watchdog.
 
 Performs read-only forensic audits of post-deployment trade execution against
 the live Oracle VM 2 database (or local mirror):
-1. Verifies Maker execution fee reduction (2.0 bps Maker vs 4.0 bps Taker).
+1. Verifies two-leg Maker fee reduction (2.0 bps Maker vs 4.0 bps Taker on entry AND take-profit exit).
 2. Audits exit reasons (verifying STAGNATION_EXIT is 0 and observing STI).
 3. Tracks isolated desk metrics for Strong Quant ($10k) and Overmind AI ($10k).
-4. Analyzes S2 Orderbook Scalper barrier reachability.
+4. Integrates with the 16 Capital Readiness Gates (core/readiness.py) across Epoch 2.
 
 Usage:
-    python scripts/soak_telemetry_watchdog.py [--remote] [--db-path PATH] [--since-ms EPOCH_MS] [--since-hours H]
+    python scripts/soak_telemetry_watchdog.py [--remote] [--epoch 2] [--gates] [--json]
 """
 import os
 import sys
@@ -28,8 +28,11 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-# Default to Oracle VM 2 deployment timestamp (Mon 2026-10-12 13:50:00 UTC)
-DEFAULT_DEPLOY_TS_MS = 1791813000000
+# Epoch 2 Start: Tue 2026-10-27 09:56:40 UTC (Commit 6c62475)
+EPOCH_2_START_MS = 1793095000000
+# Epoch 1 Deploy: Mon 2026-10-12 13:50:00 UTC
+EPOCH_1_START_MS = 1791813000000
+
 DEFAULT_VM2_IP = "129.154.244.236"
 DEFAULT_REMOTE_DB = "/home/ubuntu/market-pilot-crypto/data/crypto_research.db"
 
@@ -45,7 +48,7 @@ def ms_to_utc_str(ms: Optional[int]) -> str:
 
 
 def load_trades_from_db(db_path: str, since_ms: int) -> List[Dict[str, Any]]:
-    """Reads closed paper positions opened at or after since_ms."""
+    """Reads paper positions opened at or after since_ms."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     c = conn.cursor()
@@ -88,8 +91,38 @@ print(json.dumps(trades))
     return trades
 
 
-def analyze_soak_telemetry(trades: List[Dict[str, Any]], since_ms: int) -> Dict[str, Any]:
-    """Computes comprehensive institutional telemetry on post-deploy trades."""
+def load_readiness_remote(ip: str, epoch: str = "EPOCH_2") -> Dict[str, Any]:
+    """Fetches the Capital Readiness report from VM 2 via SSH."""
+    ssh_key = Path.home() / ".ssh" / "market-pilot-oracle"
+    if not ssh_key.exists():
+        return {}
+
+    python_snippet = f"""
+import sys, json
+sys.path.insert(0, '/home/ubuntu/market-pilot-crypto')
+try:
+    from core.readiness import capital_readiness_service
+    report = capital_readiness_service.get_readiness_report(epoch='{epoch}')
+    print(json.dumps(report))
+except Exception as e:
+    print(json.dumps({{"error": str(e)}}))
+"""
+    cmd = [
+        "ssh",
+        "-i", str(ssh_key),
+        "-o", "StrictHostKeyChecking=no",
+        f"ubuntu@{ip}",
+        "python3 -"
+    ]
+    try:
+        res = subprocess.run(cmd, input=python_snippet, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+        return json.loads(res.stdout.strip())
+    except Exception:
+        return {}
+
+
+def analyze_soak_telemetry(trades: List[Dict[str, Any]], since_ms: int, readiness_report: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Computes comprehensive institutional telemetry on post-deploy trades with two-leg fee savings."""
     closed_trades = [t for t in trades if t.get("status") == "CLOSED"]
     open_trades = [t for t in trades if t.get("status") == "OPEN"]
 
@@ -101,33 +134,55 @@ def analyze_soak_telemetry(trades: List[Dict[str, Any]], since_ms: int) -> Dict[
         else:
             desks["QUANT"].append(t)
 
-    # Fee Friction Analysis
+    # Auditor Amendment 6: Two-Leg Fee Savings Model
+    # Leg 1: Entry fee savings (Taker counterfactual 4.0 bps vs realized entry fee)
+    # Leg 2: Exit fee savings on TAKE_PROFIT exits (Taker counterfactual 4.0 bps vs resting Maker limit 2.0 bps)
     total_entry_fees = 0.0
     total_exit_fees = 0.0
     total_notional = 0.0
     maker_entries = 0
     taker_entries = 0
+    maker_tp_exits = 0
     entry_bps_list = []
+    entry_savings_usd = 0.0
+    exit_savings_usd = 0.0
 
     for t in closed_trades:
         n = float(t.get("notional_usdt") or 0.0)
         e_fee = float(t.get("entry_fee_usdt") or 0.0)
+        x_fee = float(t.get("exit_fee_usdt") or 0.0)
+        exit_reason = t.get("exit_reason") or "UNKNOWN"
+
         if n > 0:
             total_notional += n
             total_entry_fees += e_fee
-            bps = (e_fee / n) * 10_000.0
-            entry_bps_list.append(bps)
-            if bps <= 2.5:
+            total_exit_fees += x_fee
+
+            # Leg 1: Entry calculation
+            entry_bps = (e_fee / n) * 10_000.0
+            entry_bps_list.append(entry_bps)
+            counterfactual_entry_fee = n * 0.0004
+            entry_savings_usd += max(0.0, counterfactual_entry_fee - e_fee)
+
+            if entry_bps <= 2.5:
                 maker_entries += 1
             else:
                 taker_entries += 1
 
-    avg_entry_bps = sum(entry_bps_list) / len(entry_bps_list) if entry_bps_list else 0.0
-    # Estimated savings: baseline was 4.0 bps taker for all
-    estimated_taker_fee_total = (total_notional * 4.0 / 10_000.0)
-    actual_fee_savings_usd = max(0.0, estimated_taker_fee_total - total_entry_fees)
+            # Leg 2: Exit calculation (TAKE_PROFIT resting limits save 2.0 bps)
+            if exit_reason == "TAKE_PROFIT":
+                counterfactual_exit_fee = n * 0.0004
+                if x_fee > 0:
+                    exit_savings = max(0.0, counterfactual_exit_fee - x_fee)
+                    exit_savings_usd += exit_savings
+                    exit_bps = (x_fee / n) * 10_000.0
+                    if exit_bps <= 2.5:
+                        maker_tp_exits += 1
 
-    # Exit Reasons Breakdown
+    avg_entry_bps = sum(entry_bps_list) / len(entry_bps_list) if entry_bps_list else 0.0
+    total_fee_savings_usd = entry_savings_usd + exit_savings_usd
+
+    # Exit Reasons Breakdown & Invariant Audit
     exit_counts = {}
     exit_pnl = {}
     for t in closed_trades:
@@ -153,7 +208,7 @@ def analyze_soak_telemetry(trades: List[Dict[str, Any]], since_ms: int) -> Dict[
         wins = [t for t in d_trades if (t.get("realised_pnl") or 0.0) >= 0.005]
         losses = [t for t in d_trades if (t.get("realised_pnl") or 0.0) <= -0.005]
         bes = [t for t in d_trades if abs(t.get("realised_pnl") or 0.0) < 0.005]
-        
+
         realised_pnl = sum(t.get("realised_pnl") or 0.0 for t in d_trades)
         fees_paid = sum(t.get("total_fees_usdt") or 0.0 for t in d_trades)
         gross_pnl = realised_pnl + fees_paid
@@ -186,9 +241,12 @@ def analyze_soak_telemetry(trades: List[Dict[str, Any]], since_ms: int) -> Dict[
             "avg_entry_bps": avg_entry_bps,
             "maker_entries": maker_entries,
             "taker_entries": taker_entries,
-            "maker_ratio_pct": (maker_entries / len(closed_trades) * 100.0) if closed_trades else 0.0,
-            "fee_savings_usd": actual_fee_savings_usd,
-            "total_fees_paid": sum(t.get("total_fees_usdt") or 0.0 for t in closed_trades),
+            "maker_tp_exits": maker_tp_exits,
+            "maker_entry_ratio_pct": (maker_entries / len(closed_trades) * 100.0) if closed_trades else 0.0,
+            "entry_savings_usd": entry_savings_usd,
+            "exit_savings_usd": exit_savings_usd,
+            "total_fee_savings_usd": total_fee_savings_usd,
+            "total_fees_paid": total_entry_fees + total_exit_fees,
         },
         "exit_distribution": {
             "counts": exit_counts,
@@ -201,19 +259,20 @@ def analyze_soak_telemetry(trades: List[Dict[str, Any]], since_ms: int) -> Dict[
             "avg_hold_sec": sum(s2_hold_times_sec) / len(s2_hold_times_sec) if s2_hold_times_sec else 0.0,
             "exit_reasons": s2_exit_reasons,
         },
+        "readiness_report": readiness_report,
     }
 
 
 def print_report(res: Dict[str, Any]):
-    print("=" * 72)
-    print("MARKET PILOT CRYPTO: 24-48h LIVE SOAK FORENSIC TELEMETRY REPORT")
-    print("=" * 72)
-    print(f"Deployment Baseline Time: {res['since_utc']} (Epoch: {res['since_ms']})")
-    print(f"Total Trades Logged:     {res['total_opened']} (Closed: {res['closed_count']}, Active Open: {res['open_count']})")
-    print("-" * 72)
+    print("=" * 76)
+    print("MARKET PILOT CRYPTO: LIVE SOAK & READINESS MONITOR REPORT")
+    print("=" * 76)
+    print(f"Deployment Horizon:   {res['since_utc']} (Epoch ts: {res['since_ms']})")
+    print(f"Total Trades Logged:  {res['total_opened']} (Closed: {res['closed_count']}, Active Open: {res['open_count']})")
+    print("-" * 76)
 
-    # Desk Isolation Performance
-    print("1. DUAL-DESK PERFORMANCE BREAKDOWN:")
+    # 1. Desk Performance Breakdown
+    print("1. DUAL-DESK ISOLATED PERFORMANCE:")
     for d_name, s in res["desk_stats"].items():
         print(f"  [{d_name} DESK ($10,000 Capital)]")
         print(f"    Trades: {s['total_trades']} | Wins: {s['wins']} | Losses: {s['losses']} | BE: {s['bes']}")
@@ -226,22 +285,24 @@ def print_report(res: Dict[str, Any]):
         print(f"    Profit Factor: {s['profit_factor']:.2f}x")
         print()
 
-    # Fee Friction & Maker Execution
+    # 2. Fee Friction & Two-Leg Maker Execution (Auditor Amendment 6)
     fa = res["fee_analytics"]
-    print("2. MICROSTRUCTURE & FEE FRICTION VERIFICATION:")
-    maker_flag = "[EXCELLENT]" if fa["maker_ratio_pct"] >= 50.0 else "[MONITORING]"
-    print(f"  Maker Fill Ratio:     {maker_flag} {fa['maker_ratio_pct']:.1f}% ({fa['maker_entries']} Maker / {fa['taker_entries']} Taker)")
+    print("2. MICROSTRUCTURE & TWO-LEG MAKER FEE FRICTION SAVINGS:")
+    maker_flag = "[EXCELLENT]" if fa["maker_entry_ratio_pct"] >= 50.0 else "[MONITORING]"
+    print(f"  Maker Entry Ratio:    {maker_flag} {fa['maker_entry_ratio_pct']:.1f}% ({fa['maker_entries']} Maker / {fa['taker_entries']} Taker)")
     print(f"  Avg Entry Friction:   {fa['avg_entry_bps']:.2f} bps (Target: ~2.0 bps Maker vs 4.0 bps Taker)")
-    print(f"  Maker Fee Savings:    ${fa['fee_savings_usd']:.2f} preserved from taker friction")
+    print(f"  Entry Maker Savings:  ${fa['entry_savings_usd']:.2f}")
+    print(f"  TP Exit Maker Savings:${fa['exit_savings_usd']:.2f} ({fa['maker_tp_exits']} resting TP limits)")
+    print(f"  Total Saved vs Taker: ${fa['total_fee_savings_usd']:.2f} preserved from exchange taker drag")
     print(f"  Total Fees Incurred:  ${fa['total_fees_paid']:.2f}")
     print()
 
-    # Exit Reason Distribution & Invariants
+    # 3. Exit Invariant Audit
     ed = res["exit_distribution"]
     print("3. STRATEGY EXIT DISTRIBUTION & INVARIANT AUDIT:")
-    stag_alert = "[VIOLATION] Old code running!" if ed["stagnation_exits"] > 0 else "[CLEAN] Zero Stagnation Exits"
+    stag_alert = "[VIOLATION] Stagnation exits detected!" if ed["stagnation_exits"] > 0 else "[CLEAN] Zero Stagnation Exits (Noise Invariant Protected)"
     print(f"  STAGNATION_EXIT Check:    {stag_alert}")
-    print(f"  STI (Structural Thesis):  {ed['sti_exits']} trades invalidated on regime/flow inversion")
+    print(f"  STI (Structural Thesis):  {ed['sti_exits']} trades cleanly invalidated on regime/flow inversion")
     print("  Exit Reasons Detail:")
     if ed["counts"]:
         for reason, count in sorted(ed["counts"].items(), key=lambda x: x[1], reverse=True):
@@ -249,38 +310,59 @@ def print_report(res: Dict[str, Any]):
             pnl_str = f"${pnl:+.2f}"
             print(f"    * {reason:<30} Count: {count:<4} Net P&L: {pnl_str}")
     else:
-        print("    * No closed trades yet in post-deploy window.")
+        print("    * No closed trades yet in active horizon.")
     print()
 
-    # S2 Scalper Analytics
-    s2 = res["s2_scalper"]
-    print("4. ORDERBOOK SCALPER (STRAT_ORDERBOOK_MOMENTUM_V1) VITALS:")
-    print(f"  Trades Evaluated: {s2['trade_count']}")
-    if s2["trade_count"] > 0:
-        print(f"  Avg Duration:     {s2['avg_hold_sec']:.1f}s ({s2['avg_hold_sec']/60.0:.1f}m / 5.0m max)")
-        print(f"  Exit Breakdown:   {dict(s2['exit_reasons'])}")
-    else:
-        print("  No S2 trades recorded yet in post-deploy window.")
-    print("=" * 72)
+    # 4. 16 Capital Readiness Gates (if present)
+    rr = res.get("readiness_report")
+    if rr:
+        print("4. CAPITAL READINESS & PROMOTION GATES (INV-CRYPTO-001):")
+        print(f"  Overall Status:   {rr.get('overall_status', 'UNKNOWN')} ({rr.get('overall_mode', '')})")
+        print(f"  Promotion Policy: {rr.get('promotion_policy', '')}")
+        for desk_k in ("quant", "superhuman"):
+            d_rep = rr.get(desk_k, {})
+            if d_rep:
+                badge = d_rep.get("status_badge", "UNKNOWN")
+                print(f"  [{desk_k.upper()} DESK]: {badge}")
+                metrics = d_rep.get("metrics", {})
+                print(f"    Trades: {d_rep.get('trades_count', 0)}/{d_rep.get('trades_required', 120)} | Gates Passed: {d_rep.get('gates_passed', 0)}/{d_rep.get('gates_total', 16)}")
+                print(f"    Net Expectancy: ${metrics.get('net_expectancy_usd', 0.0):.4f}/trade | PF: {metrics.get('profit_factor', 0.0):.2f} | WR: {metrics.get('win_rate_pct', 0.0):.1f}%")
+        print()
+
+    print("=" * 76)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Live Soak & Telemetry Watchdog for Market Pilot Crypto")
+    parser = argparse.ArgumentParser(description="Live Soak & Readiness Telemetry Watchdog for Market Pilot Crypto")
     parser.add_argument("--remote", action="store_true", help="Query Oracle VM 2 directly via SSH")
     parser.add_argument("--ip", default=DEFAULT_VM2_IP, help="VM 2 IP address")
     parser.add_argument("--db-path", default=None, help="Local path to crypto_research.db")
-    parser.add_argument("--since-ms", type=int, default=DEFAULT_DEPLOY_TS_MS, help="Baseline deploy epoch ms")
-    parser.add_argument("--since-hours", type=float, default=None, help="Look back N hours instead of default deploy")
+    parser.add_argument("--epoch", choices=["1", "2", "all"], default="2", help="Epoch horizon: 2 (Maker Post-Only, default), 1 (Legacy), or all")
+    parser.add_argument("--since-ms", type=int, default=None, help="Explicit epoch ms override")
+    parser.add_argument("--since-hours", type=float, default=None, help="Look back N hours instead of epoch default")
+    parser.add_argument("--gates", action="store_true", help="Include live Capital Readiness Gates evaluation")
     parser.add_argument("--json", action="store_true", help="Output raw JSON instead of report")
     args = parser.parse_args()
 
-    since_ms = args.since_ms
-    if args.since_hours is not None:
+    # Determine baseline epoch timestamp
+    if args.since_ms is not None:
+        since_ms = args.since_ms
+    elif args.since_hours is not None:
         since_ms = int((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=args.since_hours)).timestamp() * 1000)
+    elif args.epoch == "2":
+        since_ms = EPOCH_2_START_MS
+    elif args.epoch == "1":
+        since_ms = EPOCH_1_START_MS
+    else:  # all
+        since_ms = 0
 
     trades = []
+    readiness_report = None
+
     if args.remote:
         trades = load_trades_remote(args.ip, DEFAULT_REMOTE_DB, since_ms)
+        if args.gates:
+            readiness_report = load_readiness_remote(args.ip, epoch=f"EPOCH_{args.epoch.upper()}" if args.epoch in ("1", "2") else "ALL_TIME")
     else:
         db_path = args.db_path
         if not db_path:
@@ -294,13 +376,20 @@ def main():
                     db_path = str(c)
                     break
         if not db_path or not os.path.exists(db_path):
-            # Fall back to remote query automatically if local DB is absent
             print(f"Local database not found. Defaulting to remote Oracle VM 2 query ({args.ip})...", file=sys.stderr)
             trades = load_trades_remote(args.ip, DEFAULT_REMOTE_DB, since_ms)
+            if args.gates:
+                readiness_report = load_readiness_remote(args.ip, epoch=f"EPOCH_{args.epoch.upper()}" if args.epoch in ("1", "2") else "ALL_TIME")
         else:
             trades = load_trades_from_db(db_path, since_ms)
+            if args.gates:
+                try:
+                    from core.readiness import capital_readiness_service
+                    readiness_report = capital_readiness_service.get_readiness_report(epoch=f"EPOCH_{args.epoch.upper()}" if args.epoch in ("1", "2") else "ALL_TIME")
+                except Exception:
+                    readiness_report = None
 
-    res = analyze_soak_telemetry(trades, since_ms)
+    res = analyze_soak_telemetry(trades, since_ms, readiness_report=readiness_report)
 
     if args.json:
         print(json.dumps(res, indent=2))

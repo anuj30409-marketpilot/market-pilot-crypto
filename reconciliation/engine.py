@@ -140,6 +140,42 @@ class ReconciliationEngine:
         self.discrepancies.extend(found_discrepancies)
         return [d.to_dict() for d in found_discrepancies]
 
+    def reconcile_shadow_positions(
+        self,
+        shadow_orders: List[dict],
+        testnet_positions: List[dict],
+    ) -> List[dict]:
+        """Audits testnet shadow orders against Delta Testnet positions in complete isolation (Auditor Amendment 4)."""
+        discrepancies = []
+        active_shadow_by_sym = {}
+        for s in shadow_orders:
+            sym = s.get("symbol", "").upper()
+            if sym and s.get("status") in ("FILLED", "OPEN", "NEW"):
+                active_shadow_by_sym[sym] = s
+
+        testnet_by_sym = {p.get("symbol", "").upper(): p for p in testnet_positions}
+
+        for sym, sh_order in active_shadow_by_sym.items():
+            if sym in testnet_by_sym:
+                t_pos = testnet_by_sym[sym]
+                expected_qty = float(sh_order.get("quantized_qty_base") or 0.0)
+                actual_qty = float(t_pos.get("quantity") or t_pos.get("qty_base") or 0.0)
+                if expected_qty > 0 and actual_qty > 0:
+                    var_pct = abs(actual_qty - expected_qty) / expected_qty
+                    if var_pct > self.size_tolerance_pct:
+                        disc = {
+                            "symbol": sym,
+                            "discrepancy_type": "SHADOW_SIZE_VARIANCE",
+                            "internal_value": expected_qty,
+                            "exchange_value": actual_qty,
+                            "variance_pct": round(var_pct * 100.0, 2),
+                            "severity": "INFO",
+                            "timestamp_ms": now_utc_ms(),
+                        }
+                        discrepancies.append(disc)
+                        logger.info("SHADOW RECONCILIATION: %s lot variance %.2f%% (quantized %.4f vs testnet %.4f)", sym, var_pct * 100, expected_qty, actual_qty)
+        return discrepancies
+
     async def reconcile_once(self) -> List[dict]:
         """Runs a single reconciliation pass comparing internal ledger to active broker."""
         try:

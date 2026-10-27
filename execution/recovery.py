@@ -25,6 +25,7 @@ class OrderRecoveryState(str, Enum):
     RESOLVED_OPEN = "RESOLVED_OPEN"
     RESOLVED_NOT_PLACED = "RESOLVED_NOT_PLACED"
     QUARANTINED_CRITICAL = "QUARANTINED_CRITICAL"
+    QUARANTINED_SHADOW = "QUARANTINED_SHADOW"  # Auditor Amendment 3: Testnet sandbox isolated
 
 
 class UnknownOrderRecord:
@@ -37,6 +38,7 @@ class UnknownOrderRecord:
         price: float,
         strategy_id: str,
         attempted_at_ms: int,
+        execution_mode: str = "LIVE",
     ):
         self.client_order_id = client_order_id
         self.symbol = symbol
@@ -45,6 +47,7 @@ class UnknownOrderRecord:
         self.price = price
         self.strategy_id = strategy_id
         self.attempted_at_ms = attempted_at_ms
+        self.execution_mode = execution_mode
         self.state = OrderRecoveryState.UNKNOWN_PENDING
         self.attempts = 0
         self.last_query_ms = 0
@@ -61,6 +64,7 @@ class UnknownOrderRecord:
             "price": self.price,
             "strategy_id": self.strategy_id,
             "attempted_at_ms": self.attempted_at_ms,
+            "execution_mode": self.execution_mode,
             "state": self.state.value if isinstance(self.state, OrderRecoveryState) else str(self.state),
             "attempts": self.attempts,
             "last_query_ms": self.last_query_ms,
@@ -120,6 +124,7 @@ class OrderRecoveryEngine:
         quantity: float,
         price: float,
         strategy_id: str,
+        execution_mode: str = "LIVE",
     ) -> UnknownOrderRecord:
         record = UnknownOrderRecord(
             client_order_id=client_order_id,
@@ -129,12 +134,13 @@ class OrderRecoveryEngine:
             price=price,
             strategy_id=strategy_id,
             attempted_at_ms=now_utc_ms(),
+            execution_mode=execution_mode,
         )
         self.pending_orders[client_order_id] = record
         self._persist(record)
         logger.warning(
-            "REGISTERED UNKNOWN ORDER: %s (%s %s qty=%.4f @ $%.2f) on %s",
-            client_order_id, symbol, side, quantity, price, strategy_id
+            "REGISTERED UNKNOWN ORDER: %s (%s %s qty=%.4f @ $%.2f mode=%s) on %s",
+            client_order_id, symbol, side, quantity, price, execution_mode, strategy_id
         )
         return record
 
@@ -203,6 +209,17 @@ class OrderRecoveryEngine:
                 logger.error("Recovery query attempt %d failed for %s: %s", attempt, client_order_id, e)
 
         # If exhausted all retries without resolution: QUARANTINE!
+        # Auditor Amendment 3: Testnet shadow orders NEVER trip the Level 3 Kill Switch
+        if record.execution_mode == "TESTNET_SHADOW":
+            record.state = OrderRecoveryState.QUARANTINED_SHADOW
+            record.resolution_notes = "Testnet shadow sandbox unreachable after 3 attempts. Isolated from live kill switch."
+            self._persist(record)
+            logger.warning(
+                "SHADOW ORDER RECOVERY TIMEOUT: %s marked QUARANTINED_SHADOW (sandbox isolated, production kill switch NOT tripped).",
+                client_order_id
+            )
+            return record.state
+
         record.state = OrderRecoveryState.QUARANTINED_CRITICAL
         record.resolution_notes = "Exchange unreachable after 3 attempts. Manual review required."
         self.quarantined_count += 1

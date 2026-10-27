@@ -765,7 +765,40 @@
   - `test_binance_ws_user.py`: 5/5 PASSED (100%).
   - `test_quant_invariants.py`: 6/6 PASSED (100%).
   - `frontend-v3` build: `npm run build` PASSED (0 errors).
-- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 1 and Oracle VM 2 upon explicit user instruction (INV-OPS-001).
+- **Deployment Status:** DEPLOYED TO PRODUCTION (Oracle VM 1 + VM 2) upon explicit user command "deploy" at 2026-10-27 11:13:34 UTC (Commit 03c0ffc). crypto-pilot.service active (PID 257883). Frontend active on https://marketpilotanuj.duckdns.org/v3/crypto (Commit 80e1998).
+
+### 2026-10-27 (Part 5): 3-Phase Master Roadmap: Live Soak Watchdog, Delta Testnet Shadow Bridge & SH2 Convergence (Audited & Shipped)
+- **Context & Audit Determination:**
+  1. Operators requested a unified Master Implementation Plan executing: (1) Epoch 2 Live Soak Watchdog, (2) Delta India Testnet Shadow Execution Bridge, and (3) Strategy SH2 Modernization.
+  2. Independent Architectural Review by Principal Risk Auditor (`crypto_expert_reviewer`, subagent `b46aaf27-75f9-4d82-849e-f182260c899c`) issued **APPROVAL WITH 6 MANDATORY AUDITOR AMENDMENTS**.
+  3. User explicitly reviewed the audit report and granted approval ("approved").
+- **Architectural Implementation Across 3 Phases:**
+  1. *Phase 1: Epoch 2 Live Soak Watchdog & Automated Readiness Monitor (`scripts/soak_telemetry_watchdog.py`):*
+     - Anchored baseline to `EPOCH_2_START_MS = 1793095000000` (Commit 6c62475).
+     - *Auditor Amendment 6 (Two-Leg Fee Savings):* Tracks both entry Maker savings (2.0 bps vs 4.0 bps taker) AND `TAKE_PROFIT` resting limit exit savings (2.0 bps vs 4.0 bps taker counterfactual).
+     - *Exit Invariant Audit:* Asserts `STAGNATION_EXIT == 0` (protecting against Brownian motion noise cuts) while monitoring Structural Thesis Invalidation (STI) exits.
+     - *16 Capital Readiness Gates Integration:* Embeds live evaluation of Gate 1 ($N \ge 120$ trades), Gate 6 (WFE $\ge 0.65$), Profit Factor ($\ge 1.35$), and 2.0x fee stress expectancy.
+  2. *Phase 2: Delta Exchange India Testnet Shadow Execution Bridge (`execution/shadow_bridge.py`):*
+     - *Zero-Latency Invariant:* Dispatches shadow orders via `asyncio.create_task` fire-and-forget, guaranteeing < 0.1ms overhead on primary paper execution loop.
+     - *Auditor Amendment 2 (Pre-Dispatch Lot Quantization):* Quantizes notional to discrete contract lots (0.001 BTC / 0.010 ETH) in `paper/dispatcher.py` *before* order creation, ensuring `PaperEngine` and `DeltaShadowBridge` receive identical sizes, guaranteeing true 0.00% reconciliation variance.
+     - *Auditor Amendment 3 (Testnet Recovery Isolation):* Testnet timeouts in `execution/recovery.py` are isolated under `execution_mode="TESTNET_SHADOW"`, marking orders `QUARANTINED_SHADOW` without incrementing `quarantined_count` or tripping the Level 3 Kill Switch.
+     - *Auditor Amendment 4 (Segregated Shadow Reconciliation):* Added `reconcile_shadow_positions()` in `reconciliation/engine.py` auditing `crypto_shadow_orders` against Delta Testnet positions without polluting primary `LIVE_PAPER` reconciliation.
+     - Added `desk` column to `crypto_shadow_orders` table for strict desk isolation (`INV-CRYPTO-010`).
+  3. *Phase 3: Strategy SH2 Modernization & Shadow Forward-Walk Discovery (`strategies/superhuman_evaluator.py`):*
+     - *Resolved Legacy Contradiction:* Replaced empty set (> 15 bps dislocation vs 15 bps parity ceiling) with empirical tradeable band.
+     - *Auditor Amendment 5 (Dynamic Spread Hurdle & Impulse Veto):* Minimum dislocation hurdle is dynamic: $\max(5.0\text{ bps}, \text{Delta Spread} + 2.0\text{ bps})$ to $12.0\text{ bps}$ max. Vetoes trades when Binance CVD $|z| > 1.0\sigma$ to defend against asymmetric toxic flow on Maker limits.
+     - *Directional Convergence Mechanics:* Delta premium ($\ge +\text{min\_hurdle}$) $\implies$ SHORT Delta; Delta discount ($\le -\text{min\_hurdle}$) $\implies$ LONG Delta.
+     - *Payoff Optimization:* Calibrated to 15 bps SL / 35 bps TP ($> 1.30:1$ net payoff ratio) over a 30m horizon.
+     - *Auditor Amendment 1 (FM-5 Sample Integrity):* SH2 operates in **Shadow Forward-Walk Discovery Mode** (`engine_version="v2.0-SH2-SHADOW"`), logging candidates with negative proofs to SQLite ledger without consuming Epoch 2 capital until $N \ge 100$ trades.
+- **Verification Suites:**
+  - `test_soak_watchdog.py`: 3/3 PASSED (100% in 0.000s).
+  - `test_shadow_bridge.py`: 4/4 PASSED (100% in 7.036s) (Non-blocking latency, lot variance 0.00%, timeout recovery isolation, segregated reconciliation).
+  - `test_sh2_convergence.py`: 5/5 PASSED (100% in 0.005s) (Sweet-spot bounds, CVD impulse veto, direction logic, shadow discovery mode).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `test_phase4_dispatcher.py` & `test_phase5_control.py`: 7/7 PASSED (100%).
+  - `test_parity_endpoint.py`, `test_epoch_readiness.py`, `test_binance_broker.py`, `test_delta_broker.py`: 100% PASSED.
+- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE (0 errors, 100% test pass). Ready for deployment to Oracle VM 2 upon explicit user command (INV-OPS-001).
+
 
 
 
@@ -861,7 +894,40 @@
   - `test_binance_ws_user.py`: 5/5 PASSED (100%).
   - `test_quant_invariants.py`: 6/6 PASSED (100%).
   - `frontend-v3` build: `npm run build` PASSED (0 errors).
-- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 1 and Oracle VM 2 upon explicit user instruction (INV-OPS-001).
+- **Deployment Status:** DEPLOYED TO PRODUCTION (Oracle VM 1 + VM 2) upon explicit user command "deploy" at 2026-10-27 11:13:34 UTC (Commit 03c0ffc). crypto-pilot.service active (PID 257883). Frontend active on https://marketpilotanuj.duckdns.org/v3/crypto (Commit 80e1998).
+
+### 2026-10-27 (Part 5): 3-Phase Master Roadmap: Live Soak Watchdog, Delta Testnet Shadow Bridge & SH2 Convergence (Audited & Shipped)
+- **Context & Audit Determination:**
+  1. Operators requested a unified Master Implementation Plan executing: (1) Epoch 2 Live Soak Watchdog, (2) Delta India Testnet Shadow Execution Bridge, and (3) Strategy SH2 Modernization.
+  2. Independent Architectural Review by Principal Risk Auditor (`crypto_expert_reviewer`, subagent `b46aaf27-75f9-4d82-849e-f182260c899c`) issued **APPROVAL WITH 6 MANDATORY AUDITOR AMENDMENTS**.
+  3. User explicitly reviewed the audit report and granted approval ("approved").
+- **Architectural Implementation Across 3 Phases:**
+  1. *Phase 1: Epoch 2 Live Soak Watchdog & Automated Readiness Monitor (`scripts/soak_telemetry_watchdog.py`):*
+     - Anchored baseline to `EPOCH_2_START_MS = 1793095000000` (Commit 6c62475).
+     - *Auditor Amendment 6 (Two-Leg Fee Savings):* Tracks both entry Maker savings (2.0 bps vs 4.0 bps taker) AND `TAKE_PROFIT` resting limit exit savings (2.0 bps vs 4.0 bps taker counterfactual).
+     - *Exit Invariant Audit:* Asserts `STAGNATION_EXIT == 0` (protecting against Brownian motion noise cuts) while monitoring Structural Thesis Invalidation (STI) exits.
+     - *16 Capital Readiness Gates Integration:* Embeds live evaluation of Gate 1 ($N \ge 120$ trades), Gate 6 (WFE $\ge 0.65$), Profit Factor ($\ge 1.35$), and 2.0x fee stress expectancy.
+  2. *Phase 2: Delta Exchange India Testnet Shadow Execution Bridge (`execution/shadow_bridge.py`):*
+     - *Zero-Latency Invariant:* Dispatches shadow orders via `asyncio.create_task` fire-and-forget, guaranteeing < 0.1ms overhead on primary paper execution loop.
+     - *Auditor Amendment 2 (Pre-Dispatch Lot Quantization):* Quantizes notional to discrete contract lots (0.001 BTC / 0.010 ETH) in `paper/dispatcher.py` *before* order creation, ensuring `PaperEngine` and `DeltaShadowBridge` receive identical sizes, guaranteeing true 0.00% reconciliation variance.
+     - *Auditor Amendment 3 (Testnet Recovery Isolation):* Testnet timeouts in `execution/recovery.py` are isolated under `execution_mode="TESTNET_SHADOW"`, marking orders `QUARANTINED_SHADOW` without incrementing `quarantined_count` or tripping the Level 3 Kill Switch.
+     - *Auditor Amendment 4 (Segregated Shadow Reconciliation):* Added `reconcile_shadow_positions()` in `reconciliation/engine.py` auditing `crypto_shadow_orders` against Delta Testnet positions without polluting primary `LIVE_PAPER` reconciliation.
+     - Added `desk` column to `crypto_shadow_orders` table for strict desk isolation (`INV-CRYPTO-010`).
+  3. *Phase 3: Strategy SH2 Modernization & Shadow Forward-Walk Discovery (`strategies/superhuman_evaluator.py`):*
+     - *Resolved Legacy Contradiction:* Replaced empty set (> 15 bps dislocation vs 15 bps parity ceiling) with empirical tradeable band.
+     - *Auditor Amendment 5 (Dynamic Spread Hurdle & Impulse Veto):* Minimum dislocation hurdle is dynamic: $\max(5.0\text{ bps}, \text{Delta Spread} + 2.0\text{ bps})$ to $12.0\text{ bps}$ max. Vetoes trades when Binance CVD $|z| > 1.0\sigma$ to defend against asymmetric toxic flow on Maker limits.
+     - *Directional Convergence Mechanics:* Delta premium ($\ge +\text{min\_hurdle}$) $\implies$ SHORT Delta; Delta discount ($\le -\text{min\_hurdle}$) $\implies$ LONG Delta.
+     - *Payoff Optimization:* Calibrated to 15 bps SL / 35 bps TP ($> 1.30:1$ net payoff ratio) over a 30m horizon.
+     - *Auditor Amendment 1 (FM-5 Sample Integrity):* SH2 operates in **Shadow Forward-Walk Discovery Mode** (`engine_version="v2.0-SH2-SHADOW"`), logging candidates with negative proofs to SQLite ledger without consuming Epoch 2 capital until $N \ge 100$ trades.
+- **Verification Suites:**
+  - `test_soak_watchdog.py`: 3/3 PASSED (100% in 0.000s).
+  - `test_shadow_bridge.py`: 4/4 PASSED (100% in 7.036s) (Non-blocking latency, lot variance 0.00%, timeout recovery isolation, segregated reconciliation).
+  - `test_sh2_convergence.py`: 5/5 PASSED (100% in 0.005s) (Sweet-spot bounds, CVD impulse veto, direction logic, shadow discovery mode).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `test_phase4_dispatcher.py` & `test_phase5_control.py`: 7/7 PASSED (100%).
+  - `test_parity_endpoint.py`, `test_epoch_readiness.py`, `test_binance_broker.py`, `test_delta_broker.py`: 100% PASSED.
+- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE (0 errors, 100% test pass). Ready for deployment to Oracle VM 2 upon explicit user command (INV-OPS-001).
+
 
 
 

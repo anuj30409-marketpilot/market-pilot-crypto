@@ -515,8 +515,32 @@ class SQLiteStore:
             CREATE INDEX IF NOT EXISTS idx_paper_pos_desk
             ON crypto_paper_positions (desk, status, opened_at_ms DESC);
 
-            CREATE INDEX IF NOT EXISTS idx_paper_pos_exec_mode
-            ON crypto_paper_positions (execution_mode, desk, status, closed_at_ms DESC);
+            CREATE TABLE IF NOT EXISTS crypto_shadow_orders (
+                shadow_order_id   TEXT PRIMARY KEY,
+                client_order_id   TEXT NOT NULL,
+                desk              TEXT NOT NULL DEFAULT 'QUANT',
+                symbol            TEXT NOT NULL,
+                side              TEXT NOT NULL,
+                order_type        TEXT NOT NULL,
+                notional_usdt     REAL NOT NULL,
+                contracts         INTEGER NOT NULL,
+                quantized_qty_base REAL NOT NULL,
+                mark_price        REAL NOT NULL,
+                testnet_fill_price REAL,
+                ack_latency_ms    REAL NOT NULL,
+                exchange_order_id TEXT,
+                reported_fee_inr  REAL DEFAULT 0.0,
+                statutory_tds_inr REAL DEFAULT 0.0,
+                status            TEXT NOT NULL,
+                error_reason      TEXT,
+                created_at_ms     INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_crypto_shadow_time
+            ON crypto_shadow_orders (symbol, created_at_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_crypto_shadow_desk
+            ON crypto_shadow_orders (desk, created_at_ms DESC);
             """)
 
             # Run migrations for paper positions
@@ -524,6 +548,9 @@ class SQLiteStore:
             self._add_column_if_missing(conn, "crypto_paper_positions", "defense_tier1_applied", "INTEGER DEFAULT 0")
             self._add_column_if_missing(conn, "crypto_paper_positions", "execution_mode", "TEXT DEFAULT 'LIVE_PAPER'")
             self._add_column_if_missing(conn, "crypto_paper_positions", "qty_base", "REAL DEFAULT 0.0")
+
+            # Run migrations for order recovery ledger
+            self._add_column_if_missing(conn, "crypto_order_recovery_ledger", "execution_mode", "TEXT DEFAULT 'LIVE'")
 
             conn.commit()
 
@@ -696,6 +723,47 @@ class SQLiteStore:
             WHERE state IN ('UNKNOWN_PENDING', 'QUERYING_EXCHANGE')
             ORDER BY attempted_at_ms ASC;
             """)
+            return [dict(r) for r in cur.fetchall()]
+
+    def insert_shadow_order(self, data: dict):
+        """Inserts a shadow order execution record for latency and fill auditing."""
+        payload = dict(data)
+        payload.setdefault("desk", "QUANT")
+        payload.setdefault("reported_fee_inr", 0.0)
+        payload.setdefault("statutory_tds_inr", 0.0)
+        payload.setdefault("testnet_fill_price", None)
+        payload.setdefault("exchange_order_id", None)
+        payload.setdefault("error_reason", None)
+
+        with self._get_connection() as conn:
+            conn.execute("""
+            INSERT OR REPLACE INTO crypto_shadow_orders (
+                shadow_order_id, client_order_id, desk, symbol, side, order_type,
+                notional_usdt, contracts, quantized_qty_base, mark_price, testnet_fill_price,
+                ack_latency_ms, exchange_order_id, reported_fee_inr, statutory_tds_inr,
+                status, error_reason, created_at_ms
+            ) VALUES (
+                :shadow_order_id, :client_order_id, :desk, :symbol, :side, :order_type,
+                :notional_usdt, :contracts, :quantized_qty_base, :mark_price, :testnet_fill_price,
+                :ack_latency_ms, :exchange_order_id, :reported_fee_inr, :statutory_tds_inr,
+                :status, :error_reason, :created_at_ms
+            );
+            """, payload)
+            conn.commit()
+
+    def get_shadow_orders(self, limit: int = 100, desk: Optional[str] = None) -> List[dict]:
+        """Returns recent shadow orders for latency and reconciliation analysis."""
+        with self._get_connection() as conn:
+            if desk:
+                cur = conn.execute(
+                    "SELECT * FROM crypto_shadow_orders WHERE desk = ? ORDER BY created_at_ms DESC LIMIT ?",
+                    (desk.upper(), limit)
+                )
+            else:
+                cur = conn.execute(
+                    "SELECT * FROM crypto_shadow_orders ORDER BY created_at_ms DESC LIMIT ?",
+                    (limit,)
+                )
             return [dict(r) for r in cur.fetchall()]
 
 

@@ -137,44 +137,91 @@ def evaluate_superhuman_macro_regime(deriv: DerivativesState, ob: OrderbookSnaps
     )
 
 
-def evaluate_superhuman_cross_venue(deriv: DerivativesState, ob: OrderbookSnapshot) -> CandidateRecord:
+def evaluate_superhuman_cross_venue(deriv: DerivativesState, ob: OrderbookSnapshot, tracker=None) -> CandidateRecord:
+    """Superhuman Cross-Venue Basis Convergence Arbitrage (STRAT_SUPERHUMAN_CROSS_VENUE_V1).
+
+    Modernized with Auditor Amendments 1, 5, and 6:
+    1. Tradeable Sweet Spot: max(5.0, delta_spread_bps + 2.0) <= |dislocation| <= 12.0 bps.
+    2. Asymmetric Adverse Selection Defense: Vetoed if Binance CVD |z| > 1.0σ.
+    3. Directional Convergence:
+       - Delta premium (+basis >= min_hurdle) -> SHORT Delta perpetuals.
+       - Delta discount (-basis <= -min_hurdle) -> LONG Delta perpetuals.
+    4. Payoff Economics: 35 bps TP / 15 bps SL (> 1.30:1 net payoff ratio).
+    5. FM-5 Protocol: Evaluated in SHADOW forward-walk discovery mode until N >= 100.
+    """
     now_ms = now_utc_ms()
     cand_id = f"CAND-SH2-{deriv.symbol}-{now_ms}"
     rejections = []
 
-    spread_bps = ob.spread_bps
-    friction_bps = 8.0 + spread_bps + 3.0
-
-    # Cross-venue parity verification
+    # 1. Parity telemetry query
     ok_parity, parity_code, parity_tel = parity_engine.evaluate_parity(deriv.symbol, now_ms)
-    dislocation_bps = abs(parity_tel.get("dislocation_bps", 0.0))
-
     if not ok_parity:
-        rejections.append("REJECT_EXECUTION_UNCERTAINTY")
+        rejections.append(f"REJECT_EXECUTION_UNCERTAINTY_{parity_code}")
 
-    if dislocation_bps < 15.0:
-        rejections.append("REJECT_SIGNAL_THRESHOLD_NOT_MET")
+    binance_mark = float(parity_tel.get("binance_mark") or ob.mid_price or 0.0)
+    delta_mark = float(parity_tel.get("delta_mark") or 0.0)
+    delta_spread_bps = float(parity_tel.get("delta_spread_bps") or 2.0)
 
-    expected_edge_bps = dislocation_bps * 1.5
+    # 2. Signed basis calculation
+    if binance_mark > 0.0 and delta_mark > 0.0:
+        signed_basis_bps = ((delta_mark - binance_mark) / binance_mark) * 10_000.0
+    else:
+        signed_basis_bps = 0.0
+        rejections.append("REJECT_FEED_MARK_UNAVAILABLE")
+
+    abs_dislocation_bps = abs(signed_basis_bps)
+
+    # 3. Dynamic sweet-spot hurdle (Amendment 5)
+    min_hurdle_bps = max(5.0, delta_spread_bps + 2.0)
+    max_hurdle_bps = 12.0  # Buffer inside 15.0 bps parity gate
+
+    if abs_dislocation_bps < min_hurdle_bps:
+        rejections.append(f"REJECT_DISLOCATION_BELOW_SWEET_SPOT_{abs_dislocation_bps:.1f}LT{min_hurdle_bps:.1f}BPS")
+    elif abs_dislocation_bps > max_hurdle_bps:
+        rejections.append(f"REJECT_DISLOCATION_EXCEEDS_MAX_BUFFER_{abs_dislocation_bps:.1f}GT{max_hurdle_bps:.1f}BPS")
+
+    # 4. Global CVD impulse filter (Amendment 5: adverse selection defense)
+    cvd_z = getattr(deriv, "cvd_notional_usd_zscore", 0.0)
+    if abs(cvd_z) > 1.0:
+        rejections.append(f"REJECT_GLOBAL_IMPULSE_TOXIC_FLOW_CVD_Z_{cvd_z:+.2f}")
+
+    # 5. Direction determination
+    # Delta premium -> SHORT; Delta discount -> LONG
+    if signed_basis_bps >= min_hurdle_bps:
+        direction = "SHORT"
+    elif signed_basis_bps <= -min_hurdle_bps:
+        direction = "LONG"
+    else:
+        direction = "NEUTRAL"
+
+    # Microstructure economics (4.0 bps round-trip Maker friction)
+    friction_bps = 4.0
+    expected_edge_bps = abs_dislocation_bps * 2.5  # Reversion expansion
     expected_net_edge_bps = expected_edge_bps - friction_bps
 
-    if expected_net_edge_bps < 3.0:
-        rejections.append("REJECT_EDGE_TOO_SMALL")
+    if expected_net_edge_bps < 5.0:
+        rejections.append(f"REJECT_NET_EDGE_TOO_SMALL_{expected_net_edge_bps:.1f}BPS")
 
     decision = "ACCEPT" if not rejections else "REJECT"
-    decision_reason = "Accepted: Superhuman Cross-Venue Dislocation Edge" if not rejections else f"Rejected: {', '.join(rejections)}"
+    decision_reason = (
+        f"Accepted: Superhuman Cross-Venue Dislocation {direction} "
+        f"(Basis={signed_basis_bps:+.1f}bps, DeltaSpread={delta_spread_bps:.1f}bps, NetEdge={expected_net_edge_bps:.1f}bps)"
+        if not rejections else f"Rejected: {', '.join(rejections)}"
+    )
+
+    hypothetical_entry = (ob.best_ask if direction == "LONG" else ob.best_bid) if not rejections else ob.mid_price
 
     return CandidateRecord(
         candidate_id=cand_id,
         timestamp_ms=now_ms,
         symbol=deriv.symbol,
         origin="SUPERHUMAN",
-        engine_version="v2.0-SH",
-        model_version="deepseek-r1-crypto",
+        engine_version="v2.0-SH2-SHADOW",
+        model_version="deepseek-r1-cross-venue",
         signal_version="v2.0",
         decision=decision,
         decision_reason=decision_reason,
-        hypothetical_entry=ob.mid_price,
+        hypothetical_entry=hypothetical_entry,
         strategy_id=SH2_ID,
         strategy_version="1.0.0",
         feature_version="1.0",
@@ -543,33 +590,11 @@ class SuperhumanEvaluator:
 
             now_ms = now_utc_ms()
             c1 = evaluate_superhuman_macro_regime(deriv, ob, tracker=tracker)
-            # SH2 (CROSS_VENUE) and SH3 (VOLATILITY_EXPANSION) are PARKED per D6 / Amendment 4
-            c2 = CandidateRecord(
-                candidate_id=f"CAND-SH2-{upper}-{now_ms}",
-                timestamp_ms=now_ms,
-                symbol=upper,
-                origin="SUPERHUMAN",
-                engine_version="v2.0-SH2-PARKED",
-                model_version="deepseek-r1-cross-venue",
-                signal_version="v2.0",
-                decision="REJECT",
-                decision_reason="Strategy SH2 (Cross-Venue Dislocation) is PARKED pending dedicated latency-arbitrage feed.",
-                hypothetical_entry=ob.mid_price,
-                strategy_id=SH2_ID,
-                strategy_version="1.0.0",
-                feature_version="1.0",
-                parameter_version="1.0",
-                signal_score=0.0,
-                expected_edge_bps=0.0,
-                estimated_cost_bps=ob.spread_bps + 8.0,
-                expected_net_edge_bps=-8.0,
-                regime=deriv.regime,
-                rejection_codes=["REJECT_STRATEGY_PARKED"],
-                conversion_rate_applied=currency_service.get_rate("MARKET"),
-                research_venue="BINANCE",
-                execution_venue="DELTA_INDIA",
-                created_at_iso=ms_to_iso(now_ms),
-            )
+            # SH2 (CROSS_VENUE): Modernized & Active in Shadow Forward-Walk Discovery Mode (Auditor Amendments 1 & 5)
+            # Evaluates basis convergence in the 5.0 to 12.0 bps sweet spot, logging negative proofs to SQLite ledger
+            c2 = evaluate_superhuman_cross_venue(deriv, ob, tracker=tracker)
+
+            # SH3 (VOLATILITY_EXPANSION) remains PARKED pending multi-timeframe volatility squeeze model
             c3 = CandidateRecord(
                 candidate_id=f"CAND-SH3-{upper}-{now_ms}",
                 timestamp_ms=now_ms,

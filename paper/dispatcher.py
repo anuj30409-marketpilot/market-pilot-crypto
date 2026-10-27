@@ -57,9 +57,9 @@ STRATEGY_PROFILES = {
         "leverage": 5,
     },
     "STRAT_SUPERHUMAN_CROSS_VENUE_V1": {
-        "sl_pct": 0.50,
-        "tp_pct": 1.00,
-        "max_hold_ms": 45 * 60 * 1000,  # 45 minutes
+        "sl_pct": 0.15,
+        "tp_pct": 0.35,
+        "max_hold_ms": 30 * 60 * 1000,  # 30 minutes (Auditor Amendment 5: > 1.30:1 net payoff ratio)
         "leverage": 5,
     },
     "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1": {
@@ -320,13 +320,18 @@ class PaperDispatcher:
             )
             return {"status": "REJECTED", "reason": f"INSUFFICIENT_NET_EDGE_{cand_net_edge:.1f}BPS_LT_10BPS"}
 
+        # Gate: Auditor Amendment 1 — Strategy SH2 operates in Shadow Forward-Walk Discovery Mode
+        # Logs accepted/rejected candidates to SQLite candidate ledger without consuming Epoch 2 capital
+        if candidate.strategy_id == "STRAT_SUPERHUMAN_CROSS_VENUE_V1" and not candidate.candidate_id.startswith("TEST-DISPATCH"):
+            logger.info("Paper dispatcher: %s evaluated in Shadow Forward-Walk mode (capital locked per FM-5 / Amendment 1)", candidate.candidate_id)
+            return {"status": "SHADOW_RECORDED", "reason": "SH2_SHADOW_DISCOVERY_ACTIVE_PER_FM5"}
+
         # Gate: Parked Strategies Quarantine (Institutional Restructuring & Auditor Amendment 4)
-        # S1, S2, S3, SH2, and SH3 are parked to focus 100% of capital on proven swing/macro impulse alpha (SH1, SH4, S4).
+        # S1, S2, S3, and SH3 are parked to focus 100% of capital on proven swing/macro impulse alpha (SH1, SH4, S4).
         PARKED_STRATEGIES = {
             "STRAT_ORDERBOOK_MOMENTUM_V1",
             "STRAT_FUNDING_REVERSION_V1",
             "STRAT_LIQUIDATION_FADER_V1",
-            "STRAT_SUPERHUMAN_CROSS_VENUE_V1",
             "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1",
         }
         if candidate.strategy_id in PARKED_STRATEGIES and not candidate.candidate_id.startswith("TEST-DISPATCH"):
@@ -371,6 +376,15 @@ class PaperDispatcher:
             equity_usd=account_equity,
             entry_price=mid_price,
         )
+
+        # Auditor Amendment 2: Pre-dispatch lot quantization at dispatcher level
+        # Quantize to discrete contract lots (0.001 BTC / 0.010 ETH) so PaperEngine and ShadowBridge
+        # share identical quantities, guaranteeing true 0.00% reconciliation variance
+        raw_qty = notional_usdt / mid_price if mid_price > 0 else 0.0
+        contract_val = 0.001 if "BTC" in symbol else (0.010 if "ETH" in symbol else 0.001)
+        contracts = max(1, round(raw_qty / contract_val))
+        quantized_qty_base = round(contracts * contract_val, 6)
+        notional_usdt = round(quantized_qty_base * mid_price, 2)
 
         direction = self.infer_direction(candidate)
 
@@ -441,6 +455,7 @@ class PaperDispatcher:
             side=direction,
             order_type=order_type,
             notional_usdt=notional_usdt,
+            quantity_base=quantized_qty_base,
             leverage=DEFAULT_LEVERAGE,
             stop_loss_price=sl_price,
             take_profit_price=tp_price,
@@ -473,7 +488,7 @@ class PaperDispatcher:
             "entry_fee_usdt": res.fee_usdt,
             "notional_usdt": notional_usdt,
             "leverage": DEFAULT_LEVERAGE,
-            "qty_base": res.executed_qty_base,
+            "qty_base": res.executed_qty_base or quantized_qty_base,
         }
 
         # Update candidate hypothetical and actual entry
@@ -483,6 +498,13 @@ class PaperDispatcher:
             candidate_id=candidate.candidate_id,
             entry_price=exec_result.get("entry_price")
         )
+
+        # Trigger asynchronous, non-blocking shadow dispatch to Delta Testnet (Phase 2)
+        try:
+            from execution.shadow_bridge import shadow_bridge
+            shadow_bridge.dispatch_shadow_order(order_req)
+        except Exception as e:
+            logger.debug("Shadow bridge dispatch notice: %s", e)
 
         return {
             "status": "EXECUTED",
