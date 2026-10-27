@@ -151,10 +151,12 @@ async def open_paper_position(req: OpenPositionRequest):
 
 
 @app.get("/capital-readiness")
-def get_capital_readiness():
-    """Returns real capital readiness flags for Strong Quant and Superhuman AI desks."""
+def get_capital_readiness(
+    epoch: str = Query("EPOCH_2", description="EPOCH_2 | ALL_TIME | ROLLING_100")
+):
+    """Returns real capital readiness flags for Strong Quant and Superhuman AI desks across horizons."""
     from core.readiness import capital_readiness_service
-    return capital_readiness_service.get_readiness_report()
+    return capital_readiness_service.get_readiness_report(epoch=epoch)
 
 
 from paper.trade_copilot import evaluate_crypto_copilot

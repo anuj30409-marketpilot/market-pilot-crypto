@@ -11,6 +11,9 @@ from config.settings import settings, DATA_DIR
 from core.contracts import Candle1m, DerivativesState, CandidateRecord
 from core.state_machine import FeedStatus
 
+EPOCH_2_START_MS = 1793095000000  # 2026-10-27 09:56:40 UTC (Commit 6c62475: Maker Post-Only & Alpha Pruning)
+
+
 class SQLiteStore:
     def __init__(self, db_path: Optional[Path] = None):
         import os
@@ -621,6 +624,7 @@ class SQLiteStore:
         execution_mode: Optional[str] = "LIVE_PAPER",
         exclude_test: bool = True,
         limit: int = 100,
+        epoch: Optional[str] = None,
     ) -> List[dict]:
         with self._get_connection() as conn:
             clauses = []
@@ -647,6 +651,10 @@ class SQLiteStore:
                 clauses.append("opened_at_ms >= 1791268500000")
             elif version and version.upper() == "V1":
                 clauses.append("opened_at_ms < 1791268500000")
+            if epoch and epoch.upper() == "EPOCH_2":
+                clauses.append("opened_at_ms >= 1793095000000")
+            elif epoch and epoch.upper() == "EPOCH_1":
+                clauses.append("opened_at_ms < 1793095000000")
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             params.append(limit)
             cur = conn.execute(

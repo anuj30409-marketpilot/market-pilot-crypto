@@ -709,7 +709,41 @@
   - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
   - `test_phase5_control.py`: 3/3 PASSED (100%).
   - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
+- **Deployment Status:** DEPLOYED TO ORACLE VM 2 (Commit 524ef56, PID 256750). Service active (running), memory 134.0M / 600.0M. Endpoints /broker/status, /reconciliation/status, /currency operational and HEALTHY (total_discrepancies=0).
+
+### 2026-10-27 (Part 3): Dual-Horizon & Rolling Capital Readiness Framework (Audited & Shipped)
+- **Context & Audit Determination:**
+  1. Forensic empirical findings across 443 closed paper trades on Oracle VM 2 showed both desks burdened by sunk historical drag (-$463.24 in legacy taker fees; -$176.44 in S1 carry drift). Unsegmented 500-trade pooling created structural break distortion.
+  2. Independent Architectural Review by Principal Risk Auditor (`crypto_expert_reviewer`) issued **APPROVAL WITH 4 MANDATORY GOVERNANCE AMENDMENTS**.
+  3. User explicitly approved implementation ("proceed").
+- **Architectural Implementation:**
+  1. *Dual-Horizon Segmentation (`core/readiness.py` & `storage/sqlite_store.py`):*
+     - Defined `EPOCH_2_START_MS = 1793095000000` (2026-10-27 09:56:40 UTC, commit 6c62475).
+     - Epoch 1 (Legacy Baseline: trades 1 to 439) archived permanently in SQLite for negative proof audit (`INV-CRYPTO-013`). Zero data deleted.
+     - Epoch 2 (Maker Forward Walk): Evaluates the 16 Capital Readiness Gates ($N \ge 120$ trades, PF $\ge 1.35$) strictly on trades opened under the active Maker post-only regime.
+  2. *Auditor Amendment 1: Rolling Window Capital Lockout Invariant:*
+     - When `epoch="ROLLING_100"` is evaluated, `ready_for_real_capital` strictly returns `False` and `max_capital_allowed_usd = 0.0`. Rolling window is strictly diagnostic; promotion requires contiguous Epoch 2 trades ($N \ge 120$).
+  3. *Auditor Amendment 2: Chronological Ordering & Walk-Forward Efficiency (WFE) Fix:*
+     - Sorted closed trades by `opened_at_ms ASC` before splitting, fixing the legacy inverted WFE calculation.
+     - Expanded SQLite fetch limit from 500 to 2000 to eliminate position truncation.
+  4. *Auditor Amendment 3: Strict Entry Anchor in SQLite Store (`storage/sqlite_store.py`):*
+     - Anchored Epoch 2 filter strictly on trade entry timestamp: `opened_at_ms >= 1793095000000`. Trades opened prior belong strictly to Epoch 1.
+  5. *Auditor Amendment 4: API Backward Compatibility & Tri-Horizon Payload (`api/server.py`):*
+     - `GET /capital-readiness` supports `?epoch=EPOCH_2` (default), `ALL_TIME`, and `ROLLING_100`.
+     - Preserves top-level keys (`overall_status`, `overall_mode`, `quant`, `superhuman`, `promotion_policy`) for `frontend-v3` (`CryptoCapitalReadinessBanner.tsx`), while embedding `epoch_metadata`, `rolling_100`, and `all_time`.
+- **Verification Suites:**
+  - `test_epoch_readiness.py`: 5/5 PASSED (100%).
+  - `test_delta_broker.py`: 6/6 PASSED (100%).
+  - `test_binance_broker.py`: 5/5 PASSED (100%).
+  - `test_binance_ws_user.py`: 5/5 PASSED (100%).
+  - `test_maker_migration_and_pruning.py`: 4/4 PASSED (100%).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `test_crypto_broker_layer.py`: 5/5 PASSED (100%).
+  - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
+  - `test_phase5_control.py`: 3/3 PASSED (100%).
+  - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
 - **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 2 upon explicit user instruction (INV-OPS-001).
+
 
 ### 2026-10-27 (Part 2): Delta Exchange India Domestic Broker Adapter Implementation (Audited & Shipped)
 - **Context & Audit Determination:**
@@ -747,7 +781,41 @@
   - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
   - `test_phase5_control.py`: 3/3 PASSED (100%).
   - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
+- **Deployment Status:** DEPLOYED TO ORACLE VM 2 (Commit 524ef56, PID 256750). Service active (running), memory 134.0M / 600.0M. Endpoints /broker/status, /reconciliation/status, /currency operational and HEALTHY (total_discrepancies=0).
+
+### 2026-10-27 (Part 3): Dual-Horizon & Rolling Capital Readiness Framework (Audited & Shipped)
+- **Context & Audit Determination:**
+  1. Forensic empirical findings across 443 closed paper trades on Oracle VM 2 showed both desks burdened by sunk historical drag (-$463.24 in legacy taker fees; -$176.44 in S1 carry drift). Unsegmented 500-trade pooling created structural break distortion.
+  2. Independent Architectural Review by Principal Risk Auditor (`crypto_expert_reviewer`) issued **APPROVAL WITH 4 MANDATORY GOVERNANCE AMENDMENTS**.
+  3. User explicitly approved implementation ("proceed").
+- **Architectural Implementation:**
+  1. *Dual-Horizon Segmentation (`core/readiness.py` & `storage/sqlite_store.py`):*
+     - Defined `EPOCH_2_START_MS = 1793095000000` (2026-10-27 09:56:40 UTC, commit 6c62475).
+     - Epoch 1 (Legacy Baseline: trades 1 to 439) archived permanently in SQLite for negative proof audit (`INV-CRYPTO-013`). Zero data deleted.
+     - Epoch 2 (Maker Forward Walk): Evaluates the 16 Capital Readiness Gates ($N \ge 120$ trades, PF $\ge 1.35$) strictly on trades opened under the active Maker post-only regime.
+  2. *Auditor Amendment 1: Rolling Window Capital Lockout Invariant:*
+     - When `epoch="ROLLING_100"` is evaluated, `ready_for_real_capital` strictly returns `False` and `max_capital_allowed_usd = 0.0`. Rolling window is strictly diagnostic; promotion requires contiguous Epoch 2 trades ($N \ge 120$).
+  3. *Auditor Amendment 2: Chronological Ordering & Walk-Forward Efficiency (WFE) Fix:*
+     - Sorted closed trades by `opened_at_ms ASC` before splitting, fixing the legacy inverted WFE calculation.
+     - Expanded SQLite fetch limit from 500 to 2000 to eliminate position truncation.
+  4. *Auditor Amendment 3: Strict Entry Anchor in SQLite Store (`storage/sqlite_store.py`):*
+     - Anchored Epoch 2 filter strictly on trade entry timestamp: `opened_at_ms >= 1793095000000`. Trades opened prior belong strictly to Epoch 1.
+  5. *Auditor Amendment 4: API Backward Compatibility & Tri-Horizon Payload (`api/server.py`):*
+     - `GET /capital-readiness` supports `?epoch=EPOCH_2` (default), `ALL_TIME`, and `ROLLING_100`.
+     - Preserves top-level keys (`overall_status`, `overall_mode`, `quant`, `superhuman`, `promotion_policy`) for `frontend-v3` (`CryptoCapitalReadinessBanner.tsx`), while embedding `epoch_metadata`, `rolling_100`, and `all_time`.
+- **Verification Suites:**
+  - `test_epoch_readiness.py`: 5/5 PASSED (100%).
+  - `test_delta_broker.py`: 6/6 PASSED (100%).
+  - `test_binance_broker.py`: 5/5 PASSED (100%).
+  - `test_binance_ws_user.py`: 5/5 PASSED (100%).
+  - `test_maker_migration_and_pruning.py`: 4/4 PASSED (100%).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `test_crypto_broker_layer.py`: 5/5 PASSED (100%).
+  - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
+  - `test_phase5_control.py`: 3/3 PASSED (100%).
+  - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
 - **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 2 upon explicit user instruction (INV-OPS-001).
+
 
 
 
