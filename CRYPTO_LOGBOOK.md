@@ -832,9 +832,6 @@
   - `frontend-v3`: `npm run build` PASSED (0 errors in 133ms).
 - **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE (0 errors, 100% test pass). Ready for deployment to Oracle VM 1 and VM 2 upon explicit user command (INV-OPS-001).
 
-
-
-
 ### 2026-10-27 (Part 2): Delta Exchange India Domestic Broker Adapter Implementation (Audited & Shipped)
 - **Context & Audit Determination:**
   1. Horizon 1 live venue integration: Built institutional `DeltaIndiaBroker` adapter (`execution/delta_broker.py`) for Delta Exchange India domestic perpetuals.
@@ -993,6 +990,25 @@
   - `scripts/test_quant_invariants.py`: 6/6 Quantitative Invariants PASSED (100%).
   - `frontend-v3`: `npm run build` PASSED (0 errors in 133ms).
 - **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE (0 errors, 100% test pass). Ready for deployment to Oracle VM 1 and VM 2 upon explicit user command (INV-OPS-001).
+
+### 2026-10-27 (Part 7): Strategy SH2 & SH3 Shadow Forward-Walk Discovery Analytics Engine (Audited & Shipped)
+- **Context & Auditor Approval:**
+  1. Operators requested Option 3: a dedicated quantitative analytics CLI and telemetry exporter for Strategy SH2 (Cross-Venue Basis Convergence) and Strategy SH3 (Volatility Squeeze Expansion) operating in Shadow Forward-Walk Discovery Mode under Rule FM-5 ($N \ge 100$ Parameter Freeze).
+  2. Principal Systems Auditor (`crypto_expert_reviewer`, subagent `4f8bdbf2-8aef-4f37-b9fd-027f25aa9a5f`) issued **APPROVAL WITH 4 MANDATORY AMENDMENTS**.
+  3. User explicitly approved implementation ("approved").
+- **Implementation Details:**
+  1. `scripts/analyze_shadow_discovery.py`:
+     - *Amendment 1 (Signed Basis & India Premium Analysis):* Computes mean signed basis, median, skewness, and percentage of time Delta trades at a premium vs discount, alongside absolute dislocation quantiles ($p_{10}, p_{25}, p_{50}, p_{75}, p_{90}, p_{99}$) and magnitude histogram bins.
+     - *Amendment 2 (Sequential 5-Gate Microstructure Funnel):* Analyzes SH3 candidate attrition across Gate 1 (Compression) $\to$ Gate 2 (Price Piercing) $\to$ Gate 3 (Flow Confirmation) $\to$ Gate 4 (Leverage Shield) $\to$ Gate 5 (Parity Verification) $\to$ Yield.
+     - *Amendment 3 (Defensive Multi-Version Regex):* Safe pattern matching with native JSON array parsing fallbacks and `unparseable_rows_count` tracking.
+     - *Amendment 4 (VM 2 OOM Protection):* Defaults to `timestamp_ms >= EPOCH_2_START_MS` (`1793095000000`), explicit column projection, `cursor.fetchmany(2000)` batch streaming ($< 15\text{ MB}$ RAM), and `PRAGMA query_only = ON;`.
+  2. `scripts/test_shadow_discovery_analyzer.py`:
+     - Unit test suite verifying quantile interpolation, signed distribution statistics, mock DB extraction, and ANSI report formatting (3/3 PASSED in 0.003s).
+- **Live Empirical Findings on Oracle VM 2 (Epoch 2 Scope):**
+  - **Strategy SH2:** 346 evaluated, 2 shadow accepted ($0.58\%$ conv rate, 1 SHORT premium, 1 LONG discount). Mean basis: $+1.26\text{ bps}$, **India Premium Ratio: $95.2\%$ Premium** (confirming Delta Exchange India structural domestic premium). $74.0\%$ of intervals exhibit tight parity ($< 2\text{ bps}$); $24.0\%$ in sub-hurdle chop ($2-5\text{ bps}$); $1.9\%$ in the $5-8\text{ bps}$ sweet spot. Top veto bottlenecks: Sub-hurdle dislocation (102) and insufficient net edge (98).
+  - **Strategy SH3:** 346 evaluated (48 active under v2.0). Carter squeeze compression active in $0\%$ during post-deployment chop. Filtered 10 leverage traps lacking spot backing (mean spot divergence $z = -2.17\sigma$).
+- **Deployment Status:** COMMITTED & DEPLOYED TO VM 2. Script active on Oracle VM 2 with telemetry export to `data/shadow_discovery_summary.json`.
+
 
 
 
