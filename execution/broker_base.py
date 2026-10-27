@@ -90,6 +90,7 @@ class OrderExecutionResult:
     timestamp_ms: int = field(default_factory=now_utc_ms)
     raw_response: Optional[dict] = None
     error: Optional[str] = None
+    tds_inr: float = 0.0
 
     @property
     def is_success(self) -> bool:
@@ -147,6 +148,23 @@ class BrokerBalance:
     available_balance_usdt: float
     used_margin_usdt: float
     unrealised_pnl_usdt: float
+    total_equity_inr: float = 0.0
+    available_balance_inr: float = 0.0
+    tds_deducted_inr: float = 0.0
+    conversion_rate_inr: float = 0.0
+
+    def to_dict(self) -> dict:
+        return {
+            "desk": self.desk,
+            "total_equity_usdt": self.total_equity_usdt,
+            "available_balance_usdt": self.available_balance_usdt,
+            "used_margin_usdt": self.used_margin_usdt,
+            "unrealised_pnl_usdt": self.unrealised_pnl_usdt,
+            "total_equity_inr": self.total_equity_inr,
+            "available_balance_inr": self.available_balance_inr,
+            "tds_deducted_inr": self.tds_deducted_inr,
+            "conversion_rate_inr": self.conversion_rate_inr,
+        }
 
 
 class BaseCryptoBroker(ABC):

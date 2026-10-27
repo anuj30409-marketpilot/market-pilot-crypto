@@ -711,32 +711,44 @@
   - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
 - **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 2 upon explicit user instruction (INV-OPS-001).
 
-### 2026-10-27: Taker-to-Maker Post-Only Migration & Alpha Pruning (Approved & Implemented)
+### 2026-10-27 (Part 2): Delta Exchange India Domestic Broker Adapter Implementation (Audited & Shipped)
 - **Context & Audit Determination:**
-  1. Statistical Maturity Milestone: 439 closed paper trades recorded on Oracle VM 2 (236 Quant, 203 Superhuman). Logbook Rule FM-5 ($N \ge 100$ Strategy Freeze Protocol) formally satisfied and unlocked.
-  2. Forensic Empirical Findings: Taker fees ($463.24) accounted for 54.5% of total net drawdown (-$849.81). Macro swing alpha ($SH4$ gross +$20.76, `TIME_STOP` gross +$276.21) proved structurally sound, while $S1$ (-$176.44 net loss across 47 trades) suffered structural carry drift.
-  3. Independent Architectural Review by Principal Risk Auditor (`crypto_expert_reviewer`) issued **APPROVAL WITH 3 MANDATORY AMENDMENTS**.
+  1. Horizon 1 live venue integration: Built institutional `DeltaIndiaBroker` adapter (`execution/delta_broker.py`) for Delta Exchange India domestic perpetuals.
+  2. Independent Architectural Review by Principal Risk Auditor (`crypto_expert_reviewer`) issued **APPROVAL WITH 4 MANDATORY MICROSTRUCTURE AMENDMENTS**.
+  3. User explicitly gave the go-ahead ("proceed") following auditor review.
 - **Architectural Implementation:**
-  1. *Strategy Pruning (`paper/dispatcher.py`):*
-     - Permanently parked $S1$ (`STRAT_FUNDING_REVERSION_V1`) in `PARKED_STRATEGIES` alongside $S2$ and $S3$, halting capital bleed.
-     - Raised `min_net_edge_bps` conviction hurdle from $5.0\text{ bps}$ to **$10.0\text{ bps}$** to eliminate churn on market noise.
-  2. *Auditor Amendment 1 (Macro Impulse Maker Guardrails):*
-     - Added `STRAT_SUPERHUMAN_MACRO_REGIME_V1` to `MAKER_STRATEGIES` in `paper/dispatcher.py` (cutting entry fee from 4.0 bps to 2.0 bps).
-     - Applied a 2.0 bps adverse selection haircut in `paper/slippage.py` (vs 1.0 bps for pullbacks) to penalize momentum fills.
-     - Enforced a 30-second cancellation timeout in `execution/binance_broker.py` to prevent stale fills on trend reversals.
-  3. *Auditor Amendment 2 (Resting Take-Profit Maker Invariant & Ratchet Segregation):*
-     - Updated `paper/paper_engine.py` (`close_position` and `_check_sl_tp`) so resting `TAKE_PROFIT` exits are billed at the **Maker fee tier (2.0 bps)** with 0.0 slippage, matching exchange limit order realities.
-     - Strictly segregated and preserved all defensive stops (`STOP_LOSS`, `RATCHET_PROFIT_LOCK`, `STAGNATION_EXIT`) under the **Taker fee tier (4.0 bps + 1.5x gap risk)**.
+  1. *DeltaIndiaBroker Adapter (`execution/delta_broker.py`):*
+     - Inherits `BaseCryptoBroker` ABC and exports via `execution/__init__.py`.
+     - Defaults safely to Delta Exchange India Testnet (`https://testnet-api.delta.exchange`) unless `DELTA_TESTNET=false` is explicitly set (INV-CRYPTO-001).
+     - Implements HMAC-SHA256 authenticated query and body signing (`METHOD + timestamp + path + query_or_body`).
+  2. *Auditor Amendment 1: Pre-Dispatch Lot Quantization:*
+     - Delta contracts are discrete integer lots (`size`).
+     - Sizing quantized *before* order dispatch (`contracts = max(1, round(qty_base / contract_value))`, `qty_base_quantized = contracts * contract_value`).
+     - Eliminates reconciliation size variance (guaranteeing 0.00% variance vs exchange positions).
+  3. *Auditor Amendment 2: Dynamic Product Spec Discovery:*
+     - Dynamically discovers contract specifications on startup via `GET /v2/products`.
+     - Supports `BTCUSD` (ID 27, 0.001 BTC, tick 0.50) and `ETHUSD` (ID 3136, 0.010 ETH, tick 0.05) with robust local fallbacks.
+  4. *Auditor Amendment 3: Dynamic USDT/INR Derivation & Segregated 1% TDS Tracking:*
+     - Derived live implied USD/INR exchange rate from Delta tickers (`BTC_INR / BTCUSD` and `ETH_INR / ETHUSD`) per CONSTITUTION Article 10 (zero hardcoded currency constants).
+     - Tracks Indian Section 194S 1% TDS (`tds_inr`) in segregated fields (`OrderExecutionResult.tds_inr`, `BrokerBalance.tds_deducted_inr`) to keep strategy alpha expectancy unpolluted.
+  5. *Auditor Amendment 4: Pre-Trade Parity Gate Enforcement & Provenance (`INV-CRYPTO-021` & `INV-CRYPTO-013`):*
+     - Evaluates `parity_engine.evaluate_parity(symbol)` before order dispatch.
+     - Rejects orders if Delta spread > 15.0 bps or price dislocation vs Binance > 15.0 bps.
+     - Logs rejections with negative proof rationale into SQLite `crypto_candidate_ledger`.
+  6. *In-Flight Timeout Recovery Integration:*
+     - On HTTP 408/500, immediately registers with `order_recovery_engine.register_unknown_order()` into SQLite WAL recovery ledger.
 - **Verification Suites:**
+  - `test_delta_broker.py`: 6/6 PASSED (100%).
+  - `test_binance_broker.py`: 5/5 PASSED (100%).
+  - `test_binance_ws_user.py`: 5/5 PASSED (100%).
   - `test_maker_migration_and_pruning.py`: 4/4 PASSED (100%).
   - `test_quant_invariants.py`: 6/6 PASSED (100%).
-  - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
-  - `test_binance_ws_user.py`: 5/5 PASSED (100%).
-  - `test_binance_broker.py`: 5/5 PASSED (100%).
   - `test_crypto_broker_layer.py`: 5/5 PASSED (100%).
+  - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
   - `test_phase5_control.py`: 3/3 PASSED (100%).
   - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
 - **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 2 upon explicit user instruction (INV-OPS-001).
+
 
 
 

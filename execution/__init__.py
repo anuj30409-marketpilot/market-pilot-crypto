@@ -12,6 +12,7 @@ from execution.broker_base import (
 )
 from execution.paper_broker import PaperBroker, paper_broker
 from execution.binance_broker import BinanceFuturesBroker
+from execution.delta_broker import DeltaIndiaBroker
 from execution.factory import get_crypto_broker
 
 __all__ = [
@@ -19,6 +20,7 @@ __all__ = [
     "PaperBroker",
     "paper_broker",
     "BinanceFuturesBroker",
+    "DeltaIndiaBroker",
     "get_crypto_broker",
     "OrderRequest",
     "OrderExecutionResult",
