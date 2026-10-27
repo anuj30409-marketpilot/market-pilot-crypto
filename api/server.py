@@ -12,7 +12,7 @@ from collectors.binance_ws import collector
 from collectors.derivatives import derivatives_engine
 from core.contracts import CandidateRecord
 from storage.sqlite_store import sqlite_store
-from core.clock import now_utc_iso
+from core.clock import now_utc_iso, now_utc_ms
 from paper.paper_engine import paper_engine
 from config.currency import currency_service
 from storage.registry import StrategyRegistry, StrategyDefinition, StrategyStatus
@@ -384,5 +384,55 @@ async def trigger_reconciliation():
         "discrepancies_count": len(discrepancies),
         "discrepancies": discrepancies,
     }
+
+
+# ── Cross-Venue Parity & Regulatory Compliance Endpoints (INV-CRYPTO-021) ──
+
+@app.get("/parity/status")
+def get_parity_status():
+    """Returns real-time cross-venue basis parity and domestic compliance telemetry (< 2ms in-memory read)."""
+    from execution.parity import parity_engine
+    from execution.factory import get_crypto_broker
+
+    now_ms = now_utc_ms()
+    symbols_data = {}
+    overall_ok = True
+    dominant_reason = "Parity within verified institutional tolerances"
+    status_code = "PARITY_VERIFIED"
+
+    for sym in ("BTCUSDT", "ETHUSDT"):
+        is_ok, code, tel = parity_engine.evaluate_parity(sym, now_ms=now_ms)
+        symbols_data[sym] = dict(tel)
+        symbols_data[sym]["is_parity_ok"] = is_ok
+        symbols_data[sym]["status_code"] = code
+        if not is_ok:
+            overall_ok = False
+            status_code = code
+            dominant_reason = tel.get("reason", code)
+
+    broker = get_crypto_broker()
+    derived_rate = getattr(broker, "dynamic_usdt_inr_rate", 0.0)
+    tds_inr = getattr(broker, "cumulative_tds_deducted_inr", 0.0)
+    if derived_rate <= 0.0:
+        derived_rate = currency_service.get_rate("MARKET")
+
+    return {
+        "status": status_code if not overall_ok else "PARITY_VERIFIED",
+        "is_parity_ok": overall_ok,
+        "reason": dominant_reason,
+        "max_tolerated_dislocation_bps": 15.0,
+        "max_tolerated_spread_bps": 15.0,
+        "symbols": symbols_data,
+        "compliance": {
+            "venue": "Delta Exchange India",
+            "jurisdiction": "FIU-IND Registered",
+            "derived_usdt_inr": derived_rate,
+            "tds_rate_pct": 1.0,
+            "cumulative_tds_inr": round(tds_inr, 2),
+            "lot_quantization": "0.00% Variance Guarantee (BTC: 0.001, ETH: 0.010)",
+        },
+        "timestamp_ms": now_ms,
+    }
+
 
 

@@ -742,7 +742,31 @@
   - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
   - `test_phase5_control.py`: 3/3 PASSED (100%).
   - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
-- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 2 upon explicit user instruction (INV-OPS-001).
+- **Deployment Status:** DEPLOYED TO ORACLE VM 2 (Commit 004aee5, PID 257450). Service active (running), memory 136.5M / 600.0M. Endpoints /capital-readiness, /capital-readiness?epoch=ROLLING_100, /capital-readiness?epoch=ALL_TIME all operational and verified through VM 1 Nginx tunnel.
+
+### 2026-10-27 (Part 4): Delta Exchange India Parity & Compliance UI Card and Telemetry Endpoint (Audited & Shipped)
+- **Context & Audit Determination:**
+  1. With `DeltaIndiaBroker` polling live tickers on VM 2, operators required real-time observability into cross-venue basis dislocation, Delta bid-ask spread quality, live implied USDT/INR rates, and statutory 1% TDS on the frontend dashboard.
+  2. Independent Architectural Review by Principal Risk Auditor (`crypto_expert_reviewer`) issued **APPROVAL WITH 4 MANDATORY MICROSTRUCTURE AMENDMENTS**.
+  3. User explicitly approved implementation ("approved").
+- **Architectural Implementation:**
+  1. *Backend In-Memory Telemetry Endpoint (`api/server.py`):*
+     - *Auditor Amendment 1 (Zero-Outbound In-Memory Read SLA):* Implemented `GET /parity/status` reading strictly from in-memory objects (`parity_engine` and `DeltaIndiaBroker`) with < 2ms latency SLA and zero outbound HTTP calls.
+     - *Auditor Amendment 2 (15s Freshness Latch):* If feed staleness exceeds 15,000 ms, automatically emits `PARITY_DELTA_FEED_DISCONNECTED`.
+  2. *Frontend Parity & Compliance Card (`frontend-v3` on VM 1):*
+     - *Auditor Amendment 3 (Segregated Section 194S TDS Non-Contamination Layout):* Built `DeltaParityComplianceCard` rendering in `CryptoPaperDesk.tsx` with dedicated statutory TDS badge: *"Section 194S Statutory TDS (1%) · Form 26AS Tax Credit · Segregated from Alpha"*.
+     - *Auditor Amendment 4 (Coordinated 5s Polling & Graceful Degradation):* Hooked into React Query 5s refetch timer with graceful null-handling.
+     - Displays live BTC/ETH Basis Dislocation gauges (bps) vs 15.0 bps gate, Delta top-of-book spread vs 15.0 bps illiquidity gate, derived dynamic USDT/INR rate (Article 10), and 0.00% lot quantization guarantee.
+- **Verification Suites:**
+  - `test_parity_endpoint.py`: 3/3 PASSED (100% in 5ms).
+  - `test_epoch_readiness.py`: 5/5 PASSED (100%).
+  - `test_delta_broker.py`: 6/6 PASSED (100%).
+  - `test_binance_broker.py`: 5/5 PASSED (100%).
+  - `test_binance_ws_user.py`: 5/5 PASSED (100%).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `frontend-v3` build: `npm run build` PASSED (0 errors).
+- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 1 and Oracle VM 2 upon explicit user instruction (INV-OPS-001).
+
 
 
 ### 2026-10-27 (Part 2): Delta Exchange India Domestic Broker Adapter Implementation (Audited & Shipped)
@@ -814,7 +838,31 @@
   - `test_phase4_dispatcher.py`: 4/4 PASSED (100%).
   - `test_phase5_control.py`: 3/3 PASSED (100%).
   - `test_dual_desk_and_readiness.py`: 3/3 PASSED (100%).
-- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 2 upon explicit user instruction (INV-OPS-001).
+- **Deployment Status:** DEPLOYED TO ORACLE VM 2 (Commit 004aee5, PID 257450). Service active (running), memory 136.5M / 600.0M. Endpoints /capital-readiness, /capital-readiness?epoch=ROLLING_100, /capital-readiness?epoch=ALL_TIME all operational and verified through VM 1 Nginx tunnel.
+
+### 2026-10-27 (Part 4): Delta Exchange India Parity & Compliance UI Card and Telemetry Endpoint (Audited & Shipped)
+- **Context & Audit Determination:**
+  1. With `DeltaIndiaBroker` polling live tickers on VM 2, operators required real-time observability into cross-venue basis dislocation, Delta bid-ask spread quality, live implied USDT/INR rates, and statutory 1% TDS on the frontend dashboard.
+  2. Independent Architectural Review by Principal Risk Auditor (`crypto_expert_reviewer`) issued **APPROVAL WITH 4 MANDATORY MICROSTRUCTURE AMENDMENTS**.
+  3. User explicitly approved implementation ("approved").
+- **Architectural Implementation:**
+  1. *Backend In-Memory Telemetry Endpoint (`api/server.py`):*
+     - *Auditor Amendment 1 (Zero-Outbound In-Memory Read SLA):* Implemented `GET /parity/status` reading strictly from in-memory objects (`parity_engine` and `DeltaIndiaBroker`) with < 2ms latency SLA and zero outbound HTTP calls.
+     - *Auditor Amendment 2 (15s Freshness Latch):* If feed staleness exceeds 15,000 ms, automatically emits `PARITY_DELTA_FEED_DISCONNECTED`.
+  2. *Frontend Parity & Compliance Card (`frontend-v3` on VM 1):*
+     - *Auditor Amendment 3 (Segregated Section 194S TDS Non-Contamination Layout):* Built `DeltaParityComplianceCard` rendering in `CryptoPaperDesk.tsx` with dedicated statutory TDS badge: *"Section 194S Statutory TDS (1%) · Form 26AS Tax Credit · Segregated from Alpha"*.
+     - *Auditor Amendment 4 (Coordinated 5s Polling & Graceful Degradation):* Hooked into React Query 5s refetch timer with graceful null-handling.
+     - Displays live BTC/ETH Basis Dislocation gauges (bps) vs 15.0 bps gate, Delta top-of-book spread vs 15.0 bps illiquidity gate, derived dynamic USDT/INR rate (Article 10), and 0.00% lot quantization guarantee.
+- **Verification Suites:**
+  - `test_parity_endpoint.py`: 3/3 PASSED (100% in 5ms).
+  - `test_epoch_readiness.py`: 5/5 PASSED (100%).
+  - `test_delta_broker.py`: 6/6 PASSED (100%).
+  - `test_binance_broker.py`: 5/5 PASSED (100%).
+  - `test_binance_ws_user.py`: 5/5 PASSED (100%).
+  - `test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `frontend-v3` build: `npm run build` PASSED (0 errors).
+- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE. Ready for deployment to Oracle VM 1 and Oracle VM 2 upon explicit user instruction (INV-OPS-001).
+
 
 
 
