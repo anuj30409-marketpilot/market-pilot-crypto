@@ -31,6 +31,8 @@ logger = logging.getLogger("execution.paper_broker")
 
 class PaperBroker(BaseCryptoBroker):
     """Paper execution broker backed by realistic paper_engine."""
+    venue: str = "PAPER_SIMULATOR"
+    is_live_exchange: bool = False
 
     def __init__(self, engine: Optional[PaperEngine] = None):
         self.engine = engine or paper_engine

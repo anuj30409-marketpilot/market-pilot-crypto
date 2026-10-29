@@ -175,13 +175,13 @@ class PortfolioRiskController:
         recent_closed = [
             p for p in closed_positions
             if (p.get("closed_at_ms") or 0) >= one_day_ago_ms
-            and p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            and p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
             and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
         ]
         realised_24h = sum(p.get("realised_pnl") or 0.0 for p in recent_closed)
         unrealised_24h = sum(
             p.get("unrealised_pnl") or 0.0 for p in open_positions
-            if p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            if p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
         )
         net_24h_pnl = realised_24h + unrealised_24h
 
@@ -197,12 +197,12 @@ class PortfolioRiskController:
         initial_desk_capital = PAPER_CAPITAL_USDT  # $10,000 USDT per desk
         total_realised = sum(
             p.get("realised_pnl") or 0.0 for p in closed_positions
-            if p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            if p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
             and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
         )
         total_unrealised = sum(
             p.get("unrealised_pnl") or 0.0 for p in open_positions
-            if p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            if p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
         )
         cumulative_desk_pnl = total_realised + total_unrealised
         max_total_loss = -(initial_desk_capital * (TOTAL_DRAWDOWN_LIMIT_PCT / 100.0))
@@ -217,7 +217,7 @@ class PortfolioRiskController:
         valid_market_closed = [
             p for p in closed_positions
             if p.get("closed_at_ms")
-            and p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            and p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
             and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
         ]
         sorted_closed = sorted(
@@ -244,7 +244,7 @@ class PortfolioRiskController:
             p for p in closed_positions
             if p.get("symbol") == symbol.upper()
             and p.get("closed_at_ms")
-            and p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            and p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
             and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
         ]
         if recent_sym_closed:
@@ -398,8 +398,8 @@ class PaperDispatcher:
         summary = paper_engine.get_summary(desk=desk)
         account_equity = summary["capital_usdt"] + summary["net_pnl"]
         # Query open positions scoped to this desk so OVERMIND and QUANT maintain independent $10,000 books
-        desk_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk=desk, execution_mode="LIVE_PAPER", exclude_test=True)
-        closed_positions = sqlite_store.get_paper_positions(status="CLOSED", desk=desk, execution_mode="LIVE_PAPER", exclude_test=True, limit=50)
+        desk_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk=desk, execution_mode="ALL", exclude_test=True)
+        closed_positions = sqlite_store.get_paper_positions(status="CLOSED", desk=desk, execution_mode="ALL", exclude_test=True, limit=50)
 
         # 2. Get live orderbook
         if symbol not in orderbooks:
@@ -432,7 +432,7 @@ class PaperDispatcher:
         # 4a. Cross-Desk Directional Symbol Mutex (Auditor Approved: Option B & Amendment 1)
         # Prevents QUANT and OVERMIND from opening the exact same side on the exact same asset simultaneously
         # (e.g. if QUANT holds BTC LONG, OVERMIND cannot also BTC LONG, eliminating duplicate twin stop-outs)
-        all_firm_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk="ALL", execution_mode="LIVE_PAPER", exclude_test=True)
+        all_firm_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk="ALL", execution_mode="ALL", exclude_test=True)
         for pos in all_firm_open_positions:
             pos_desk = normalize_desk(pos.get("desk", "QUANT"))
             if pos_desk != desk and pos.get("symbol") == symbol and pos.get("direction") == direction:
@@ -511,7 +511,7 @@ class PaperDispatcher:
             max_hold_ms=max_hold_ms,
             risk_loss_usd=risk_loss_usd,
             stop_loss_distance_usd=sl_distance_usd,
-            execution_mode="LIVE_PAPER",
+            execution_mode="LIVE_EXCHANGE" if getattr(broker, "is_live_exchange", False) else "LIVE_PAPER",
         )
 
         res = await broker.open_order(order_req, orderbooks=orderbooks)
@@ -534,7 +534,7 @@ class PaperDispatcher:
         }
 
         # Auditor P0-2 Fix: If executed via live real broker, hydrate position into lifecycle supervisor
-        if getattr(broker, "venue", "") != "PAPER_SIMULATOR":
+        if getattr(broker, "is_live_exchange", False) is True:
             pos_id = res.position_id or res.exchange_order_id or client_order_id
             await paper_engine.hydrate_live_position(
                 position_id=pos_id,

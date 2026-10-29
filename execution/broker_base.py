@@ -169,6 +169,8 @@ class BrokerBalance:
 
 class BaseCryptoBroker(ABC):
     """Abstract base class for all crypto execution brokers."""
+    venue: str = "ABSTRACT"
+    is_live_exchange: bool = False
 
     @abstractmethod
     async def open_order(

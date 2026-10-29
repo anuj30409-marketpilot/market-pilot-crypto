@@ -991,7 +991,33 @@
   - `frontend-v3`: `npm run build` PASSED (0 errors in 133ms).
 - **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE (0 errors, 100% test pass). Ready for deployment to Oracle VM 1 and VM 2 upon explicit user command (INV-OPS-001).
 
-### 2026-10-27 (Part 7): Strategy SH2 & SH3 Shadow Forward-Walk Discovery Analytics Engine (Audited & Shipped)
+### 2026-10-29: Execution Mode Hardening & Broker Contract Unification (8 Auditor Amendments Implemented)
+- **Problem Statement:** Dashboard and Capital Readiness gates appeared empty ("crypto not trading"), despite the alpha daemon running continuously for 1d 13h and generating 30 real trades (27 closed with a 44.4% win rate, and 3 open BTC SHORT runners in +$128.79 floating profit).
+- **Root Cause:** In `paper/dispatcher.py:537`, inverted negative check `getattr(broker, "venue", "") != "PAPER_SIMULATOR"` failed because `PaperBroker` did not define class attribute `venue = "PAPER_SIMULATOR"`. Consequently, `"" != "PAPER_SIMULATOR"` evaluated to `True`, inadvertently tagging paper trades as `LIVE_EXCHANGE` in SQLite, while frontend and readiness endpoints filter strictly for `LIVE_PAPER`.
+- **Changes Applied (8 Integrated Auditor Amendments):**
+  1. `execution/broker_base.py`: Enforced typed class attributes `venue: str = "ABSTRACT"` and `is_live_exchange: bool = False` across all broker classes.
+  2. `execution/paper_broker.py`: Enforced `venue = "PAPER_SIMULATOR"` and `is_live_exchange = False`.
+  3. `execution/delta_broker.py` & `execution/binance_broker.py`: Enforced `is_live_exchange = True` and explicit venue strings (`DELTA_INDIA`, `BINANCE_FUTURES`).
+  4. `paper/dispatcher.py`:
+     - Line 401 & 402: Unblinded `desk_open_positions` and `closed_positions` queries to `execution_mode="ALL"`.
+     - Lines 178, 184, 200, 205, 220, 247: Updated all 6 internal `RiskController` filter gates to inspect `in ("LIVE_PAPER", "LIVE_EXCHANGE")`.
+     - Line 435: Cross-desk mutex queries `execution_mode="ALL"`.
+     - Line 514: Dynamically sets `OrderRequest.execution_mode` based on `broker.is_live_exchange`.
+     - Line 537: Affirmative check `if getattr(broker, "is_live_exchange", False) is True:`.
+  5. `paper/paper_engine.py`:
+     - Line 193: `hydrate_from_db()` queries `execution_mode="ALL"` to guarantee full rehydration on cold start.
+     - Line 458: `_calc_summary()` includes both `LIVE_PAPER` and `LIVE_EXCHANGE` in summary calculations.
+  6. `scripts/test_venue_contract.py`: Created comprehensive regression test asserting all 8 amendments.
+- **Verification Suites:**
+  - `scripts/test_venue_contract.py`: 7/7 tests PASSED in 0.015s (100%).
+  - `scripts/test_quant_invariants.py`: 6/6 Quantitative Invariants PASSED (100%).
+  - `scripts/test_phase1_stability.py`: 4/4 PASSED (100%).
+  - `scripts/test_phase2_readiness_parity.py`: 3/3 PASSED (100%).
+  - `scripts/test_phase3_execution_reconciliation.py`: 5/5 PASSED (100%).
+  - `scripts/test_phase4_dispatcher.py`: 4/4 PASSED (100%).
+  - `scripts/test_sh3_squeeze.py`: 6/6 PASSED (100%).
+- **Deployment Status:** LOCAL IMPLEMENTATION & COMPREHENSIVE VERIFICATION COMPLETE (0 errors, 100% test pass). Ready for Oracle VM 2 atomic deployment and SQLite backfill per INV-OPS-001.
+ow Forward-Walk Discovery Analytics Engine (Audited & Shipped)
 - **Context & Auditor Approval:**
   1. Operators requested Option 3: a dedicated quantitative analytics CLI and telemetry exporter for Strategy SH2 (Cross-Venue Basis Convergence) and Strategy SH3 (Volatility Squeeze Expansion) operating in Shadow Forward-Walk Discovery Mode under Rule FM-5 ($N \ge 100$ Parameter Freeze).
   2. Principal Systems Auditor (`crypto_expert_reviewer`, subagent `4f8bdbf2-8aef-4f37-b9fd-027f25aa9a5f`) issued **APPROVAL WITH 4 MANDATORY AMENDMENTS**.

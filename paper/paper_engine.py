@@ -190,7 +190,7 @@ class PaperEngine:
     def hydrate_from_db(self):
         """Hydrates in-memory positions from SQLite database on startup or restart."""
         try:
-            rows = sqlite_store.get_paper_positions(limit=1000)
+            rows = sqlite_store.get_paper_positions(execution_mode="ALL", limit=1000)
             for r in rows:
                 pid = r.get("position_id")
                 if pid and pid not in self._positions:
@@ -455,7 +455,7 @@ class PaperEngine:
         # Exclude synthetic test positions from production summary calculations
         sanitized = [
             p for p in positions_list
-            if getattr(p, "execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
+            if getattr(p, "execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
             and p.exit_reason not in ("TEST_CLOSE", "TEST_DISPATCH")
         ]
         open_pos = [p for p in sanitized if p.status == "OPEN"]

@@ -59,6 +59,8 @@ DEFAULT_PRODUCT_SPECS: Dict[str, dict] = {
 
 class DeltaIndiaBroker(BaseCryptoBroker):
     """Institutional broker adapter for Delta Exchange India (INV-CRYPTO-021)."""
+    venue: str = "DELTA_INDIA"
+    is_live_exchange: bool = True
 
     def __init__(
         self,

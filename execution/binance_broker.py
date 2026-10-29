@@ -49,6 +49,8 @@ SYMBOL_SPEC = {
 
 class BinanceFuturesBroker(BaseCryptoBroker):
     """Institutional broker adapter for Binance Futures (Testnet & Production)."""
+    venue: str = "BINANCE_FUTURES"
+    is_live_exchange: bool = True
 
     def __init__(
         self,
