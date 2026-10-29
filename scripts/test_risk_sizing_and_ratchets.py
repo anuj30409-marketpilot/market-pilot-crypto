@@ -5,7 +5,6 @@ import math
 import asyncio
 import numpy as np
 import pandas as pd
-import pytest
 
 from core.clock import now_utc_ms
 from core.contracts import CandidateRecord
