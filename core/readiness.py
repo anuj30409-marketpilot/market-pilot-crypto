@@ -15,20 +15,20 @@ Auditor Amendments Implemented:
    for frontend-v3 CryptoCapitalReadinessBanner while exposing multi-horizon payloads.
 """
 from typing import Dict, Any, List, Optional
-from storage.sqlite_store import sqlite_store, EPOCH_2_START_MS
+from storage.sqlite_store import sqlite_store, EPOCH_2_START_MS, EPOCH_3_START_MS
 
 
 class CapitalReadinessService:
     """Evaluates readiness flags for Strong Quant and Superhuman AI desks across horizons."""
 
-    def evaluate_desk(self, desk_name: str, epoch: str = "EPOCH_2") -> Dict[str, Any]:
-        norm_epoch = (epoch or "EPOCH_2").strip().upper()
-        if norm_epoch in ("ALL", "ALL_TIME"):
+    def evaluate_desk(self, desk_name: str, epoch: str = "EPOCH_3") -> Dict[str, Any]:
+        norm_epoch = (epoch or "EPOCH_3").strip().upper()
+        if norm_epoch in ("ALL", "ALL_TIME", "ROLLING_100"):
             store_epoch = None
-        elif norm_epoch == "ROLLING_100":
-            store_epoch = None
+        elif norm_epoch in ("EPOCH_3", "EPOCH_2", "EPOCH_1"):
+            store_epoch = norm_epoch
         else:
-            store_epoch = "EPOCH_2"
+            store_epoch = "EPOCH_3"
 
         # Amendment 2: Fetch with expanded limit (2000) to eliminate silent position truncation
         positions = sqlite_store.get_paper_positions(
@@ -215,7 +215,7 @@ class CapitalReadinessService:
             else:
                 unmet.append(f"Directional skew outside 10%-90%: {long_ratio * 100.0:.1f}% LONG")
 
-            # Gate 15: Holding Duration Compliance (Exempts Floating Time-Stop Runners locked in profit)
+            # Gate 15: Holding Duration Compliance (Exempts Floating Time-Stop Runners with Hard Ceiling)
             all_durations_compliant = True
             for p in closed_trades:
                 opened = p.get("opened_at_ms", 0)
@@ -227,17 +227,22 @@ class CapitalReadinessService:
                 sl_p = p.get("stop_loss_price") or 0.0
                 direction = p.get("direction") or "LONG"
                 is_profit_runner = (
-                    exit_reason in ("RATCHET_PROFIT_LOCK", "FLOATING_RUNNER_PROFIT_EXIT")
+                    exit_reason in ("RATCHET_PROFIT_LOCK", "FLOATING_RUNNER_PROFIT_EXIT", "RUNNER_MAX_HOLD_CEILING")
                     or (direction == "LONG" and entry_p > 0 and sl_p > entry_p)
                     or (direction == "SHORT" and entry_p > 0 and 0 < sl_p < entry_p)
                 )
-                if max_hold and hold_ms > (max_hold + 60000) and not is_profit_runner:
-                    all_durations_compliant = False
-                    break
+                if max_hold:
+                    abs_max_hold = min(int(max_hold * 2.5), 24 * 3600 * 1000)
+                    if hold_ms > (abs_max_hold + 60000):
+                        all_durations_compliant = False
+                        break
+                    if hold_ms > (max_hold + 60000) and not is_profit_runner:
+                        all_durations_compliant = False
+                        break
             if all_durations_compliant:
                 passed_gates += 1
             else:
-                unmet.append("Holding duration breached on non-runner trade")
+                unmet.append("Holding duration breached on non-runner trade or absolute ceiling exceeded")
 
             # Gate 16: Zero State Loss / Operational Integrity
             from execution.recovery import order_recovery_engine
@@ -284,9 +289,9 @@ class CapitalReadinessService:
             },
         }
 
-    def get_readiness_report(self, epoch: str = "EPOCH_2") -> Dict[str, Any]:
+    def get_readiness_report(self, epoch: str = "EPOCH_3") -> Dict[str, Any]:
         """Returns readiness report enforcing the 4 auditor amendments (Amendment 4)."""
-        norm_epoch = (epoch or "EPOCH_2").strip().upper()
+        norm_epoch = (epoch or "EPOCH_3").strip().upper()
         quant_eval = self.evaluate_desk("QUANT", epoch=norm_epoch)
         superhuman_eval = self.evaluate_desk("SUPERHUMAN", epoch=norm_epoch)
 
@@ -295,29 +300,32 @@ class CapitalReadinessService:
         report: Dict[str, Any] = {
             "overall_status": "READY_FOR_RESTRICTED_PILOT" if any_ready else "LOCKED",
             "overall_mode": "RESTRICTED_PILOT" if any_ready else "PAPER_SIMULATION_ONLY",
-            "promotion_policy": "INV-CRYPTO-001 (Human Managing Partner signoff + 16 Gates required on Epoch 2)",
+            "promotion_policy": "INV-CRYPTO-001 (Human Managing Partner signoff + 16 Gates required on active Epoch)",
             "active_epoch": norm_epoch,
             "epoch_metadata": {
-                "epoch_id": "EPOCH_2_MAKER_POST_ONLY",
-                "epoch_start_ms": EPOCH_2_START_MS,
-                "epoch_start_iso": "2026-10-27T09:56:40Z",
+                "epoch_id": "EPOCH_3_RISK_QUANTIZED" if norm_epoch == "EPOCH_3" else "EPOCH_2_MAKER_POST_ONLY",
+                "epoch_start_ms": EPOCH_3_START_MS if norm_epoch == "EPOCH_3" else EPOCH_2_START_MS,
+                "epoch_start_iso": "2026-10-29T05:30:00Z" if norm_epoch == "EPOCH_3" else "2026-10-27T09:56:40Z",
                 "trades_required": 120,
-                "description": "Maker Post-Only regime with S1 parked, 10.0 bps hurdle, and resting take-profit Maker fee",
+                "description": "Floor-quantized sizing, unfloored theoretical risk, binary horizon ratchets, and immutable runner ceiling",
             },
             "quant": quant_eval,
             "superhuman": superhuman_eval,
         }
 
-        # Embed all_time and rolling_100 horizons when evaluating Epoch 2 for complete UI visibility
-        if norm_epoch == "EPOCH_2":
-            report["rolling_100"] = {
-                "quant": self.evaluate_desk("QUANT", epoch="ROLLING_100"),
-                "superhuman": self.evaluate_desk("SUPERHUMAN", epoch="ROLLING_100"),
-            }
-            report["all_time"] = {
-                "quant": self.evaluate_desk("QUANT", epoch="ALL_TIME"),
-                "superhuman": self.evaluate_desk("SUPERHUMAN", epoch="ALL_TIME"),
-            }
+        # Embed alternate horizons for complete UI visibility
+        report["rolling_100"] = {
+            "quant": self.evaluate_desk("QUANT", epoch="ROLLING_100"),
+            "superhuman": self.evaluate_desk("SUPERHUMAN", epoch="ROLLING_100"),
+        }
+        report["epoch_2"] = {
+            "quant": self.evaluate_desk("QUANT", epoch="EPOCH_2"),
+            "superhuman": self.evaluate_desk("SUPERHUMAN", epoch="EPOCH_2"),
+        }
+        report["all_time"] = {
+            "quant": self.evaluate_desk("QUANT", epoch="ALL_TIME"),
+            "superhuman": self.evaluate_desk("SUPERHUMAN", epoch="ALL_TIME"),
+        }
 
         return report
 

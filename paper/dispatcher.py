@@ -7,6 +7,7 @@ Implements Phase 4 of the Quantitative Alpha OS:
 4. Orderbook-walk execution simulation with complete provenance linking to crypto_candidate_ledger.
 """
 import logging
+import math
 from typing import Dict, List, Optional, Tuple
 from core.clock import now_utc_ms
 from core.contracts import CandidateRecord
@@ -308,9 +309,9 @@ class PaperDispatcher:
         # Notional = risk_budget / total_adverse_move_pct
         notional_usdt = risk_budget_usd / max(0.001, total_adverse_move_pct)
 
-        # Guardrails: Min $50, Max 40% of account equity or MAX_POSITION_NOTIONAL_USDT
+        # Guardrails: Max 40% of account equity or MAX_POSITION_NOTIONAL_USDT (Unfloored Sizing - Auditor Amendment 2)
         max_allowed_notional = min(MAX_POSITION_NOTIONAL_USDT, equity_usd * 0.40)
-        notional_usdt = max(50.0, min(notional_usdt, max_allowed_notional))
+        notional_usdt = min(notional_usdt, max_allowed_notional)
         return notional_usdt, sl_pct, tp_pct, max_hold_ms
 
     def infer_direction(self, candidate: CandidateRecord) -> str:
@@ -418,14 +419,54 @@ class PaperDispatcher:
             entry_price=mid_price,
         )
 
-        # Auditor Amendment 2: Pre-dispatch lot quantization at dispatcher level
-        # Quantize to discrete contract lots (0.001 BTC / 0.010 ETH) so PaperEngine and ShadowBridge
-        # share identical quantities, guaranteeing true 0.00% reconciliation variance
+        # Auditor Amendment 2 & P0 Fix: Strict Downward Floor Lot Quantization
+        # Quantize to discrete contract lots (0.001 BTC / 0.010 ETH) using floor quantization with float epsilon.
         raw_qty = notional_usdt / mid_price if mid_price > 0 else 0.0
         contract_val = 0.001 if "BTC" in symbol else (0.010 if "ETH" in symbol else 0.001)
-        contracts = max(1, round(raw_qty / contract_val))
+        contracts = int(math.floor((raw_qty / contract_val) + 1e-9))
+
+        if contracts <= 0:
+            logger.warning(
+                "Paper dispatcher rejected %s (%s): raw_qty %.6f < min lot %.4f (notional=$%.2f, mid=$%.2f)",
+                candidate.candidate_id, strat_id, raw_qty, contract_val, notional_usdt, mid_price
+            )
+            sqlite_store.update_candidate_rejection(
+                candidate_id=candidate.candidate_id,
+                rejection_reason="RISK_REJECT_INSUFFICIENT_SIZE_FOR_MIN_LOT"
+            )
+            return {
+                "status": "REJECTED",
+                "reason": "RISK_REJECT_INSUFFICIENT_SIZE_FOR_MIN_LOT"
+            }
+
         quantized_qty_base = round(contracts * contract_val, 6)
         notional_usdt = round(quantized_qty_base * mid_price, 2)
+
+        # Recalculate exact post-quantization dollar risk with explicit decimal units
+        risk_budget_usd = account_equity * (DEFAULT_RISK_PER_TRADE_PCT / 100.0)
+        adverse_move_decimal = (sl_pct / 100.0) + (ESTIMATED_ROUNDTRIP_FRICTION_PCT / 100.0)
+        risk_loss_usd = round(notional_usdt * adverse_move_decimal, 2)
+
+        if risk_loss_usd > (risk_budget_usd + 0.01):
+            if contracts > 1:
+                contracts -= 1
+                quantized_qty_base = round(contracts * contract_val, 6)
+                notional_usdt = round(quantized_qty_base * mid_price, 2)
+                risk_loss_usd = round(notional_usdt * adverse_move_decimal, 2)
+
+            if risk_loss_usd > (risk_budget_usd + 0.01):
+                logger.warning(
+                    "Paper dispatcher rejected %s (%s): risk $%.2f exceeds budget $%.2f after quantization",
+                    candidate.candidate_id, strat_id, risk_loss_usd, risk_budget_usd
+                )
+                sqlite_store.update_candidate_rejection(
+                    candidate_id=candidate.candidate_id,
+                    rejection_reason=f"RISK_REJECT_POST_QUANTIZATION_BUDGET_EXCEEDED (risk ${risk_loss_usd:.2f} > budget ${risk_budget_usd:.2f})"
+                )
+                return {
+                    "status": "REJECTED",
+                    "reason": f"RISK_REJECT_POST_QUANTIZATION_BUDGET_EXCEEDED (risk ${risk_loss_usd:.2f} > budget ${risk_budget_usd:.2f})"
+                }
 
         direction = self.infer_direction(candidate)
 
@@ -470,7 +511,7 @@ class PaperDispatcher:
             tp_price = mid_price * (1.0 - (tp_pct / 100.0))
 
         sl_distance_usd = abs(mid_price - sl_price)
-        risk_loss_usd = notional_usdt * ((sl_pct / 100.0) + (ESTIMATED_ROUNDTRIP_FRICTION_PCT / 100.0))
+        risk_loss_usd = round(notional_usdt * ((sl_pct / 100.0) + (ESTIMATED_ROUNDTRIP_FRICTION_PCT / 100.0)), 2)
 
         # 6. Execute Order on Paper Desk
         logger.info(

@@ -184,6 +184,9 @@ class PaperEngine:
         # In-memory position store — position_id → PaperPosition
         self._positions: Dict[str, PaperPosition] = {}
         self._lock = asyncio.Lock()
+        # Cold-Boot Recovery Grace Window (Auditor Amendment 3)
+        self._boot_time_ms = now_utc_ms()
+        self._boot_grace_until_ms = self._boot_time_ms + (15 * 60 * 1000)  # 15 minutes
         sqlite_store.init_paper_tables()
         self.hydrate_from_db()
 
@@ -640,30 +643,40 @@ class PaperEngine:
         reason = ""
         gap = False
 
-        # Three-Tier Dynamic Ratchet (Auditor Calibrated Invariants):
-        # Tier 1 (+80 bps floating profit): Ratchet SL to Entry + 35 bps (locks +20 bps net profit after all fees & slippage)
-        # Tier 2 (+95 bps floating profit): Ratchet SL to Entry + 60 bps (locks +47 bps net profit)
-        # Tier 3 (+140 bps floating profit): Ratchet SL to Entry + 100 bps (locks +87 bps net profit, runs risk-free to 2.0% TP)
-        if pos.direction == "LONG":
-            t1_sl = pos.entry_price * 1.0035  # Entry + 35 bps net profit lock
-            t2_sl = pos.entry_price * 1.0060  # Entry + 60 bps net profit lock
-            t3_sl = pos.entry_price * 1.0100  # Entry + 100 bps net profit lock
+        # Calibrated Ratchet Engine (Auditor Amendment 1 / v2.5 Specification):
+        # Scalper & Short-Horizon strategies (TP <= 60 bps: S2, SH2, SH3) MUST NOT feature trailing ratchets
+        # because a 30 bps noise buffer cannot be maintained without turning net profit negative under taker friction.
+        # Macro and Swing strategies (TP >= 120 bps: S4, SH1, SH4, S1, S3) utilize calibrated 3-tier ratchets (+80, +95, +140 bps).
+        tp_distance_bps = 0.0
+        if pos.take_profit_price and pos.entry_price > 0:
+            tp_distance_bps = abs(pos.take_profit_price - pos.entry_price) / pos.entry_price * 10000.0
 
-            # Tier 3 check (+140 bps)
-            if mark >= pos.entry_price * 1.0140 and (not pos.stop_loss_price or pos.stop_loss_price < t3_sl):
-                pos.stop_loss_price = t3_sl
-                sqlite_store.upsert_paper_position(pos.to_dict())
-                logger.info(f"[PAPER RATCHET TIER-3] {pos.symbol} LONG SL raised to lock in +100bps profit @ {pos.stop_loss_price:.2f}")
-            # Tier 2 check (+95 bps)
-            elif mark >= pos.entry_price * 1.0095 and (not pos.stop_loss_price or pos.stop_loss_price < t2_sl):
-                pos.stop_loss_price = t2_sl
-                sqlite_store.upsert_paper_position(pos.to_dict())
-                logger.info(f"[PAPER RATCHET TIER-2] {pos.symbol} LONG SL raised to lock in +60bps profit @ {pos.stop_loss_price:.2f}")
-            # Tier 1 check (+80 bps)
-            elif mark >= pos.entry_price * 1.0080 and (not pos.stop_loss_price or pos.stop_loss_price < t1_sl):
-                pos.stop_loss_price = t1_sl
-                sqlite_store.upsert_paper_position(pos.to_dict())
-                logger.info(f"[PAPER RATCHET TIER-1] {pos.symbol} LONG SL raised to lock in +35bps profit @ {pos.stop_loss_price:.2f}")
+        is_short_horizon = (
+            tp_distance_bps <= 60.0 or 
+            pos.strategy_id in ("STRAT_ORDERBOOK_MOMENTUM_V1", "STRAT_SUPERHUMAN_CROSS_VENUE_V1", "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1")
+        )
+
+        if pos.direction == "LONG":
+            if not is_short_horizon:
+                t1_sl = pos.entry_price * 1.0035  # Entry + 35 bps net profit lock
+                t2_sl = pos.entry_price * 1.0060  # Entry + 60 bps net profit lock
+                t3_sl = pos.entry_price * 1.0100  # Entry + 100 bps net profit lock
+
+                # Tier 3 check (+140 bps)
+                if mark >= pos.entry_price * 1.0140 and (not pos.stop_loss_price or pos.stop_loss_price < t3_sl):
+                    pos.stop_loss_price = t3_sl
+                    sqlite_store.upsert_paper_position(pos.to_dict())
+                    logger.info(f"[PAPER RATCHET TIER-3] {pos.symbol} LONG SL raised to lock in +100bps profit @ {pos.stop_loss_price:.2f}")
+                # Tier 2 check (+95 bps)
+                elif mark >= pos.entry_price * 1.0095 and (not pos.stop_loss_price or pos.stop_loss_price < t2_sl):
+                    pos.stop_loss_price = t2_sl
+                    sqlite_store.upsert_paper_position(pos.to_dict())
+                    logger.info(f"[PAPER RATCHET TIER-2] {pos.symbol} LONG SL raised to lock in +60bps profit @ {pos.stop_loss_price:.2f}")
+                # Tier 1 check (+80 bps)
+                elif mark >= pos.entry_price * 1.0080 and (not pos.stop_loss_price or pos.stop_loss_price < t1_sl):
+                    pos.stop_loss_price = t1_sl
+                    sqlite_store.upsert_paper_position(pos.to_dict())
+                    logger.info(f"[PAPER RATCHET TIER-1] {pos.symbol} LONG SL raised to lock in +35bps profit @ {pos.stop_loss_price:.2f}")
 
             if pos.stop_loss_price and mark <= pos.stop_loss_price:
                 is_profit_ratchet = pos.stop_loss_price > pos.entry_price
@@ -671,25 +684,26 @@ class PaperEngine:
             elif pos.take_profit_price and mark >= pos.take_profit_price:
                 hit, reason, gap = True, "TAKE_PROFIT", False
         else:
-            t1_sl = pos.entry_price * 0.9965  # Entry - 35 bps net profit lock
-            t2_sl = pos.entry_price * 0.9940  # Entry - 60 bps net profit lock
-            t3_sl = pos.entry_price * 0.9900  # Entry - 100 bps net profit lock
+            if not is_short_horizon:
+                t1_sl = pos.entry_price * 0.9965  # Entry - 35 bps net profit lock
+                t2_sl = pos.entry_price * 0.9940  # Entry - 60 bps net profit lock
+                t3_sl = pos.entry_price * 0.9900  # Entry - 100 bps net profit lock
 
-            # Tier 3 check (+140 bps short)
-            if mark <= pos.entry_price * 0.9860 and (not pos.stop_loss_price or pos.stop_loss_price > t3_sl):
-                pos.stop_loss_price = t3_sl
-                sqlite_store.upsert_paper_position(pos.to_dict())
-                logger.info(f"[PAPER RATCHET TIER-3] {pos.symbol} SHORT SL lowered to lock in +100bps profit @ {pos.stop_loss_price:.2f}")
-            # Tier 2 check (+95 bps short)
-            elif mark <= pos.entry_price * 0.9905 and (not pos.stop_loss_price or pos.stop_loss_price > t2_sl):
-                pos.stop_loss_price = t2_sl
-                sqlite_store.upsert_paper_position(pos.to_dict())
-                logger.info(f"[PAPER RATCHET TIER-2] {pos.symbol} SHORT SL lowered to lock in +60bps profit @ {pos.stop_loss_price:.2f}")
-            # Tier 1 check (+80 bps short)
-            elif mark <= pos.entry_price * 0.9920 and (not pos.stop_loss_price or pos.stop_loss_price > t1_sl):
-                pos.stop_loss_price = t1_sl
-                sqlite_store.upsert_paper_position(pos.to_dict())
-                logger.info(f"[PAPER RATCHET TIER-1] {pos.symbol} SHORT SL lowered to lock in +35bps profit @ {pos.stop_loss_price:.2f}")
+                # Tier 3 check (+140 bps short)
+                if mark <= pos.entry_price * 0.9860 and (not pos.stop_loss_price or pos.stop_loss_price > t3_sl):
+                    pos.stop_loss_price = t3_sl
+                    sqlite_store.upsert_paper_position(pos.to_dict())
+                    logger.info(f"[PAPER RATCHET TIER-3] {pos.symbol} SHORT SL lowered to lock in +100bps profit @ {pos.stop_loss_price:.2f}")
+                # Tier 2 check (+95 bps short)
+                elif mark <= pos.entry_price * 0.9905 and (not pos.stop_loss_price or pos.stop_loss_price > t2_sl):
+                    pos.stop_loss_price = t2_sl
+                    sqlite_store.upsert_paper_position(pos.to_dict())
+                    logger.info(f"[PAPER RATCHET TIER-2] {pos.symbol} SHORT SL lowered to lock in +60bps profit @ {pos.stop_loss_price:.2f}")
+                # Tier 1 check (+80 bps short)
+                elif mark <= pos.entry_price * 0.9920 and (not pos.stop_loss_price or pos.stop_loss_price > t1_sl):
+                    pos.stop_loss_price = t1_sl
+                    sqlite_store.upsert_paper_position(pos.to_dict())
+                    logger.info(f"[PAPER RATCHET TIER-1] {pos.symbol} SHORT SL lowered to lock in +35bps profit @ {pos.stop_loss_price:.2f}")
 
             if pos.stop_loss_price and mark >= pos.stop_loss_price:
                 is_profit_ratchet = pos.stop_loss_price < pos.entry_price
@@ -776,29 +790,54 @@ class PaperEngine:
 
         # Time-stop check based on strategy lifecycle (e.g. 20m, 60m, 2h, 8h)
         if not hit and pos.max_hold_ms and elapsed_ms >= pos.max_hold_ms:
-            # Floating Time-Stop for Armored Winning Runners (Part 2 Institutional Payoff Calibration):
-            # If the position has locked in guaranteed net profit via ratchets, or is floating in profit (>= +35 bps),
-            # do NOT truncate the runner with a premature TIME_STOP market exit!
-            # Let the runner float risk-free until it hits full Take Profit or exits at the locked profit stop.
-            is_armored_profit = (
-                (pos.direction == "LONG" and pos.stop_loss_price and pos.stop_loss_price >= pos.entry_price * 1.0020) or
-                (pos.direction == "SHORT" and pos.stop_loss_price and pos.stop_loss_price <= pos.entry_price * 0.9980)
-            )
-            floating_pnl_bps = ((mark - pos.entry_price) / pos.entry_price * 10000.0) if pos.direction == "LONG" else ((pos.entry_price - mark) / pos.entry_price * 10000.0)
+            # Check Absolute Maximum Duration Ceiling: min(2.5 * max_hold, 24 hours) (Auditor Amendment 3 / v2.5)
+            absolute_max_hold_ms = min(int(pos.max_hold_ms * 2.5), 24 * 3600 * 1000)
+            absolute_deadline_ms = pos.opened_at_ms + absolute_max_hold_ms
+            now_ms = now_utc_ms()
 
-            if is_armored_profit or floating_pnl_bps >= 35.0:
-                # Runner is floating risk-free toward full +160 bps TP ($64 / ₹5,000 INR).
-                # If floating in profit >= 35 bps but stop loss not yet ratcheted to profit, lock in +20 bps now!
-                if pos.direction == "LONG" and (not pos.stop_loss_price or pos.stop_loss_price < pos.entry_price * 1.0020):
-                    pos.stop_loss_price = pos.entry_price * 1.0020
-                    sqlite_store.upsert_paper_position(pos.to_dict())
-                    logger.info(f"[FLOATING TIME-STOP RUNNER] {pos.symbol} LONG hold={elapsed_ms/3600000:.1f}h in profit ({floating_pnl_bps:.1f}bps). SL raised to lock +20bps @ {pos.stop_loss_price:.2f}. Runner permitted to float.")
-                elif pos.direction == "SHORT" and (not pos.stop_loss_price or pos.stop_loss_price > pos.entry_price * 0.9980):
-                    pos.stop_loss_price = pos.entry_price * 0.9980
-                    sqlite_store.upsert_paper_position(pos.to_dict())
-                    logger.info(f"[FLOATING TIME-STOP RUNNER] {pos.symbol} SHORT hold={elapsed_ms/3600000:.1f}h in profit ({floating_pnl_bps:.1f}bps). SL lowered to lock +20bps @ {pos.stop_loss_price:.2f}. Runner permitted to float.")
-            else:
-                hit, reason, gap = True, "TIME_STOP", False
+            if now_ms >= absolute_deadline_ms:
+                # Startup Recovery Grace Window check (Auditor Amendment 3 / v2.5):
+                # Defer exit only if startup grace is active, position was opened pre-boot, and within hard ceiling + 15m
+                is_boot_grace_active = (now_ms < getattr(self, "_boot_grace_until_ms", 0))
+                is_pre_boot_position = (pos.opened_at_ms < getattr(self, "_boot_time_ms", now_ms))
+                hard_ceiling_with_grace = absolute_deadline_ms + (15 * 60 * 1000)
+
+                if is_boot_grace_active and is_pre_boot_position and now_ms < hard_ceiling_with_grace:
+                    logger.info(
+                        f"[RUNNER BOOT GRACE] {pos.symbol} hold={elapsed_ms/3600000:.1f}h past deadline, "
+                        f"deferring exit during startup recovery grace window"
+                    )
+                else:
+                    hit, reason, gap = True, "RUNNER_MAX_HOLD_CEILING", False
+                    logger.info(
+                        f"[RUNNER MAX HOLD CEILING] {pos.symbol} hold={elapsed_ms/3600000:.1f}h reached absolute ceiling "
+                        f"({absolute_max_hold_ms/3600000:.1f}h). Triggering mandatory market exit."
+                    )
+
+            if not hit:
+                # Floating Time-Stop for Armored Winning Runners (Part 2 Institutional Payoff Calibration):
+                # If the position has locked in guaranteed net profit via ratchets, or is floating in profit (>= +35 bps),
+                # do NOT truncate the runner with a premature TIME_STOP market exit!
+                # Let the runner float risk-free until it hits full Take Profit or exits at the locked profit stop.
+                is_armored_profit = (
+                    (pos.direction == "LONG" and pos.stop_loss_price and pos.stop_loss_price >= pos.entry_price * 1.0020) or
+                    (pos.direction == "SHORT" and pos.stop_loss_price and pos.stop_loss_price <= pos.entry_price * 0.9980)
+                )
+                floating_pnl_bps = ((mark - pos.entry_price) / pos.entry_price * 10000.0) if pos.direction == "LONG" else ((pos.entry_price - mark) / pos.entry_price * 10000.0)
+
+                if is_armored_profit or floating_pnl_bps >= 35.0:
+                    # Runner is floating risk-free toward full +160 bps TP ($64 / ₹5,000 INR).
+                    # If floating in profit >= 35 bps but stop loss not yet ratcheted to profit, lock in +20 bps now!
+                    if pos.direction == "LONG" and (not pos.stop_loss_price or pos.stop_loss_price < pos.entry_price * 1.0020):
+                        pos.stop_loss_price = pos.entry_price * 1.0020
+                        sqlite_store.upsert_paper_position(pos.to_dict())
+                        logger.info(f"[FLOATING TIME-STOP RUNNER] {pos.symbol} LONG hold={elapsed_ms/3600000:.1f}h in profit ({floating_pnl_bps:.1f}bps). SL raised to lock +20bps @ {pos.stop_loss_price:.2f}. Runner permitted to float.")
+                    elif pos.direction == "SHORT" and (not pos.stop_loss_price or pos.stop_loss_price > pos.entry_price * 0.9980):
+                        pos.stop_loss_price = pos.entry_price * 0.9980
+                        sqlite_store.upsert_paper_position(pos.to_dict())
+                        logger.info(f"[FLOATING TIME-STOP RUNNER] {pos.symbol} SHORT hold={elapsed_ms/3600000:.1f}h in profit ({floating_pnl_bps:.1f}bps). SL lowered to lock +20bps @ {pos.stop_loss_price:.2f}. Runner permitted to float.")
+                else:
+                    hit, reason, gap = True, "TIME_STOP", False
 
         if hit:
             # Close inline — we're already under the lock

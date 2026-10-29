@@ -137,7 +137,8 @@ print(json.dumps({{'candles': candles[::-1], 'derivs': derivs[::-1]}}))
         df["vol_15m_bps"] = df["ret_1m_bps"].rolling(15).std()
         df["vol_60m_bps"] = df["ret_1m_bps"].rolling(60).std()
 
-        # 2. Parkinson & Garman-Klass Volatility (High/Low efficiency)
+        # 2. Parkinson Volatility (Per 1-minute bar, scaled to basis points)
+        # Formula: sigma_P = sqrt( ln(H/L)^2 / (4 * ln(2)) ) * 10,000 bps
         hl_ratio = np.log(df["high"] / df["low"].replace(0, 1.0)).replace([np.inf, -np.inf], 0.0)
         df["parkinson_vol_bps"] = (hl_ratio**2 / (4 * np.log(2))) ** 0.5 * 10_000.0
 
@@ -164,9 +165,12 @@ print(json.dumps({{'candles': candles[::-1], 'derivs': derivs[::-1]}}))
             df["cvd_delta_1m"] = cvd_series.diff()
             df["cvd_acceleration_1m"] = df["cvd_delta_1m"].diff()  # d²CVD / dt²
 
-            # Orderbook Flow Convexity: Ratio of Price Move to CVD Acceleration
+            # Orderbook Flow Convexity: Standardized Ratio of Price Acceleration to CVD Acceleration (Auditor v2.5)
             price_accel = df["ret_1m_bps"].diff()
-            df["absorption_ratio"] = price_accel / (df["cvd_acceleration_1m"].abs() + 1e-4)
+            cvd_accel_abs = df["cvd_acceleration_1m"].abs()
+            cvd_accel_std = cvd_accel_abs.rolling(60).std().replace(0, 1.0).fillna(1.0)
+            cvd_accel_norm = cvd_accel_abs / cvd_accel_std
+            df["absorption_ratio"] = (price_accel / (cvd_accel_norm + 1.0)).clip(-100.0, 100.0)
 
             # Basis Velocity & Acceleration
             if "basis_bps" in df.columns:
@@ -223,50 +227,85 @@ print(json.dumps({{'candles': candles[::-1], 'derivs': derivs[::-1]}}))
         tp_bps: float,
         sl_bps: float,
         friction_bps: float,
+        direction: str = "LONG",
     ) -> pd.DataFrame:
         df = df.sort_values("timestamp_ms").reset_index(drop=True)
         n = len(df)
         labels = np.zeros(n, dtype=int)
         realized_edges_bps = np.zeros(n, dtype=float)
+        ambiguous_flags = np.zeros(n, dtype=int)
 
         close_prices = df["close"].values
         high_prices = df["high"].values
         low_prices = df["low"].values
+        dir_upper = direction.upper()
+
+        # Path-dependent modeled fees (Auditor v2.5 Specification):
+        # TP limit fill: Maker/Maker (2.0 + 2.0 = 4.0 bps)
+        # SL market stop: Maker/Taker (2.0 + 4.0 = 6.0 bps + 2.0 bps modeled slippage = 8.0 bps)
+        tp_friction_bps = 4.0
+        sl_friction_bps = 8.0
+        time_exit_friction_bps = friction_bps
 
         for i in range(max(0, n - horizon_bars)):
             entry_p = close_prices[i]
             if entry_p <= 0:
                 continue
 
-            tp_target = entry_p * (1.0 + tp_bps / 10_000.0)
-            sl_target = entry_p * (1.0 - sl_bps / 10_000.0)
+            if dir_upper == "LONG":
+                tp_target = entry_p * (1.0 + tp_bps / 10_000.0)
+                sl_target = entry_p * (1.0 - sl_bps / 10_000.0)
+            else:  # SHORT
+                tp_target = entry_p * (1.0 - tp_bps / 10_000.0)
+                sl_target = entry_p * (1.0 + sl_bps / 10_000.0)
 
             hit_tp = False
             hit_sl = False
 
             for j in range(1, horizon_bars + 1):
                 idx = i + j
-                if low_prices[idx] <= sl_target:
+                if dir_upper == "LONG":
+                    bar_hit_sl = (low_prices[idx] <= sl_target)
+                    bar_hit_tp = (high_prices[idx] >= tp_target)
+                else:  # SHORT
+                    bar_hit_sl = (high_prices[idx] >= sl_target)
+                    bar_hit_tp = (low_prices[idx] <= tp_target)
+
+                # Ambiguous bar check (Auditor Amendment 4 / v2.5 Specification):
+                # When both barriers are touched within the same 1m candle, apply conservative stop-first policy
+                if bar_hit_sl and bar_hit_tp:
+                    ambiguous_flags[i] = 1
                     hit_sl = True
                     break
-                if high_prices[idx] >= tp_target:
+                elif bar_hit_sl:
+                    hit_sl = True
+                    break
+                elif bar_hit_tp:
                     hit_tp = True
                     break
 
             if hit_tp and not hit_sl:
-                net_edge = tp_bps - friction_bps
+                net_edge = tp_bps - tp_friction_bps
                 if net_edge > 0:
                     labels[i] = 1
                     realized_edges_bps[i] = net_edge
             elif hit_sl:
-                realized_edges_bps[i] = -(sl_bps + friction_bps)
+                labels[i] = -1
+                realized_edges_bps[i] = -(sl_bps + sl_friction_bps)
             else:
+                # Vertical time barrier expiration
                 exit_p = close_prices[i + horizon_bars]
-                move_bps = (exit_p - entry_p) / entry_p * 10_000.0
-                realized_edges_bps[i] = move_bps - friction_bps
+                if dir_upper == "LONG":
+                    move_bps = (exit_p - entry_p) / entry_p * 10_000.0
+                else:
+                    move_bps = (entry_p - exit_p) / entry_p * 10_000.0
+                net_edge = move_bps - time_exit_friction_bps
+                realized_edges_bps[i] = net_edge
+                labels[i] = 1 if net_edge > 0 else 0
 
         df["meta_label"] = labels
         df["net_edge_bps"] = realized_edges_bps
+        df["ambiguous_barrier_touch"] = ambiguous_flags
         return df
 
     def apply_triple_barrier_labels(
@@ -276,17 +315,18 @@ print(json.dumps({{'candles': candles[::-1], 'derivs': derivs[::-1]}}))
         tp_bps: float = 22.0,
         sl_bps: float = 18.0,
         friction_bps: float = ROUNDTRIP_MAKER_TAKER_FRICTION_BPS,
+        direction: str = "LONG",
     ) -> pd.DataFrame:
-        """Labels each bar using Triple Barrier Method net of roundtrip friction per symbol."""
+        """Labels each bar using Triple Barrier Method net of path-dependent friction per symbol and direction."""
         df = df.copy()
         if "symbol" in df.columns and df["symbol"].nunique() > 1:
             parts = [
-                self._label_single_symbol(sym_df.copy(), horizon_bars, tp_bps, sl_bps, friction_bps)
+                self._label_single_symbol(sym_df.copy(), horizon_bars, tp_bps, sl_bps, friction_bps, direction=direction)
                 for _, sym_df in df.groupby("symbol", sort=False)
             ]
             combined = pd.concat(parts, ignore_index=True)
             return combined.sort_values("timestamp_ms").reset_index(drop=True)
-        return self._label_single_symbol(df, horizon_bars, tp_bps, sl_bps, friction_bps)
+        return self._label_single_symbol(df, horizon_bars, tp_bps, sl_bps, friction_bps, direction=direction)
 
 
 class PurgedKFold:

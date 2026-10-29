@@ -201,12 +201,19 @@ def test_factory_failsafe_gates():
 async def test_dispatcher_integration():
     print("[5/5] Testing Dispatcher Integration with Abstract Broker...")
     from paper.dispatcher import paper_dispatcher
+    from paper.paper_engine import paper_engine
     from core.contracts import CandidateRecord
+
+    # Clean in-memory and database open positions so unit test starts with clean desk risk slate
+    paper_engine._positions.clear()
+    with sqlite_store._get_connection() as conn:
+        conn.execute("UPDATE crypto_paper_positions SET status = 'CLOSED' WHERE status = 'OPEN'")
+        conn.commit()
 
     candidate = CandidateRecord(
         candidate_id=f"TEST-DISPATCH-{now_utc_ms()}",
         timestamp_ms=now_utc_ms(),
-        symbol="BTCUSDT",
+        symbol="ETHUSDT",
         origin="QUANT",
         strategy_id="STRAT_ORDERBOOK_MOMENTUM_V1",
         signal_score=0.85,
@@ -220,9 +227,9 @@ async def test_dispatcher_integration():
     )
 
     from collectors.orderbook import BoundedOrderbook
-    ob = BoundedOrderbook("BTCUSDT", max_levels=20)
-    ob.apply_snapshot([["83000.0", "2.0"]], [["83001.0", "2.0"]], 1)
-    orderbooks = {"BTCUSDT": ob}
+    ob = BoundedOrderbook("ETHUSDT", max_levels=20)
+    ob.apply_snapshot([["3500.0", "10.0"]], [["3501.0", "10.0"]], 1)
+    orderbooks = {"ETHUSDT": ob}
 
     res = await paper_dispatcher.dispatch_candidate(candidate, orderbooks)
     assert res.get("status") == "EXECUTED", f"Dispatch failed: {res}"

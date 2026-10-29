@@ -12,6 +12,7 @@ from core.contracts import Candle1m, DerivativesState, CandidateRecord
 from core.state_machine import FeedStatus
 
 EPOCH_2_START_MS = 1793095000000  # 2026-10-27 09:56:40 UTC (Commit 6c62475: Maker Post-Only & Alpha Pruning)
+EPOCH_3_START_MS = 1793233000000  # 2026-10-29 05:30:00 UTC (Audited v2.5: Risk Quantization & Stationary Ratchets)
 
 
 class SQLiteStore:
@@ -642,6 +643,25 @@ class SQLiteStore:
                 )
             conn.commit()
 
+    def update_candidate_rejection(
+        self,
+        candidate_id: str,
+        rejection_reason: str,
+    ):
+        """Updates candidate ledger with dispatch-level rejection reason for INV-CRYPTO-013 negative proof."""
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                UPDATE crypto_candidate_ledger 
+                SET decision = 'REJECT', 
+                    decision_reason = decision_reason || ' | DISPATCH_REJECT: ' || ?
+                WHERE candidate_id = ?
+                """,
+                (rejection_reason, candidate_id)
+            )
+            conn.commit()
+
     def get_paper_positions(
         self,
         symbol: Optional[str] = None,
@@ -678,10 +698,12 @@ class SQLiteStore:
                 clauses.append("opened_at_ms >= 1791268500000")
             elif version and version.upper() == "V1":
                 clauses.append("opened_at_ms < 1791268500000")
-            if epoch and epoch.upper() == "EPOCH_2":
-                clauses.append("opened_at_ms >= 1793095000000")
+            if epoch and epoch.upper() == "EPOCH_3":
+                clauses.append(f"opened_at_ms >= {EPOCH_3_START_MS}")
+            elif epoch and epoch.upper() == "EPOCH_2":
+                clauses.append(f"opened_at_ms >= {EPOCH_2_START_MS} AND opened_at_ms < {EPOCH_3_START_MS}")
             elif epoch and epoch.upper() == "EPOCH_1":
-                clauses.append("opened_at_ms < 1793095000000")
+                clauses.append(f"opened_at_ms < {EPOCH_2_START_MS}")
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             params.append(limit)
             cur = conn.execute(
