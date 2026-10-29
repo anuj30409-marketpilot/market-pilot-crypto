@@ -1061,7 +1061,37 @@ ow Forward-Walk Discovery Analytics Engine (Audited & Shipped)
   - `oxlint`: 0 warnings, 0 errors across 198 files.
   - Node test suite: 6/6 tests PASSED (100%).
   - Vite production build: 304 modules transformed, 137ms build time. All 3 chunks independently split (`CryptoLiveBrokerPage-*.js` 21.8 kB, `CryptoPaperPage-*.js` 33.3 kB, `CryptoMarketPage-*.js` 13.5 kB).
-### 2026-10-27 (Part 9): 4-Phase Master Institutional Hardening & Remediation Deployment (Audited & Shipped)
+### 2026-10-29: Institutional Quantitative Audit v2.5 Remediation Deployment (Audited & Shipped)
+- **Context & Motivation:**
+  1. Operator shared an exhaustive external AI quantitative audit reviewing the desk blueprint and mathematics of Market Pilot Crypto v2.4.
+  2. Independent Principal Quantitative Systems Reviewer (`18c8fbbe`) conducted adversarial forensic code audits confirming 4 critical code bugs and 2 secondary failure modes:
+     - *Risk-as-loss Sizing Bug (`paper/dispatcher.py:426`):* `max(1, round(raw_qty / contract_val))` rounded up, breaching the $50 risk budget, and `max(1, ...)` forced contracts on zero permissible size.
+     - *Ratchet Scalp Incompatibility (`paper/paper_engine.py:643`):* Universal +80 bps ratchet was unreachable for scalpers (S2 +25 bps, SH2 +35 bps, SH3 +60 bps).
+     - *Runner Ceiling & Cold-Boot Shock (`paper/paper_engine.py:789`):* Trades floating $\ge +35\text{ bps}$ had no absolute duration ceiling. A naive ceiling would liquidate open positions on process restart.
+     - *ML Triple-Barrier Directionality Bug (`ml/feature_store.py:241`):* Barriers were hardcoded for LONG only; SHORT trades during market selloffs were labeled as losses. Ambiguous bars lacked deterministic ordering.
+     - *Readiness Gates Duplication (`scripts/validate_gates.py`):* Gate logic duplicated `core/readiness.py` instead of importing single canonical engine.
+  3. User explicitly approved implementation and deployment under INV-OPS-001 ("approved" / "deploy").
+- **Implementation Across All 4 Phases:**
+  1. *Phase 1 (Risk Sizing & Execution Hardening):*
+     - `paper/dispatcher.py`: Removed `max(50.0, ...)` floor in theoretical sizing. Implemented strict downward floor lot quantization: `contracts = int(math.floor((raw_qty / contract_val) + 1e-9))`. If `contracts <= 0`, cleanly rejected with `RISK_REJECT_INSUFFICIENT_SIZE_FOR_MIN_LOT` and negative proof logged to `crypto_candidate_ledger` (INV-CRYPTO-013). Enforced production rejection condition asserting dollar risk $\le \text{budget} + \$0.01$.
+     - `paper/paper_engine.py`: Prohibited trailing profit ratchets on short-horizon strategies ($TP \le 60\text{ bps}$) to preserve Invariants 1 & 2 noise floor and fee coverage. Retained calibrated 3-tier ratchets (+80, +95, +140 bps) on macro/swing strategies ($TP \ge 120\text{ bps}$).
+     - `paper/paper_engine.py`: Enforced immutable runner duration ceiling $\min(\text{max\_hold} \times 2.5, 24\text{h})$. Granted 15-minute engine startup recovery grace window to prevent cold-boot market dumps of running positions.
+  2. *Phase 2 (Machine Learning Directionality & Feature Store):*
+     - `ml/feature_store.py`: Added `direction: str = "LONG" | "SHORT"` to `_label_single_symbol()` and `apply_triple_barrier_labels()`. Symmetrically inverted TP/SL price barriers and vertical returns for SHORT trades.
+     - `ml/feature_store.py`: Implemented conservative stop-first policy for ambiguous 1m OHLC bars where both TP and SL barriers are touched, recording `ambiguous_barrier_touch`.
+     - `ml/feature_store.py`: Standardized Absorption Ratio divisor using rolling 60-bar CVD acceleration standard deviation. Documented Parkinson volatility as 1-minute per-bar basis points.
+  3. *Phase 3 (Canonical Readiness Gates & EPOCH_3 Stationarity):*
+     - `scripts/validate_gates.py`: Refactored to directly import and wrap `capital_readiness_service` from `core/readiness.py` as single source of truth.
+     - `core/readiness.py`: Added Gate 15 hard duration ceiling check ($\le \text{ceiling} + 60\text{s}$). Initialized `EPOCH_3_START_MS` in SQLite and readiness engine.
+     - `api/server.py`: Updated `/capital-readiness` default query parameter to `EPOCH_3`.
+  4. *Phase 4 (Automated Verification Suite):*
+     - Created `scripts/test_risk_sizing_and_ratchets.py` asserting unfloored sizing, zero-lot rejection, post-quantization dollar risk invariant, short-horizon ratchet prohibition, swing ratchet activation, runner ceiling, and ML directional labels.
+- **Verification Suites:**
+  - `scripts/test_quant_invariants.py`: 6/6 PASSED (100%).
+  - `scripts/test_risk_sizing_and_ratchets.py`: 6/6 PASSED (100%).
+  - `pytest scripts/test_*.py`: 24/24 PASSED (100%).
+- **Deployment Status:** DEPLOYED TO ORACLE VM 2 (Commit `9b97d4a`, PID 276778). Daemon active (182 MB / 600 MB limit), WebSockets connected, kline fallback polling, ticker parity updating, and reconciliation active. Open position running safely (`ETHUSDT LONG` on OVERMIND desk, +$2.80 PnL). Stationarity preserved under `EPOCH_3`.
+
 - **Context & Motivation:**
   1. Operator requested an exhaustive 360-degree review of the entire crypto architecture from all technical, fundamental, and quantitative angles.
   2. Three specialized domain auditors were deployed in parallel:
