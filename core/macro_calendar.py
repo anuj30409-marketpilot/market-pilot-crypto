@@ -50,6 +50,14 @@ def is_macro_volatility_window(
         if abs(ts - event_ts) <= buffer_ms:
             return True, event["name"]
 
+    # Rule-based recurring release windows (First Friday NFP @ 12:30 UTC)
+    dt = datetime.datetime.fromtimestamp(ts / 1000.0, tz=datetime.timezone.utc)
+    if dt.weekday() == 4 and 1 <= dt.day <= 7:
+        nfp_time = dt.replace(hour=12, minute=30, second=0, microsecond=0)
+        nfp_ms = int(nfp_time.timestamp() * 1000)
+        if abs(ts - nfp_ms) <= buffer_ms:
+            return True, f"US_NFP_{dt.strftime('%b%Y').upper()}"
+
     return False, None
 
 

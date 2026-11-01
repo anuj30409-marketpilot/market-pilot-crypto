@@ -1128,7 +1128,48 @@ ow Forward-Walk Discovery Analytics Engine (Audited & Shipped)
   - `scripts/test_sh3_squeeze.py`: 6/6 PASSED (100%).
   - `scripts/test_quant_invariants.py`: 6/6 PASSED (100%).
   - All existing test suites (`test_soak_watchdog.py`, `test_sh2_convergence.py`, `test_shadow_discovery_analyzer.py`, `test_spot_divergence_engine.py`, `test_phase4_dispatcher.py`): 100% PASSED.
-- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE (0 errors, 100% test pass). Ready for deployment to Oracle VM 2 per INV-OPS-001.
+### 2026-11-01: Comprehensive Microstructure, Accounting, ML, & Feed Integrity Remediation
+- **Context & Audit Findings:**
+  1. Detailed read-only audit cross-checked all 13 critical areas: manual API portfolio bypasses, manufactured TP exits, inverted maker adverse selection, liquidation accounting amnesia, drawdown high-water mark flaws, 8h UTC settlement funding drift, legacy WebSocket subscription casing, mixed Spot/Futures ML data leakage & AUC omission of stop-outs, broker `NEW` -> `FILLED` order conversion, and recovery worker enum mismatch.
+  2. User explicitly approved implementation ("approved").
+- **Implementation Delivered:**
+  1. *Phase 1 (Portfolio Accounting, Admission, & Integrity):*
+     - `api/server.py`: Routed `/paper/positions` through `dispatcher.risk_controller.check_portfolio_risk()` with Pydantic validation (`gt=0`, Direction literal, desk isolation). Sanitized `/paper/positions/{id}/close` against spoofed test close reasons.
+     - `paper/paper_engine.py`: In `close_position`, verified mark price reached target before awarding maker TP fill. Expanded `_calc_summary` to include `LIQUIDATED` positions in realized PnL, win rate, and profit factor. Calculated free margin from actual equity (`capital + net_pnl - margin_used`). Netted entry fees and funding from open position equity.
+     - `paper/paper_engine.py`: Refactored `run_funding_charger()` to charge positions crossing 8-hour UTC settlement boundaries (`00:00`, `08:00`, `16:00` UTC). Expanded SQLite startup hydration to 50,000 positions. Consistently set `pos.total_fees_usdt` in automatic exits.
+     - `paper/dispatcher.py`: Implemented true Peak-to-Trough Drawdown circuit breaker tracking High-Water Mark across full trade trajectory. Expanded closed position query to 2,000 trades.
+     - `core/readiness.py`: Updated `evaluate_desk()` to include `LIQUIDATED` trades in capital readiness gates.
+  2. *Phase 2 (Microstructure Execution & Data Feed Plumbing):*
+     - `paper/paper_engine.py`: Corrected `_simulate_entry` maker translation (`LONG` -> `BUY`, `SHORT` -> `SELL`), restoring the adverse-selection penalty. Handled partial fills safely in `open_position`. Walked book bids/asks on automatic exits with gap slippage on fill prices.
+     - `collectors/binance_ws.py`: Updated Futures stream subscription URLs to camelCase (`@aggTrade`, `@markPrice@1s`).
+     - `collectors/orderbook.py`: Updated `apply_snapshot` to accept and record `event_time_ms`.
+     - `collectors/derivatives.py`: Updated `is_spot_telemetry_stale()` to classify uninitialized spot streams (`last_spot_candle_time_ms <= 0`) as stale.
+  3. *Phase 3 (ML Pipeline Calibration & Truthful Telemetry):*
+     - `ml/feature_store.py`: In `load_raw_data()`, filtered explicitly by `market_type='FUTURES'` to prevent mixing Spot and Futures candles.
+     - `ml/feature_store.py`: In `train_and_validate_meta_model()`, mapped labels to binary targets, fitted scalers strictly inside training folds to eliminate lookahead leakage, and included stop-loss losses in the negative class for ROC AUC and Brier score evaluation.
+     - `ml/retraining_engine.py`: Replaced hardcoded metrics with empirical cost stress and walk-forward evaluations. Blocked generation of fake model IDs on training failure or insufficient data.
+  4. *Phase 4 (Live Execution Safety & Recovery Hardening):*
+     - `execution/binance_broker.py`: Retained `NEW` order status without premature conversion to `FILLED`. Added symbol-based matching fallback for closing orders.
+     - `execution/delta_broker.py`: Added symbol-based matching fallback in `close_position`.
+     - `execution/recovery.py`: Fixed `OrderRecoveryState.QUERYING` -> `OrderRecoveryState.QUERYING_EXCHANGE` runtime `AttributeError`.
+     - `reconciliation/engine.py`: Reconciled positions across all execution modes (`LIVE_EXCHANGE` + `LIVE_PAPER`).
+  5. *Phase 5 (Governance & Desk Promotion Enforcement):*
+     - `execution/factory.py`: Enforced desk-specific promotion isolation (`get_crypto_broker(desk=...)`) so one desk's readiness cannot promote an unready desk.
+     - `paper/dispatcher.py`: Enforced $500 pilot capital ceiling in position sizing during restricted pilot mode.
+     - `strategies/superhuman_evaluator.py` & `strategies/funding_reversion.py`: Passed `open_times` into `resample_1m_to_15m` to eliminate 15-minute bar phase-shifting.
+     - `api/server.py`: Updated `/health` to evaluate active feed states and staleness dynamically.
+     - `scripts/test_quant_invariants.py`: Added Invariant 7 verifying live PaperEngine ratchet locks and fee coverage dynamically. Synchronized pre-deployment test suites across `deploy_vm2.sh` and `deploy_vm2_mac.sh`. Added recurring NFP rule to `core/macro_calendar.py`.
+- **Verification Suites:**
+  - `scripts/test_quant_invariants.py`: 7/7 PASSED (100%).
+  - `scripts/test_phase1_stability.py`: 4/4 PASSED (100%).
+  - `scripts/test_phase2_readiness_parity.py`: 3/3 PASSED (100%).
+  - `scripts/test_phase3_execution_reconciliation.py`: 5/5 PASSED (100%).
+  - `scripts/test_phase4_dispatcher.py`: 4/4 PASSED (100%).
+  - `scripts/test_binance_broker.py`: 5/5 PASSED (100%).
+  - `scripts/test_delta_broker.py`: 6/6 PASSED (100%).
+  - `scripts/test_risk_sizing_and_ratchets.py`: 6/6 PASSED (100%).
+- **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE (0 errors, 100% test pass). Ready for user deployment per INV-OPS-001.
+
 
 
 

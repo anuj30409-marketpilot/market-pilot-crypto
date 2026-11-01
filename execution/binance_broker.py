@@ -282,7 +282,7 @@ class BinanceFuturesBroker(BaseCryptoBroker):
         exchange_order_id = str(data.get("orderId", ""))
         exch_status = data.get("status", "NEW").upper()
         avg_price = float(data.get("avgPrice") or data.get("price") or 0.0)
-        executed_qty = float(data.get("executedQty") or formatted_qty)
+        executed_qty = float(data.get("executedQty") or (formatted_qty if exch_status == "FILLED" else 0.0))
 
         # Auditor Amendment 3: Absorb early WebSocket fill from In-Flight Staging Buffer
         if self.user_data_stream and hasattr(self.user_data_stream, "has_in_flight_fill"):
@@ -297,7 +297,18 @@ class BinanceFuturesBroker(BaseCryptoBroker):
                     if staged_status in ("FILLED", "PARTIALLY_FILLED", "CANCELED"):
                         exch_status = staged_status
 
-        result_status = OrderStatus.FILLED if exch_status in ("FILLED", "NEW") else exch_status
+        if exch_status == "FILLED":
+            result_status = OrderStatus.FILLED
+        elif exch_status == "PARTIALLY_FILLED":
+            result_status = OrderStatus.PARTIALLY_FILLED
+        elif exch_status == "NEW":
+            result_status = OrderStatus.NEW
+        elif exch_status in ("CANCELED", "CANCELLED"):
+            result_status = OrderStatus.CANCELLED
+        elif exch_status == "REJECTED":
+            result_status = OrderStatus.REJECTED
+        else:
+            result_status = exch_status
 
         order_res = OrderExecutionResult(
             client_order_id=client_order_id,
@@ -419,6 +430,8 @@ class BinanceFuturesBroker(BaseCryptoBroker):
         # 2. Query open position to determine closing direction and quantity
         positions = await self.get_positions()
         matched = [p for p in positions if p.position_id == position_id]
+        if not matched:
+            matched = [p for p in positions if p.symbol.upper() in position_id.upper() or position_id.upper() in p.position_id.upper()]
         if not matched:
             logger.warning("Cannot close position %s: position not found on exchange", position_id)
             return None

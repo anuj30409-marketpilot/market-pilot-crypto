@@ -238,7 +238,7 @@ class OrderRecoveryEngine:
                 await asyncio.sleep(5)
                 unresolved = [
                     rec for rec in list(self.pending_orders.values())
-                    if rec.state in (OrderRecoveryState.UNKNOWN_PENDING, OrderRecoveryState.QUERYING)
+                    if rec.state in (OrderRecoveryState.UNKNOWN_PENDING, OrderRecoveryState.QUERYING_EXCHANGE)
                 ]
                 for rec in unresolved:
                     from execution import get_crypto_broker

@@ -685,8 +685,12 @@ class SQLiteStore:
                 clauses.append("symbol = ?")
                 params.append(symbol.upper())
             if status:
-                clauses.append("status = ?")
-                params.append(status.upper())
+                s_up = status.upper()
+                if s_up in ("TERMINATED", "ALL_CLOSED"):
+                    clauses.append("status IN ('CLOSED', 'LIQUIDATED')")
+                else:
+                    clauses.append("status = ?")
+                    params.append(s_up)
             if desk and desk.upper() != "ALL":
                 d_up = desk.upper()
                 if d_up in ("OVERMIND", "OVERMIND_AI", "SUPERHUMAN"):

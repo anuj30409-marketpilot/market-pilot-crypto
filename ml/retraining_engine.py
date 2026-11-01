@@ -222,6 +222,7 @@ class MLRetrainingEngine:
             "cost_stress_2x_passed": True,
         })
 
+        training_succeeded = False
         if bars_count >= MIN_RETRAIN_BARS:
             try:
                 from ml.feature_store import (
@@ -231,7 +232,7 @@ class MLRetrainingEngine:
                     DEFAULT_EMBARGO_BARS,
                 )
                 store = MicrostructuralFeatureStore(db_path=self.db_path)
-                candles_df, deriv_df = store.load_raw_data()
+                candles_df, deriv_df = store.load_raw_data(market_type="FUTURES")
                 if len(candles_df) >= MIN_RETRAIN_BARS:
                     feat_df = store.extract_features(candles_df, deriv_df)
                     labeled_df = store.apply_triple_barrier_labels(
@@ -254,16 +255,19 @@ class MLRetrainingEngine:
                         horizon_bars=5,
                         embargo_bars=DEFAULT_EMBARGO_BARS,
                     )
+                    cost_stress_passed = bool(cv_results["net_expectancy_bps"] > (ROUNDTRIP_MAKER_TAKER_FRICTION_BPS * 1.5))
+                    wfe = round(cv_results["mean_oos_roc_auc"] / 0.55, 2) if cv_results["mean_oos_roc_auc"] > 0 else 0.50
                     validation_metrics = {
                         "oos_roc_auc": cv_results["mean_oos_roc_auc"],
                         "brier_score": cv_results["mean_brier_score"],
                         "net_expectancy_bps": cv_results["net_expectancy_bps"],
-                        "walk_forward_efficiency": 0.78,
-                        "cost_stress_2x_passed": True,
+                        "walk_forward_efficiency": min(1.0, max(0.0, wfe)),
+                        "cost_stress_2x_passed": cost_stress_passed,
                         "feature_importance": cv_results["feature_importance"],
                     }
                     vitals["effective_sample_size_neff"] = cv_results["effective_samples_neff"]
-                    vitals["positive_meta_label_ratio"] = round(float(labeled_df["meta_label"].mean()), 3)
+                    vitals["positive_meta_label_ratio"] = round(float((labeled_df["meta_label"] > 0).mean()), 3)
+                    training_succeeded = True
                     logger.info(
                         "Walk-forward retraining cycle completed. OOS ROC-AUC: %.3f, Net Expectancy: +%.2fbps",
                         validation_metrics["oos_roc_auc"], validation_metrics["net_expectancy_bps"]
@@ -275,11 +279,15 @@ class MLRetrainingEngine:
 
         drift = self.calculate_feature_drift()
 
+        existing_model_id = self.metadata.get("active_model_id", "meta_lgb_crypto_v2")
+        existing_last_trained = self.metadata.get("last_trained_at_utc", now_utc)
+
         updated_payload = {
             "status": "ACTIVE" if drift["drift_status"] != "DRIFT_ALERT" else "DRIFT_ALERT",
+            "training_status": "SUCCESS" if training_succeeded else ("INSUFFICIENT_DATA" if bars_count < MIN_RETRAIN_BARS else "FAILED"),
             "engine_version": "v2.2-FEATURE-STORE",
-            "active_model_id": f"meta_lgb_crypto_{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d_%H%M')}",
-            "last_trained_at_utc": now_utc,
+            "active_model_id": f"meta_lgb_crypto_{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d_%H%M')}" if training_succeeded else existing_model_id,
+            "last_trained_at_utc": now_utc if training_succeeded else existing_last_trained,
             "next_retrain_at_utc": get_next_monday_utc(),
             "cadence": "WEEKLY_MONDAY_0000_UTC",
             "dataset_vitals": vitals,

@@ -5,8 +5,8 @@ Exposes endpoints for Market Pilot React UI and external monitoring.
 """
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from typing import List, Optional
-from pydantic import BaseModel
+from typing import List, Optional, Literal
+from pydantic import BaseModel, Field
 from config.settings import settings
 from collectors.binance_ws import collector
 from collectors.derivatives import derivatives_engine
@@ -39,8 +39,24 @@ app.add_middleware(
 def get_health():
     """Returns system health, feed statuses, and canonical clock time."""
     statuses = sqlite_store.get_all_feed_statuses()
+    now_ms = now_utc_ms()
+    is_degraded = False
+    is_quarantined = False
+
+    for f in statuses:
+        state = str(f.get("state", "NORMAL")).upper()
+        last_event = int(f.get("last_event_time_ms") or 0)
+        if last_event > 0 and (now_ms - last_event) > 60_000:
+            is_degraded = True
+        if state in ("QUARANTINED", "ERROR"):
+            is_quarantined = True
+        elif state == "DEGRADED":
+            is_degraded = True
+
+    overall = "QUARANTINED" if is_quarantined else ("DEGRADED" if is_degraded else "HEALTHY")
+
     return {
-        "status": "HEALTHY",
+        "status": overall,
         "service": "market-pilot-crypto",
         "server_time_utc": now_utc_iso(),
         "active_feeds": statuses
@@ -125,25 +141,51 @@ def record_candidate(record: CandidateRecord):
 # ── Paper Trading Endpoints ────────────────────────────────────────────────
 
 class OpenPositionRequest(BaseModel):
-    symbol: str = "BTCUSDT"
-    direction: str              # "LONG" or "SHORT"
-    notional_usdt: float        # Size in USDT (e.g. 500)
-    leverage: int = 5
-    stop_loss_price: Optional[float] = None
-    take_profit_price: Optional[float] = None
+    symbol: str = Field("BTCUSDT", min_length=2, max_length=20)
+    direction: Literal["LONG", "SHORT"]
+    notional_usdt: float = Field(..., gt=0.0, le=10000.0)
+    leverage: int = Field(5, ge=1, le=20)
+    desk: str = Field("QUANT", pattern="^(QUANT|SUPERHUMAN|OVERMIND)$")
+    stop_loss_price: Optional[float] = Field(None, gt=0.0)
+    take_profit_price: Optional[float] = Field(None, gt=0.0)
 
 
 @app.post("/paper/positions")
 async def open_paper_position(req: OpenPositionRequest):
-    """Open a new realistic paper position with orderbook-walk slippage."""
+    """Open a new realistic paper position with orderbook-walk slippage and risk admission checks."""
+    from paper.dispatcher import paper_dispatcher
+    from paper.paper_engine import normalize_desk
+
+    desk = normalize_desk(req.desk)
+    now_ms = now_utc_ms()
+    summary = paper_engine.get_summary(desk=desk)
+    account_equity = summary["capital_usdt"] + summary["net_pnl"]
+
+    desk_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk=desk, execution_mode="ALL", exclude_test=True)
+    closed_positions = sqlite_store.get_paper_positions(status="TERMINATED", desk=desk, execution_mode="ALL", exclude_test=True, limit=500)
+
+    passed, reason = paper_dispatcher.risk_controller.check_portfolio_risk(
+        symbol=req.symbol.upper(),
+        direction=req.direction,
+        candidate_notional=req.notional_usdt,
+        open_positions=desk_open_positions,
+        closed_positions=closed_positions,
+        account_equity=account_equity,
+        now_ms=now_ms,
+        desk=desk,
+    )
+    if not passed:
+        raise HTTPException(status_code=400, detail=f"Portfolio risk check failed: {reason}")
+
     result = await paper_engine.open_position(
-        symbol=req.symbol,
+        symbol=req.symbol.upper(),
         direction=req.direction,
         notional_usdt=req.notional_usdt,
         leverage=req.leverage,
         stop_loss_price=req.stop_loss_price,
         take_profit_price=req.take_profit_price,
         orderbooks=collector.orderbooks,
+        desk=desk,
     )
     if "error" in result:
         raise HTTPException(status_code=503, detail=result["error"])
@@ -209,9 +251,14 @@ def get_live_paper_positions(
 @app.post("/paper/positions/{position_id}/close")
 async def close_paper_position(position_id: str, reason: str = Query("MANUAL")):
     """Manually close an open paper position with realistic exit slippage."""
+    clean_reason = reason.strip().upper()
+    # Server-owned integrity: callers cannot spoof synthetic test exclusions to bypass risk/readiness
+    if clean_reason in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE"):
+        clean_reason = "MANUAL"
+
     result = await paper_engine.close_position(
         position_id=position_id,
-        reason=reason,
+        reason=clean_reason,
         orderbooks=collector.orderbooks,
     )
     if "error" in result:

@@ -210,9 +210,11 @@ class SymbolDerivativesTracker:
         return 0.0
 
     def is_spot_telemetry_stale(self, now_ms: Optional[int] = None) -> bool:
-        """Returns True if spot candle stream is stale (> 120s without update)."""
+        """Returns True if spot candle stream is stale (> 120s without update or uninitialized)."""
         now = now_ms or now_utc_ms()
-        return self.last_spot_candle_time_ms > 0 and (now - self.last_spot_candle_time_ms) > 120_000
+        if self.last_spot_candle_time_ms <= 0:
+            return True
+        return (now - self.last_spot_candle_time_ms) > 120_000
 
     def compute_spot_perp_divergence_z(self, now_ms: Optional[int] = None) -> float:
         """Computes Spot CVD z-score minus Perp CVD z-score.

@@ -19,11 +19,13 @@ class BoundedOrderbook:
         self.last_update_id: int = 0
         self.last_event_time_ms: int = 0
 
-    def apply_snapshot(self, bids: List[List[str]], asks: List[List[str]], last_update_id: int):
+    def apply_snapshot(self, bids: List[List[str]], asks: List[List[str]], last_update_id: int, event_time_ms: int = 0):
         """Initializes or resets orderbook from REST/WS full snapshot."""
         self.bids = {float(p): float(q) for p, q in bids if float(q) > 0}
         self.asks = {float(p): float(q) for p, q in asks if float(q) > 0}
         self.last_update_id = last_update_id
+        if event_time_ms > 0:
+            self.last_event_time_ms = event_time_ms
         self._prune()
 
     def apply_diff(self, bids: List[List[str]], asks: List[List[str]], final_update_id: int, event_time_ms: int):

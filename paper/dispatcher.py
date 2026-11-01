@@ -195,21 +195,43 @@ class PortfolioRiskController:
             return False, f"RISK_REJECT_CIRCUIT_BREAKER_DAILY_DD ({self.circuit_breaker_reason[desk_norm]})"
 
         # 5b. Total Peak-to-Trough Drawdown Circuit Breaker Check (8.0% firm limit - Auditor Mandate)
-        initial_desk_capital = PAPER_CAPITAL_USDT  # $10,000 USDT per desk
-        total_realised = sum(
-            p.get("realised_pnl") or 0.0 for p in closed_positions
+        # Calculates true peak-to-trough drawdown from high-water mark across full equity trajectory
+        desk_initial_capital = PAPER_CAPITAL_USDT  # $10,000 USDT per desk
+        valid_closed = [
+            p for p in closed_positions
             if p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
             and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
+        ]
+        chronological_closed = sorted(
+            valid_closed,
+            key=lambda x: int(x.get("opened_at_ms") or 0)
         )
-        total_unrealised = sum(
-            p.get("unrealised_pnl") or 0.0 for p in open_positions
+
+        running_equity = desk_initial_capital
+        high_water_mark = desk_initial_capital
+        for p in chronological_closed:
+            running_equity += (p.get("realised_pnl") or 0.0)
+            if running_equity > high_water_mark:
+                high_water_mark = running_equity
+
+        open_unrealised = sum(
+            (p.get("unrealised_pnl") or 0.0) - (p.get("entry_fee_usdt") or 0.0) - (p.get("funding_paid_usdt") or 0.0)
+            for p in open_positions
             if p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
         )
-        cumulative_desk_pnl = total_realised + total_unrealised
-        max_total_loss = -(initial_desk_capital * (TOTAL_DRAWDOWN_LIMIT_PCT / 100.0))
-        if cumulative_desk_pnl < max_total_loss:
+        current_equity = running_equity + open_unrealised
+        if current_equity > high_water_mark:
+            high_water_mark = current_equity
+
+        peak_drawdown_usd = high_water_mark - current_equity
+        peak_drawdown_pct = (peak_drawdown_usd / high_water_mark * 100.0) if high_water_mark > 0 else 0.0
+
+        if peak_drawdown_pct >= TOTAL_DRAWDOWN_LIMIT_PCT:
             self.circuit_breaker_active[desk_norm] = True
-            self.circuit_breaker_reason[desk_norm] = f"Total peak-to-trough Drawdown limit hit on {desk_norm} (${cumulative_desk_pnl:.2f} < ${max_total_loss:.2f})"
+            self.circuit_breaker_reason[desk_norm] = (
+                f"Peak-to-trough Drawdown limit hit on {desk_norm} "
+                f"({peak_drawdown_pct:.2f}% >= {TOTAL_DRAWDOWN_LIMIT_PCT:.1f}%, Peak: ${high_water_mark:.2f}, Current: ${current_equity:.2f})"
+            )
             self.circuit_breaker_until_ms[desk_norm] = now_ms + (7 * 24 * 3600 * 1000)
             logger.critical("TOTAL DRAWDOWN CIRCUIT BREAKER TRIGGERED FOR %s: %s", desk_norm, self.circuit_breaker_reason[desk_norm])
             return False, f"RISK_REJECT_CIRCUIT_BREAKER_TOTAL_DD ({self.circuit_breaker_reason[desk_norm]})"
@@ -282,12 +304,19 @@ class PaperDispatcher:
         strategy_id: str,
         equity_usd: float,
         entry_price: float,
+        desk: Optional[str] = None,
     ) -> Tuple[float, float, float, int]:
         """Calculates notional size where total stopped-out dollar loss == 0.25% of equity.
 
         Returns:
             (notional_usdt, sl_price, tp_price, max_hold_ms)
         """
+        import os
+        exec_mode = os.getenv("CRYPTO_EXECUTION_MODE", "PAPER").strip().upper()
+        if exec_mode in ("LIVE_PILOT", "RESTRICTED_PILOT"):
+            # Restricted pilot mode: enforce $500 pilot capital allocation ceiling in sizing
+            equity_usd = min(equity_usd, 500.0)
+
         profile = STRATEGY_PROFILES.get(strategy_id, {
             "sl_pct": 0.50,
             "tp_pct": 1.00,
@@ -400,7 +429,7 @@ class PaperDispatcher:
         account_equity = summary["capital_usdt"] + summary["net_pnl"]
         # Query open positions scoped to this desk so OVERMIND and QUANT maintain independent $10,000 books
         desk_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk=desk, execution_mode="ALL", exclude_test=True)
-        closed_positions = sqlite_store.get_paper_positions(status="CLOSED", desk=desk, execution_mode="ALL", exclude_test=True, limit=50)
+        closed_positions = sqlite_store.get_paper_positions(status="TERMINATED", desk=desk, execution_mode="ALL", exclude_test=True, limit=2000)
 
         # 2. Get live orderbook
         if symbol not in orderbooks:

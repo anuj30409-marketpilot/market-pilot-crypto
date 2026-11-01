@@ -29,6 +29,7 @@ git merge deploy-staging --ff-only && \
 PYTHONPATH=. .venv/bin/python scripts/test_phase1_stability.py && \
 PYTHONPATH=. .venv/bin/python scripts/test_phase2_readiness_parity.py && \
 PYTHONPATH=. .venv/bin/python scripts/test_phase3_execution_reconciliation.py && \
+PYTHONPATH=. .venv/bin/python scripts/test_phase4_dispatcher.py && \
 PYTHONPATH=. .venv/bin/python scripts/test_quant_invariants.py && \
 sudo systemctl restart crypto-pilot.service && \
 sleep 5 && \

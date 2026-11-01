@@ -36,10 +36,12 @@ pip install -q -r requirements.txt
 
 # 4. Run automated test suites before restarting service
 echo "[4/6] Running pre-deployment verification test suites..."
-python scripts/test_os_foundation.py
-python scripts/test_phase4_dispatcher.py
-python scripts/test_phase5_control.py
-echo "All test suites passed cleanly."
+PYTHONPATH=. python scripts/test_quant_invariants.py
+PYTHONPATH=. python scripts/test_phase1_stability.py
+PYTHONPATH=. python scripts/test_phase2_readiness_parity.py
+PYTHONPATH=. python scripts/test_phase3_execution_reconciliation.py
+PYTHONPATH=. python scripts/test_phase4_dispatcher.py
+echo "All pre-deployment verification test suites passed cleanly."
 
 # 5. Restart systemd daemon service
 echo "[5/6] Restarting ${SERVICE_NAME}..."

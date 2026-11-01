@@ -212,8 +212,8 @@ class ReconciliationEngine:
             from storage.sqlite_store import sqlite_store
 
             broker = get_crypto_broker()
-            internal_positions = sqlite_store.get_paper_positions(status="OPEN", execution_mode="LIVE_PAPER", exclude_test=True)
-            broker_positions = await broker.get_positions(execution_mode="LIVE_PAPER")
+            internal_positions = sqlite_store.get_paper_positions(status="OPEN", execution_mode="ALL", exclude_test=True)
+            broker_positions = await broker.get_positions(execution_mode="ALL")
             exchange_positions = [p.to_dict() for p in broker_positions]
 
             return self.reconcile_positions(internal_positions, exchange_positions)

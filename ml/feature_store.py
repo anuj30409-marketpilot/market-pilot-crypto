@@ -39,7 +39,7 @@ class MicrostructuralFeatureStore:
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = db_path
 
-    def load_raw_data(self, min_bars: int = 200) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    def load_raw_data(self, min_bars: int = 200, market_type: str = "FUTURES") -> Tuple[pd.DataFrame, pd.DataFrame]:
         """Loads 1m candles and derivatives states from SQLite in read-only mode."""
         if not self.db_path or not os.path.exists(self.db_path):
             raise FileNotFoundError(f"Database not found at {self.db_path}")
@@ -58,12 +58,14 @@ class MicrostructuralFeatureStore:
                 """
                 SELECT 
                     open_time_ms AS timestamp_ms,
-                    symbol, open, high, low, close, volume, 
+                    symbol, market_type, open, high, low, close, volume, 
                     taker_buy_base_volume, taker_buy_quote_volume
                 FROM crypto_candles_1m 
+                WHERE market_type = ?
                 ORDER BY open_time_ms ASC
                 """,
-                conn
+                conn,
+                params=(market_type.upper(),)
             )
             try:
                 deriv_df = pd.read_sql_query(
@@ -369,13 +371,9 @@ def train_and_validate_meta_model(
 
     df = feature_df.dropna(subset=feature_cols + [label_col]).reset_index(drop=True)
     X = df[feature_cols].values
-    y = df[label_col].values
-
-    means = np.mean(X, axis=0)
-    stds = np.std(X, axis=0)
-    stds[stds == 0] = 1.0
-    X_scaled = (X - means) / stds
-    X_b = np.hstack([np.ones((len(X_scaled), 1)), X_scaled])
+    raw_y = df[label_col].values
+    # In binary meta-labeling: 1 = positive realized edge / TP, 0 = loss / stop loss (-1) or flat
+    y = (raw_y > 0).astype(float)
 
     cv = PurgedKFold(n_splits=n_splits, horizon_bars=horizon_bars, embargo_bars=embargo_bars)
 
@@ -386,10 +384,23 @@ def train_and_validate_meta_model(
     weights_list = []
 
     for fold, (train_idx, test_idx) in enumerate(cv.split(len(df))):
-        X_tr, y_tr = X_b[train_idx], y[train_idx]
-        X_te, y_te = X_b[test_idx], y[test_idx]
+        X_tr_raw = X[train_idx]
+        X_te_raw = X[test_idx]
+        y_tr = y[train_idx]
+        y_te = y[test_idx]
 
-        w = np.zeros(X_b.shape[1])
+        # Fit feature standardizer strictly on training fold to prevent lookahead leak
+        means_tr = np.mean(X_tr_raw, axis=0)
+        stds_tr = np.std(X_tr_raw, axis=0)
+        stds_tr[stds_tr == 0] = 1.0
+
+        X_tr_scaled = (X_tr_raw - means_tr) / stds_tr
+        X_te_scaled = (X_te_raw - means_tr) / stds_tr
+
+        X_tr = np.hstack([np.ones((len(X_tr_scaled), 1)), X_tr_scaled])
+        X_te = np.hstack([np.ones((len(X_te_scaled), 1)), X_te_scaled])
+
+        w = np.zeros(X_tr.shape[1])
         for _ in range(5):
             p = expit(X_tr @ w)
             p = np.clip(p, 1e-6, 1.0 - 1e-6)
@@ -478,7 +489,7 @@ def main():
     labeled_df = store.apply_triple_barrier_labels(
         feat_df, horizon_bars=5, tp_bps=22.0, sl_bps=18.0, friction_bps=ROUNDTRIP_MAKER_TAKER_FRICTION_BPS
     )
-    pos_ratio = labeled_df["meta_label"].mean() * 100.0
+    pos_ratio = (labeled_df["meta_label"] > 0).mean() * 100.0
     print(f"      Positive Meta-Label Ratio: {pos_ratio:.1f}% net of friction.")
 
     feature_cols = [

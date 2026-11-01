@@ -41,7 +41,7 @@ class CapitalReadinessService:
 
         closed_trades = [
             p for p in positions
-            if p.get("status") == "CLOSED"
+            if p.get("status") in ("CLOSED", "LIQUIDATED")
             and p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
             and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
         ]

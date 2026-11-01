@@ -23,11 +23,11 @@ logger = logging.getLogger("execution.factory")
 _ACTIVE_BROKER: Optional[BaseCryptoBroker] = None
 
 
-def get_crypto_broker(force_refresh: bool = False) -> BaseCryptoBroker:
+def get_crypto_broker(desk: Optional[str] = None, force_refresh: bool = False) -> BaseCryptoBroker:
     """Returns the authorized active broker instance enforcing safety gates."""
     global _ACTIVE_BROKER
 
-    if _ACTIVE_BROKER is not None and not force_refresh:
+    if _ACTIVE_BROKER is not None and not force_refresh and not desk:
         return _ACTIVE_BROKER
 
     mode = os.getenv("CRYPTO_EXECUTION_MODE", "PAPER").strip().upper()
@@ -45,7 +45,18 @@ def get_crypto_broker(force_refresh: bool = False) -> BaseCryptoBroker:
         try:
             from core.readiness import capital_readiness_service
             report = capital_readiness_service.get_readiness_report()
-            if report.get("overall_status") != "READY_FOR_RESTRICTED_PILOT":
+
+            # Per-desk readiness isolation (INV-CRYPTO-010): evaluate specific desk if provided
+            if desk:
+                d_key = "superhuman" if desk.upper() in ("SUPERHUMAN", "OVERMIND") else "quant"
+                desk_eval = report.get(d_key, {})
+                if not desk_eval.get("ready_for_real_capital", False):
+                    logger.warning(
+                        "DESK PROMOTION POLICY LOCKOUT: Desk %s has not met readiness gates. "
+                        "Failsafe fallback to PaperBroker for this desk.", desk
+                    )
+                    return paper_broker
+            elif report.get("overall_status") != "READY_FOR_RESTRICTED_PILOT":
                 logger.critical(
                     "PROMOTION POLICY LOCKOUT (INV-CRYPTO-001): Readiness gates not met (%s). "
                     "Failsafe fallback to PaperBroker activated.", report.get("overall_status")

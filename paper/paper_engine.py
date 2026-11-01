@@ -67,11 +67,11 @@ class PaperPosition:
     symbol: str
     direction: str            # "LONG" or "SHORT"
     notional_usdt: float      # Total notional value
-    leverage: int
-    entry_price: float
-    entry_slippage_bps: float
-    entry_fee_usdt: float
-    margin_usdt: float        # notional / leverage
+    leverage: int = DEFAULT_LEVERAGE
+    entry_price: float = 0.0
+    entry_slippage_bps: float = 0.0
+    entry_fee_usdt: float = 0.0
+    margin_usdt: float = 0.0        # notional / leverage
 
     # Live-updated fields
     mark_price: float = 0.0
@@ -193,7 +193,7 @@ class PaperEngine:
     def hydrate_from_db(self):
         """Hydrates in-memory positions from SQLite database on startup or restart."""
         try:
-            rows = sqlite_store.get_paper_positions(execution_mode="ALL", limit=1000)
+            rows = sqlite_store.get_paper_positions(execution_mode="ALL", limit=50000)
             for r in rows:
                 pid = r.get("position_id")
                 if pid and pid not in self._positions:
@@ -268,16 +268,17 @@ class PaperEngine:
 
         # Get live orderbook levels for slippage / maker fill
         fill = self._simulate_entry(symbol, direction, notional_usdt, orderbooks, order_type=order_type, strategy_id=strategy_id)
-        if fill is None:
-            return {"error": "Orderbook unavailable — cannot simulate entry"}
+        if fill is None or fill.filled_notional <= 0:
+            return {"error": "Orderbook unavailable or insufficient liquidity — cannot simulate entry"}
 
-        margin = notional_usdt / leverage
+        actual_notional = fill.filled_notional
+        margin = actual_notional / leverage
 
         pos = PaperPosition(
             position_id=str(uuid.uuid4()),
             symbol=symbol,
             direction=direction.upper(),
-            notional_usdt=notional_usdt,
+            notional_usdt=actual_notional,
             leverage=leverage,
             entry_price=fill.avg_price,
             entry_slippage_bps=fill.slippage_bps,
@@ -389,12 +390,22 @@ class PaperEngine:
             if pos.status != "OPEN":
                 return {"error": f"Position already {pos.status}"}
 
-            # Auditor Amendment 2: Resting TAKE_PROFIT is Maker (2.0 bps); all defensive stops are Taker (4.0 bps)
+            # Server-owned verification: resting TAKE_PROFIT is Maker (2.0 bps), but ONLY if market reached TP target
+            tp_hit = False
             if reason == "TAKE_PROFIT" and pos.take_profit_price:
+                current_p = pos.mark_price
+                if pos.direction == "LONG" and current_p >= pos.take_profit_price:
+                    tp_hit = True
+                elif pos.direction == "SHORT" and current_p <= pos.take_profit_price:
+                    tp_hit = True
+
+            if tp_hit:
                 exit_price = pos.take_profit_price
                 exit_fee = pos.notional_usdt * (MAKER_FEE_BPS / 10_000)
                 exit_slippage = 0.0
             else:
+                if reason == "TAKE_PROFIT":
+                    reason = "MANUAL"
                 fill = self._simulate_exit(pos, orderbooks, gap_risk=gap_risk)
                 exit_price = fill.avg_price if fill else pos.mark_price
                 exit_fee = fill.fee_usdt if fill else pos.notional_usdt * TAKER_FEE_BPS / 10_000
@@ -462,14 +473,19 @@ class PaperEngine:
             and p.exit_reason not in ("TEST_CLOSE", "TEST_DISPATCH")
         ]
         open_pos = [p for p in sanitized if p.status == "OPEN"]
-        closed_pos = [p for p in sanitized if p.status == "CLOSED"]
+        # Include LIQUIDATED trades alongside CLOSED trades so losses are never hidden
+        closed_pos = [p for p in sanitized if p.status in ("CLOSED", "LIQUIDATED")]
 
-        total_unrealised = sum(p.unrealised_pnl for p in open_pos)
+        # Open equity nets already incurred entry fees and accrued funding
+        total_unrealised = sum(p.unrealised_pnl - p.entry_fee_usdt - p.funding_paid_usdt for p in open_pos)
         total_realised = sum(p.realised_pnl or 0.0 for p in closed_pos)
         total_fees = sum(p.total_fees_usdt for p in positions_list)
         total_funding = sum(p.funding_paid_usdt for p in positions_list)
         margin_used = sum(p.margin_usdt for p in open_pos)
         
+        current_equity = capital + total_realised + total_unrealised
+        margin_free = max(0.0, current_equity - margin_used)
+
         win_positions = [p for p in closed_pos if (p.realised_pnl or 0.0) > 0]
         loss_positions = [p for p in closed_pos if (p.realised_pnl or 0.0) <= 0]
         wins = len(win_positions)
@@ -486,8 +502,9 @@ class PaperEngine:
         return {
             "desk": desk_label,
             "capital_usdt": capital,
+            "equity_usdt": round(current_equity, 4),
             "margin_used_usdt": round(margin_used, 4),
-            "margin_free_usdt": round(capital - margin_used, 4),
+            "margin_free_usdt": round(margin_free, 4),
             "open_positions": len(open_pos),
             "total_trades": len(closed_pos),
             "win_rate_pct": round(win_rate, 2),
@@ -558,21 +575,26 @@ class PaperEngine:
                             logger.warning(f"[PAPER LIQUIDATED] {pos.symbol} {pos.direction} position_id={pos.position_id}")
 
     async def run_funding_charger(self):
-        """Charge real funding rates every 8 hours to all open positions."""
+        """Charge real funding rates at 8-hour UTC settlement boundaries (00:00, 08:00, 16:00 UTC)."""
+        FUNDING_SETTLEMENT_INTERVAL_MS = 8 * 3600 * 1000  # 28,800,000 ms
         while True:
             await asyncio.sleep(60)  # Check every minute
             now_ms = now_utc_ms()
+            last_settlement_ms = (now_ms // FUNDING_SETTLEMENT_INTERVAL_MS) * FUNDING_SETTLEMENT_INTERVAL_MS
+
             async with self._lock:
                 for pos in self._positions.values():
                     if pos.status != "OPEN":
                         continue
-                    elapsed_s = (now_ms - pos.last_funding_at_ms) / 1000
-                    if elapsed_s < FUNDING_INTERVAL_S:
+                    # Only charge if position was open before this settlement window and not yet charged for it
+                    if pos.opened_at_ms >= last_settlement_ms:
+                        continue
+                    if pos.last_funding_at_ms >= last_settlement_ms:
                         continue
 
                     tracker = derivatives_engine.trackers.get(pos.symbol)
                     funding_rate = tracker.funding_rate if tracker else 0.0001
-                    # Funding charge: LONG pays rate, SHORT receives rate
+                    # Funding charge: LONG pays positive rate, SHORT receives positive rate
                     charge = pos.notional_usdt * abs(funding_rate)
                     if pos.direction == "LONG" and funding_rate >= 0:
                         pos.funding_paid_usdt += charge
@@ -581,11 +603,11 @@ class PaperEngine:
                     else:
                         pos.funding_paid_usdt -= charge  # Received funding
 
-                    pos.last_funding_at_ms = now_ms
+                    pos.last_funding_at_ms = last_settlement_ms
                     sqlite_store.upsert_paper_position(pos.to_dict())
                     logger.info(
-                        f"[FUNDING] {pos.symbol} {pos.direction} "
-                        f"rate={funding_rate:.6f} charge=${charge:.4f}"
+                        f"[FUNDING SETTLEMENT] {pos.symbol} {pos.direction} "
+                        f"rate={funding_rate:.6f} charge=${charge:.4f} settlement_ms={last_settlement_ms}"
                     )
 
     # ── Internal helpers ────────────────────────────────────────────────────
@@ -604,10 +626,11 @@ class PaperEngine:
         # Passive Maker Order: Post limit at best bid/ask, earning 2.0 bps maker fee
         if order_type.upper() == "MAKER":
             best_price = snap.best_bid if direction.upper() == "LONG" else snap.best_ask
-            # Auditor Amendment 1: Macro momentum impulse carries higher toxicity (2.0 bps adverse selection)
+            # Macro momentum impulse carries higher toxicity (2.0 bps adverse selection)
             haircut_bps = 2.0 if "MACRO" in strategy_id.upper() else 1.0
+            side = "BUY" if direction.upper() == "LONG" else "SELL"
             return simulate_maker_fill(
-                direction.upper(), notional, best_price, mid, adverse_selection_bps=haircut_bps
+                side, notional, best_price, mid, adverse_selection_bps=haircut_bps
             )
 
         if direction.upper() == "LONG":
@@ -624,7 +647,10 @@ class PaperEngine:
         if not orderbooks or pos.symbol not in orderbooks:
             return None
         ob = orderbooks[pos.symbol]
-        snap = ob.get_snapshot()
+        try:
+            snap = ob.get_snapshot()
+        except ValueError:
+            return None
         mid = snap.mid_price
         # Closing LONG = selling, closing SHORT = buying
         exit_side = "SELL" if pos.direction == "LONG" else "BUY"
@@ -841,22 +867,34 @@ class PaperEngine:
 
         if hit:
             # Close inline — we're already under the lock
-            # Auditor Amendment 2: Resting TAKE_PROFIT is Maker (2.0 bps); all defensive stops are Taker (4.0 bps)
+            # Resting TAKE_PROFIT is Maker (2.0 bps); all defensive stops are Taker (4.0 bps)
             if reason == "TAKE_PROFIT":
                 exit_price = pos.take_profit_price if pos.take_profit_price else mark
                 exit_fee = pos.notional_usdt * (MAKER_FEE_BPS / 10_000)
+                exit_slippage = 0.0
             else:
-                exit_price = mark
-                exit_fee = pos.notional_usdt * (TAKER_FEE_BPS / 10_000)
-                if gap:
-                    exit_fee *= 1.5  # Gap risk on SL
+                from collectors.binance_ws import collector
+                obs = collector.orderbooks if hasattr(collector, "orderbooks") else None
+                fill = self._simulate_exit(pos, obs, gap_risk=gap)
+                if fill:
+                    exit_price = fill.avg_price
+                    exit_fee = fill.fee_usdt
+                    exit_slippage = fill.slippage_bps
+                else:
+                    slip_haircut = 0.0008 if gap else 0.0002
+                    exit_price = mark * (1.0 - slip_haircut) if pos.direction == "LONG" else mark * (1.0 + slip_haircut)
+                    exit_fee = pos.notional_usdt * (TAKER_FEE_BPS / 10_000)
+                    exit_slippage = slip_haircut * 10_000
+
             if pos.direction == "LONG":
                 gross = (exit_price - pos.entry_price) / pos.entry_price * pos.notional_usdt
             else:
                 gross = (pos.entry_price - exit_price) / pos.entry_price * pos.notional_usdt
             total_fees = pos.entry_fee_usdt + exit_fee + pos.funding_paid_usdt
             pos.exit_price = exit_price
+            pos.exit_slippage_bps = exit_slippage
             pos.exit_fee_usdt = exit_fee
+            pos.total_fees_usdt = pos.entry_fee_usdt + exit_fee
             pos.realised_pnl = gross - total_fees
             pos.exit_reason = reason
             pos.status = "CLOSED"

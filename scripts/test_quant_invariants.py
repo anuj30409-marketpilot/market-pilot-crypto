@@ -130,6 +130,38 @@ def test_deep_review_microstructure_and_signal_invariants():
     print("  [OK] Invariant 6: Canonical orderbook walk & UTC clock-aligned 15m bars verified.")
 
 
+def test_live_engine_ratchet_execution():
+    """Invariant 7: Verifies live PaperEngine._check_sl_tp executes all 3 ratchet tiers on real PaperPosition."""
+    from paper.paper_engine import PaperEngine, PaperPosition
+    engine = PaperEngine()
+    pos = PaperPosition(
+        position_id="test_ratchet_live",
+        symbol="BTCUSDT",
+        direction="LONG",
+        notional_usdt=4000.0,
+        entry_price=10000.0,
+        stop_loss_price=9940.0,
+        take_profit_price=10160.0,
+        strategy_id="STRAT_SWING_MOMENTUM_V1",
+        desk="QUANT",
+    )
+    # Tier 1 (+80 bps move to 10080) -> locks +35 bps (10035)
+    pos.mark_price = 10080.0
+    engine._check_sl_tp(pos)
+    assert pos.stop_loss_price == 10000.0 * 1.0035, f"Tier 1 SL lock failed: {pos.stop_loss_price}"
+
+    # Tier 2 (+95 bps move to 10095) -> locks +60 bps (10060)
+    pos.mark_price = 10095.0
+    engine._check_sl_tp(pos)
+    assert pos.stop_loss_price == 10000.0 * 1.0060, f"Tier 2 SL lock failed: {pos.stop_loss_price}"
+
+    # Tier 3 (+140 bps move to 10140) -> locks +100 bps (10100)
+    pos.mark_price = 10140.0
+    engine._check_sl_tp(pos)
+    assert pos.stop_loss_price == 10000.0 * 1.0100, f"Tier 3 SL lock failed: {pos.stop_loss_price}"
+    print("  [OK] Invariant 7: Live PaperEngine ratchet execution verified across all 3 tiers.")
+
+
 def run_all_invariant_tests():
     print("=" * 60)
     print("Running Quantitative & Risk Invariant Verification Suite")
@@ -140,6 +172,7 @@ def run_all_invariant_tests():
     test_stagnation_exit_parameters_are_valid()
     test_risk_as_loss_sizing_preserves_capital()
     test_deep_review_microstructure_and_signal_invariants()
+    test_live_engine_ratchet_execution()
     print("=" * 60)
     print("ALL QUANTITATIVE & RISK INVARIANTS PASSED CLEANLY (100%)")
     print("=" * 60)

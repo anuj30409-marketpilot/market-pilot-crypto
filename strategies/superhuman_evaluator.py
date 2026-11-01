@@ -81,7 +81,8 @@ def evaluate_superhuman_macro_regime(deriv: DerivativesState, ob: OrderbookSnaps
     MAX_PULLBACK_EXTENSION_PCT = 0.0040
     if tracker and hasattr(tracker, "recent_closes") and len(tracker.recent_closes) >= 90:
         from strategies.swing_momentum import resample_1m_to_15m, _ema, EMA_FAST_15M
-        c_15m, _, _, _ = resample_1m_to_15m(tracker.recent_closes, tracker.recent_highs, tracker.recent_lows, tracker.recent_volumes)
+        open_times = getattr(tracker, "recent_open_times", None)
+        c_15m, _, _, _ = resample_1m_to_15m(tracker.recent_closes, tracker.recent_highs, tracker.recent_lows, tracker.recent_volumes, open_times=open_times)
         ema_fast = _ema(c_15m, EMA_FAST_15M)
         if ema_fast is not None:
             current_close = tracker.recent_closes[-1]

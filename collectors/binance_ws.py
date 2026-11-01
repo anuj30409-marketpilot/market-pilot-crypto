@@ -54,9 +54,9 @@ class BinanceStreamCollector:
         for sym in settings.SYMBOLS_FUTURES:
             s = sym.lower()
             streams.append(f"{s}@kline_1m")
-            streams.append(f"{s}@aggtrade")
+            streams.append(f"{s}@aggTrade")
             streams.append(f"{s}@depth20@100ms")
-            streams.append(f"{s}@markprice@1s")
+            streams.append(f"{s}@markPrice@1s")
         # Global liquidation stream (case-sensitive)
         streams.append("!forceOrder@arr")
         stream_path = "/".join(streams)
@@ -146,7 +146,7 @@ class BinanceStreamCollector:
                     asks = payload.get("a", [])
                     update_id = payload.get("u", 0)
                     event_time_ms = payload.get("E", received_ms)
-                    self.orderbooks[symbol].apply_snapshot(bids, asks, update_id)
+                    self.orderbooks[symbol].apply_snapshot(bids, asks, update_id, event_time_ms)
                     if symbol in self.feed_statuses:
                         self.feed_statuses[symbol].mark_event(event_time_ms, received_ms)
                         sqlite_store.update_feed_status(self.feed_statuses[symbol])

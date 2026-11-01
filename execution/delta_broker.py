@@ -494,6 +494,8 @@ class DeltaIndiaBroker(BaseCryptoBroker):
         positions = await self.get_positions()
         matched = [p for p in positions if p.position_id == position_id]
         if not matched:
+            matched = [p for p in positions if p.symbol.upper() in position_id.upper() or position_id.upper() in p.position_id.upper()]
+        if not matched:
             logger.warning("Cannot close position %s: position not found on Delta India", position_id)
             return None
 
