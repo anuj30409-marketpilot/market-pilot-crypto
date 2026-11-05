@@ -80,6 +80,12 @@ class BinanceFuturesBroker(BaseCryptoBroker):
 
         # Resting Stop Loss Orders registry: position_id -> exchange_order_id
         self._resting_stop_orders: Dict[str, str] = {}
+        self._resting_stop_types: Dict[str, str] = {}
+        self._positions_tracked: Dict[str, Dict[str, Any]] = {}
+        self._dual_side_mode: Optional[bool] = None
+
+        # Rehydrate tracked positions from persistent SQLite storage (Process Restart Recovery)
+        self._hydrate_tracked_positions_from_db()
 
         if self.user_data_stream:
             self.attach_user_data_stream(self.user_data_stream)
@@ -91,6 +97,41 @@ class BinanceFuturesBroker(BaseCryptoBroker):
             bool(self.api_key and self.api_secret),
             bool(self.user_data_stream),
         )
+
+    def _hydrate_tracked_positions_from_db(self) -> None:
+        """Hydrates active position mapping from SQLite database on startup or restart."""
+        try:
+            from storage.sqlite_store import sqlite_store
+            rows = sqlite_store.get_paper_positions(execution_mode="ALL", limit=2000)
+            for r in rows:
+                if r.get("status") in ("OPEN", "EXIT_PENDING"):
+                    pid = r.get("position_id")
+                    if pid:
+                        entry_p = float(r.get("entry_price") or 0.0)
+                        notional = float(r.get("notional_usdt") or 0.0)
+                        qty = (notional / entry_p) if entry_p > 0 else 0.0
+                        self._positions_tracked[pid] = {
+                            "symbol": r.get("symbol", "").upper(),
+                            "direction": r.get("direction", "").upper(),
+                            "qty_base": qty,
+                            "avg_price": entry_p,
+                        }
+            if self._positions_tracked:
+                logger.info("Hydrated %d tracked positions from SQLite into BinanceFuturesBroker.", len(self._positions_tracked))
+        except Exception as e:
+            logger.debug("Notice on hydrating tracked positions: %s", e)
+
+    async def get_dual_side_mode(self) -> bool:
+        """Checks whether exchange account is in Hedge Mode (dualSidePosition=True) or One-Way Mode."""
+        if self._dual_side_mode is not None:
+            return self._dual_side_mode
+        status_code, data, err = await self._send_request("GET", "/fapi/v1/positionSide/dual", signed=True)
+        if not err and isinstance(data, dict):
+            self._dual_side_mode = bool(data.get("dualSidePosition", False))
+            logger.info("Binance Futures Account Mode: %s", "HEDGE MODE (Dual-Side)" if self._dual_side_mode else "ONE-WAY MODE")
+        else:
+            self._dual_side_mode = False  # Default standard One-Way Mode
+        return self._dual_side_mode
 
     def attach_user_data_stream(self, stream: Any) -> None:
         """Attaches WebSocket User Data Stream and wires Snapshot-on-Reconnect gate."""
@@ -105,7 +146,7 @@ class BinanceFuturesBroker(BaseCryptoBroker):
         try:
             positions = await self.get_positions()
             from reconciliation.engine import reconciliation_engine
-            reconciliation_engine.reconcile_once(external_positions=positions)
+            await reconciliation_engine.reconcile_once(external_positions=positions)
         except Exception as e:
             logger.error("Error executing Snapshot-on-Reconnect pass: %s", e)
 
@@ -304,11 +345,15 @@ class BinanceFuturesBroker(BaseCryptoBroker):
         elif exch_status == "NEW":
             result_status = OrderStatus.NEW
         elif exch_status in ("CANCELED", "CANCELLED"):
-            result_status = OrderStatus.CANCELLED
+            result_status = OrderStatus.CANCELED
         elif exch_status == "REJECTED":
             result_status = OrderStatus.REJECTED
+        elif exch_status == "EXPIRED":
+            result_status = OrderStatus.EXPIRED
         else:
-            result_status = exch_status
+            result_status = OrderStatus(exch_status) if exch_status in OrderStatus.__members__ else exch_status
+
+        remaining_qty = max(0.0, float(formatted_qty) - executed_qty)
 
         order_res = OrderExecutionResult(
             client_order_id=client_order_id,
@@ -321,21 +366,77 @@ class BinanceFuturesBroker(BaseCryptoBroker):
             slippage_bps=0.0,
             fee_usdt=round(executed_qty * avg_price * (0.0002 if is_maker else 0.0004), 4),
             is_maker=is_maker,
-            position_id=exchange_order_id,
+            position_id=exchange_order_id or client_order_id,
             raw_response=data,
+            requested_qty_base=float(formatted_qty),
+            remaining_qty_base=remaining_qty,
         )
 
-        # Auditor Amendment 3: Place resting exchange STOP_MARKET order
+        # Track active position mapping to guarantee exact identity
+        if order_res.is_success and executed_qty > 0.0:
+            pos_id = order_res.position_id or exchange_order_id or client_order_id
+            self._positions_tracked[pos_id] = {
+                "symbol": symbol,
+                "direction": "LONG" if side == "BUY" else "SHORT",
+                "qty_base": executed_qty,
+                "client_order_id": client_order_id,
+                "exchange_order_id": exchange_order_id,
+                "avg_price": avg_price,
+            }
+
+        # Auditor P0 Fix: Place resting exchange STOP_MARKET conditional order with FAIL-CLOSED guarantee
         if order_res.is_success and request.stop_loss_price:
-            asyncio.create_task(
-                self._place_resting_stop_loss(
-                    symbol=symbol,
-                    side="SELL" if side == "BUY" else "BUY",
-                    stop_price=request.stop_loss_price,
-                    position_id=exchange_order_id,
-                    desk=request.desk,
-                )
+            sl_side = "SELL" if side == "BUY" else "BUY"
+            sl_order_id = await self._place_resting_stop_loss(
+                symbol=symbol,
+                side=sl_side,
+                stop_price=request.stop_loss_price,
+                position_id=order_res.position_id,
+                desk=request.desk,
+                quantity=executed_qty,
             )
+            if not sl_order_id:
+                logger.critical(
+                    "FAIL-CLOSED EMERGENCY: Protective stop-loss placement failed on exchange for %s (pos_id=%s)! "
+                    "Unprotected live exposure detected. Initiating immediate emergency market close to safeguard capital.",
+                    symbol, order_res.position_id
+                )
+                # 1. Submit emergency closing order
+                close_res = await self.close_position(
+                    position_id=order_res.position_id,
+                    reason="FAIL_CLOSED_PROTECTIVE_STOP_FAILED",
+                    exit_price=avg_price,
+                )
+
+                # 2. Reconcile actual exchange positions — never assume success from submission alone
+                reconciled_positions = await self.get_positions()
+                target_dir = "LONG" if side == "BUY" else "SHORT"
+                remaining_matching = [
+                    p for p in reconciled_positions
+                    if p.symbol.upper() == symbol.upper() and p.direction == target_dir and p.qty_base > 0.0
+                ]
+
+                if remaining_matching:
+                    rem_qty = sum(p.qty_base for p in remaining_matching)
+                    logger.critical(
+                        "CRITICAL ESCALATION: Emergency market close failed to confirm flattening for %s! "
+                        "Residual exposure remaining on exchange: %.4f contracts. Locking all desks via emergency circuit breaker.",
+                        symbol, rem_qty
+                    )
+                    from paper.dispatcher import paper_dispatcher
+                    paper_dispatcher.risk_controller.circuit_breaker_active["QUANT"] = True
+                    paper_dispatcher.risk_controller.circuit_breaker_active["OVERMIND"] = True
+                    paper_dispatcher.risk_controller.circuit_breaker_reason["QUANT"] = f"EMERGENCY_FLATTEN_FAILED_{symbol}_{rem_qty}"
+                    paper_dispatcher.risk_controller.circuit_breaker_reason["OVERMIND"] = f"EMERGENCY_FLATTEN_FAILED_{symbol}_{rem_qty}"
+
+                    order_res.error = "EMERGENCY_FLATTEN_UNCONFIRMED_EXPOSURE_REMAINS"
+                    order_res.status = OrderStatus.REJECTED
+                    return order_res
+
+                logger.info("Emergency flattening confirmed via exchange reconciliation: %s exposure is 0.0.", symbol)
+                order_res.error = "PROTECTIVE_STOP_FAILED_EMERGENCY_CLOSED"
+                order_res.status = OrderStatus.CANCELED
+                return order_res
 
         # Auditor Amendment 1: Macro momentum impulse Post-Only cancellation timeout (30s)
         if order_res.status == OrderStatus.NEW and is_maker and "MACRO" in (request.strategy_id or "").upper():
@@ -385,30 +486,59 @@ class BinanceFuturesBroker(BaseCryptoBroker):
         stop_price: float,
         position_id: str,
         desk: str,
+        quantity: float = 0.0,
     ) -> Optional[str]:
-        """Places a server-side resting STOP_MARKET order on Binance Futures."""
-        sl_client_id = f"SL_{desk[:3]}_{position_id[:8]}"
-        formatted_stop = self.format_price(symbol, stop_price)
+        """Places a server-side resting STOP_MARKET conditional order on Binance Futures.
 
-        params = {
+        Targets exclusively the modern Binance USDⓈ-M Futures conditional order endpoint:
+        POST /fapi/v1/algoOrder (algoType=CONDITIONAL, type=STOP_MARKET, triggerPrice).
+        Zero legacy fallback: any placement failure triggers fail-closed emergency flattening.
+        Supports One-Way Mode (quantity + reduceOnly=true) and Hedge Mode (positionSide + quantity).
+        """
+        sl_client_id = f"SL_{desk[:3]}_{position_id[:8]}_{now_utc_ms()}"
+        formatted_stop = self.format_price(symbol, stop_price)
+        formatted_qty = self.format_quantity(symbol, quantity) if quantity > 0.0 else None
+        is_hedge = await self.get_dual_side_mode()
+
+        algo_params = {
             "symbol": symbol.upper(),
             "side": side.upper(),
+            "algoType": "CONDITIONAL",
             "type": "STOP_MARKET",
-            "stopPrice": formatted_stop,
-            "closePosition": "true",
-            "newClientOrderId": sl_client_id,
+            "triggerPrice": formatted_stop,
+            "clientAlgoId": sl_client_id,
+            "workingType": "MARK_PRICE",
         }
 
-        logger.info("Placing server-side resting STOP_MARKET order for %s @ $%.2f (%s)", symbol, formatted_stop, sl_client_id)
-        status_code, data, err = await self._send_request("POST", "/fapi/v1/order", params=params, signed=True)
-        if err or not data:
-            logger.error("Failed to place resting stop-loss on exchange: %s", err)
-            return None
+        if is_hedge:
+            # In Hedge Mode, Binance requires positionSide; reduceOnly is disallowed
+            algo_params["positionSide"] = "LONG" if side.upper() == "SELL" else "SHORT"
+            if formatted_qty:
+                algo_params["quantity"] = formatted_qty
+        else:
+            # In One-Way Mode, strictly lot-scoped via quantity + reduceOnly=true
+            # to prevent over-closing or affecting concurrent strategy positions
+            if formatted_qty:
+                algo_params["quantity"] = formatted_qty
+                algo_params["reduceOnly"] = "true"
+            else:
+                algo_params["closePosition"] = "true"
 
-        sl_order_id = str(data.get("orderId", ""))
-        self._resting_stop_orders[position_id] = sl_order_id
-        logger.info("Resting stop-loss order placed successfully on exchange: OrderID=%s", sl_order_id)
-        return sl_order_id
+        logger.info(
+            "Placing server-side resting STOP_MARKET algoOrder for %s @ $%.2f (mode=%s, qty=%s, %s)",
+            symbol, formatted_stop, "HEDGE" if is_hedge else "ONE_WAY", formatted_qty, sl_client_id
+        )
+        status_code, data, err = await self._send_request("POST", "/fapi/v1/algoOrder", params=algo_params, signed=True)
+
+        if not err and isinstance(data, dict) and (data.get("algoId") or data.get("clientAlgoId")):
+            sl_order_id = str(data.get("algoId") or data.get("clientAlgoId", ""))
+            self._resting_stop_orders[position_id] = sl_order_id
+            self._resting_stop_types[position_id] = "algoOrder"
+            logger.info("Resting stop-loss algoOrder placed successfully on Binance: AlgoID=%s", sl_order_id)
+            return sl_order_id
+
+        logger.error("Failed to place resting stop-loss on exchange via /fapi/v1/algoOrder: %s", err)
+        return None
 
     async def close_position(
         self,
@@ -421,56 +551,86 @@ class BinanceFuturesBroker(BaseCryptoBroker):
         # 1. Cancel resting stop-loss if present
         if position_id in self._resting_stop_orders:
             sl_id = self._resting_stop_orders.pop(position_id)
-            # Find symbol for position
+            sl_type = self._resting_stop_types.pop(position_id, "order")
             positions = await self.get_positions()
             matched = [p for p in positions if p.position_id == position_id]
-            if matched:
-                await self.cancel_order(sl_id, matched[0].symbol)
+            sl_symbol = matched[0].symbol if matched else (self._positions_tracked.get(position_id, {}).get("symbol"))
+            if sl_symbol:
+                await self.cancel_order(sl_id, sl_symbol, is_algo=(sl_type == "algoOrder"))
 
-        # 2. Query open position to determine closing direction and quantity
+        # 2. Query open position with exact identity matching
         positions = await self.get_positions()
         matched = [p for p in positions if p.position_id == position_id]
+        if not matched and position_id in self._positions_tracked:
+            info = self._positions_tracked[position_id]
+            matched = [p for p in positions if p.symbol == info["symbol"] and p.direction == info["direction"]]
+
         if not matched:
-            matched = [p for p in positions if p.symbol.upper() in position_id.upper() or position_id.upper() in p.position_id.upper()]
-        if not matched:
-            logger.warning("Cannot close position %s: position not found on exchange", position_id)
+            logger.warning("Cannot close position %s: exact position not found on exchange", position_id)
             return None
 
         pos = matched[0]
         closing_side = "SELL" if pos.direction == "LONG" else "BUY"
         client_order_id = f"CLOSE_{position_id[:8]}_{now_utc_ms()}"
+        is_hedge = await self.get_dual_side_mode()
 
         params = {
             "symbol": pos.symbol,
             "side": closing_side,
             "type": "MARKET",
             "quantity": self.format_quantity(pos.symbol, pos.qty_base),
-            "reduceOnly": "true",
             "newClientOrderId": client_order_id,
         }
 
+        if is_hedge:
+            params["positionSide"] = pos.direction.upper()
+        else:
+            params["reduceOnly"] = "true"
+
         status_code, data, err = await self._send_request("POST", "/fapi/v1/order", params=params, signed=True)
-        if err or not data:
+        if err or not data or not isinstance(data, dict):
             logger.error("Failed to execute closing order on exchange: %s", err)
             return None
 
+        exch_status = str(data.get("status", "")).upper()
+        executed_qty = float(data.get("executedQty") or (pos.qty_base if exch_status == "FILLED" else 0.0))
         avg_price = float(data.get("avgPrice") or data.get("price") or exit_price or 0.0)
+
+        if exch_status == "FILLED" or (executed_qty >= pos.qty_base and executed_qty > 0.0):
+            res_status = OrderStatus.FILLED
+            self._positions_tracked.pop(position_id, None)
+        elif exch_status == "PARTIALLY_FILLED" or (0.0 < executed_qty < pos.qty_base):
+            res_status = OrderStatus.PARTIALLY_FILLED
+            if position_id in self._positions_tracked:
+                self._positions_tracked[position_id]["qty_base"] = max(0.0, pos.qty_base - executed_qty)
+        else:
+            res_status = OrderStatus.CANCELED if exch_status in ("CANCELED", "CANCELLED") else OrderStatus.REJECTED
 
         return OrderExecutionResult(
             client_order_id=client_order_id,
             exchange_order_id=str(data.get("orderId", "")),
             symbol=pos.symbol,
-            status=OrderStatus.FILLED,
+            status=res_status,
             side=closing_side,
-            executed_qty_base=pos.qty_base,
+            executed_qty_base=executed_qty,
             avg_fill_price=avg_price,
-            fee_usdt=round(pos.qty_base * avg_price * 0.0004, 4),
+            fee_usdt=round(executed_qty * avg_price * 0.0004, 4),
             position_id=position_id,
             raw_response=data,
         )
 
-    async def cancel_order(self, client_order_id: str, symbol: str) -> bool:
-        """Cancels an active order on Binance Futures by clientOrderId or orderId."""
+    async def cancel_order(self, client_order_id: str, symbol: str, is_algo: bool = False) -> bool:
+        """Cancels an active order on Binance Futures by clientOrderId, orderId, or algoId."""
+        if is_algo:
+            params = {"symbol": symbol.upper()}
+            if client_order_id.isdigit():
+                params["algoId"] = int(client_order_id)
+            else:
+                params["clientAlgoId"] = client_order_id
+            status_code, data, err = await self._send_request("DELETE", "/fapi/v1/algoOrder", params=params, signed=True)
+            if not err:
+                return True
+
         params = {"symbol": symbol.upper()}
         if client_order_id.isdigit():
             params["orderId"] = int(client_order_id)
@@ -512,7 +672,7 @@ class BinanceFuturesBroker(BaseCryptoBroker):
         return results
 
     async def get_positions(self, desk: Optional[str] = None, execution_mode: Optional[str] = "ALL") -> List[BrokerPosition]:
-        """Fetches live positions on Binance Futures filtered by nonzero quantity."""
+        """Fetches live positions on Binance Futures filtered by nonzero quantity with exact identity."""
         status_code, data, err = await self._send_request("GET", "/fapi/v1/positionRisk", signed=True)
         if err or not isinstance(data, list):
             logger.warning("Failed to fetch positions from exchange: %s", err)
@@ -528,12 +688,23 @@ class BinanceFuturesBroker(BaseCryptoBroker):
             mark = float(p.get("markPrice", entry))
             notional = abs(float(p.get("notional", amt * mark)))
             leverage = int(p.get("leverage", 5))
+            sym = p.get("symbol", "")
+            direction = "LONG" if amt > 0 else "SHORT"
+
+            # Check if this matches a tracked position to preserve exact identity
+            pos_id = None
+            for tid, tinfo in self._positions_tracked.items():
+                if tinfo.get("symbol") == sym and tinfo.get("direction") == direction:
+                    pos_id = tid
+                    break
+            if not pos_id:
+                pos_id = f"{sym}_{direction}"
 
             positions.append(
                 BrokerPosition(
-                    position_id=f"{p.get('symbol')}_{abs(amt)}",
-                    symbol=p.get("symbol", ""),
-                    direction="LONG" if amt > 0 else "SHORT",
+                    position_id=pos_id,
+                    symbol=sym,
+                    direction=direction,
                     qty_base=abs(amt),
                     notional_usdt=notional,
                     entry_price=entry,

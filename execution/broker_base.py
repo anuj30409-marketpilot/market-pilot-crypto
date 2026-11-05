@@ -14,7 +14,7 @@ Enforces:
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Union
 import uuid
 
 from core.clock import now_utc_ms
@@ -43,8 +43,10 @@ class OrderStatus(str, Enum):
     PARTIALLY_FILLED = "PARTIALLY_FILLED"
     FILLED = "FILLED"
     CANCELED = "CANCELED"
+    CANCELLED = "CANCELED"  # Canonical alias to prevent AttributeError on British/American spelling
     REJECTED = "REJECTED"
     EXPIRED = "EXPIRED"
+    UNKNOWN = "UNKNOWN"
 
 
 @dataclass
@@ -79,7 +81,7 @@ class OrderExecutionResult:
     client_order_id: str
     exchange_order_id: Optional[str] = None
     symbol: str = ""
-    status: str = "FILLED"
+    status: Union[OrderStatus, str] = OrderStatus.FILLED
     side: str = ""
     executed_qty_base: float = 0.0
     avg_fill_price: float = 0.0
@@ -91,10 +93,35 @@ class OrderExecutionResult:
     raw_response: Optional[dict] = None
     error: Optional[str] = None
     tds_inr: float = 0.0
+    requested_qty_base: float = 0.0
+    remaining_qty_base: float = 0.0
 
     @property
     def is_success(self) -> bool:
-        return self.error is None and self.status in ("FILLED", "PARTIALLY_FILLED", "NEW")
+        """True if and only if execution produced authoritative, non-zero executed exposure."""
+        s = self.status.value if isinstance(self.status, OrderStatus) else str(self.status).upper()
+        return (
+            self.error is None
+            and s in ("FILLED", "PARTIALLY_FILLED")
+            and self.executed_qty_base > 0.0
+            and self.avg_fill_price > 0.0
+        )
+
+    @property
+    def is_resting(self) -> bool:
+        """True if the order was accepted by the exchange and is resting on the order book."""
+        s = self.status.value if isinstance(self.status, OrderStatus) else str(self.status).upper()
+        return self.error is None and s == "NEW" and self.executed_qty_base == 0.0
+
+    @property
+    def is_partially_filled(self) -> bool:
+        s = self.status.value if isinstance(self.status, OrderStatus) else str(self.status).upper()
+        return self.error is None and s == "PARTIALLY_FILLED" and self.executed_qty_base > 0.0
+
+    @property
+    def is_terminal(self) -> bool:
+        s = self.status.value if isinstance(self.status, OrderStatus) else str(self.status).upper()
+        return s in ("FILLED", "CANCELED", "REJECTED", "EXPIRED")
 
 
 @dataclass

@@ -247,16 +247,21 @@ class OrderRecoveryEngine:
                         async def _query_fn(cid):
                             orders = await broker.get_open_orders(rec.symbol)
                             for o in orders:
-                                if o.get("client_order_id") == cid or o.get("order_id") == cid:
-                                    return {"status": "OPEN", "order_id": o.get("order_id")}
+                                o_cid = getattr(o, "client_order_id", None) or (o.get("client_order_id") if isinstance(o, dict) else None)
+                                o_oid = getattr(o, "exchange_order_id", None) or getattr(o, "order_id", None) or (o.get("order_id") if isinstance(o, dict) else None)
+                                if o_cid == cid or o_oid == cid:
+                                    return {"status": "OPEN", "order_id": o_oid or o_cid}
                             positions = await broker.get_positions()
                             for p in positions:
-                                if p.get("symbol") == rec.symbol and float(p.get("qty_base") or 0.0) > 0:
-                                    return {"status": "FILLED", "avg_fill_price": p.get("entry_price")}
+                                p_sym = getattr(p, "symbol", None) or (p.get("symbol") if isinstance(p, dict) else None)
+                                p_qty = getattr(p, "qty_base", 0.0) if not isinstance(p, dict) else float(p.get("qty_base") or 0.0)
+                                if p_sym == rec.symbol and float(p_qty) > 0.0:
+                                    entry_p = getattr(p, "entry_price", 0.0) if not isinstance(p, dict) else p.get("entry_price")
+                                    return {"status": "FILLED", "avg_fill_price": entry_p}
                             return None
 
                         async def _cancel_fn(oid):
-                            await broker.cancel_order(rec.symbol, oid)
+                            await broker.cancel_order(client_order_id=oid, symbol=rec.symbol)
 
                         await self.recover_order(rec.client_order_id, _query_fn, _cancel_fn)
             except Exception as e:

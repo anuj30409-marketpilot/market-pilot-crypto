@@ -15,7 +15,7 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Any
 
 from collectors.orderbook import BoundedOrderbook
 from collectors.derivatives import derivatives_engine
@@ -389,6 +389,13 @@ class PaperEngine:
                 return {"error": f"Position {position_id} not found"}
             if pos.status != "OPEN":
                 return {"error": f"Position already {pos.status}"}
+
+            # Live Exchange Isolation (Track 1 Safety): Never close live positions locally with simulated fills
+            if getattr(pos, "execution_mode", "LIVE_PAPER") == "LIVE_EXCHANGE":
+                pos.status = "EXIT_PENDING"
+                sqlite_store.upsert_paper_position(pos.to_dict())
+                asyncio.create_task(self._execute_live_exit(pos, reason, pos.mark_price))
+                return {"status": "EXIT_PENDING", "position_id": position_id, "execution_mode": "LIVE_EXCHANGE"}
 
             # Server-owned verification: resting TAKE_PROFIT is Maker (2.0 bps), but ONLY if market reached TP target
             tp_hit = False
@@ -866,7 +873,14 @@ class PaperEngine:
                     hit, reason, gap = True, "TIME_STOP", False
 
         if hit:
-            # Close inline — we're already under the lock
+            # Live Exchange Isolation (Track 1 Safety): Never close live positions locally with simulated fills
+            if getattr(pos, "execution_mode", "LIVE_PAPER") == "LIVE_EXCHANGE":
+                pos.status = "EXIT_PENDING"
+                sqlite_store.upsert_paper_position(pos.to_dict())
+                asyncio.create_task(self._execute_live_exit(pos, reason, mark))
+                return
+
+            # Close inline for paper positions — we're already under the lock
             # Resting TAKE_PROFIT is Maker (2.0 bps); all defensive stops are Taker (4.0 bps)
             if reason == "TAKE_PROFIT":
                 exit_price = pos.take_profit_price if pos.take_profit_price else mark
@@ -907,6 +921,102 @@ class PaperEngine:
                     pnl=pos.realised_pnl
                 )
             logger.info(f"[PAPER {reason}] {pos.symbol} {pos.direction} exit={exit_price:.2f} pnl=${pos.realised_pnl:.4f}")
+
+    async def _execute_live_exit(self, pos: PaperPosition, reason: str, mark: float) -> None:
+        """Asynchronously executes an exchange exit order for a live position, awaiting real exchange fill."""
+        logger.info(
+            "[LIVE EXIT TRIGGER] Initiating exchange close for %s %s (pos_id=%s) due to %s @ mark %.2f",
+            pos.symbol, pos.direction, pos.position_id, reason, mark
+        )
+        try:
+            from execution.factory import get_crypto_broker
+            broker = get_crypto_broker()
+            if not getattr(broker, "is_live_exchange", False):
+                logger.warning("Active broker is not live exchange; cannot execute live exit for %s", pos.position_id)
+                pos.status = "OPEN"
+                sqlite_store.upsert_paper_position(pos.to_dict())
+                return
+
+            res = await broker.close_position(
+                position_id=pos.position_id,
+                reason=reason,
+                exit_price=mark,
+            )
+            if not res or not res.is_success or res.executed_qty_base <= 0.0:
+                logger.critical(
+                    "CRITICAL: Exchange close failed or unconfirmed for live position %s (%s)! "
+                    "Result: %s. Reverting to OPEN for supervisor recovery.",
+                    pos.position_id, pos.symbol, res
+                )
+                async with self._lock:
+                    pos.status = "OPEN"
+                    sqlite_store.upsert_paper_position(pos.to_dict())
+                return
+
+            async with self._lock:
+                exit_price = res.avg_fill_price or mark
+                exit_fee = res.fee_usdt
+                exit_slippage = res.slippage_bps
+
+                if pos.direction == "LONG":
+                    gross = (exit_price - pos.entry_price) / pos.entry_price * pos.notional_usdt
+                else:
+                    gross = (pos.entry_price - exit_price) / pos.entry_price * pos.notional_usdt
+
+                total_fees = pos.entry_fee_usdt + exit_fee + pos.funding_paid_usdt
+                pos.exit_price = exit_price
+                pos.exit_slippage_bps = exit_slippage
+                pos.exit_fee_usdt = exit_fee
+                pos.total_fees_usdt = pos.entry_fee_usdt + exit_fee
+                pos.realised_pnl = gross - total_fees
+                pos.exit_reason = reason
+                pos.status = "CLOSED"
+                pos.closed_at_ms = now_utc_ms()
+                sqlite_store.upsert_paper_position(pos.to_dict())
+                if pos.candidate_id:
+                    sqlite_store.update_candidate_paper_execution(
+                        candidate_id=pos.candidate_id,
+                        exit_price=exit_price,
+                        pnl=pos.realised_pnl,
+                    )
+            logger.info(
+                "[LIVE EXIT CONFIRMED] %s %s exit=%.2f qty=%.4f pnl=$%.4f",
+                pos.symbol, pos.direction, exit_price, res.executed_qty_base, pos.realised_pnl
+            )
+        except Exception as e:
+            logger.exception("Error executing live exit for %s: %s", pos.position_id, e)
+            async with self._lock:
+                pos.status = "OPEN"
+                sqlite_store.upsert_paper_position(pos.to_dict())
+
+    async def recover_pending_exits(self, broker: Optional[Any] = None) -> None:
+        """Audits and reconciles any unresolved EXIT_PENDING positions across process restarts."""
+        pending = [p for p in list(self._positions.values()) if p.status == "EXIT_PENDING"]
+        if not pending:
+            return
+        logger.info("Found %d EXIT_PENDING positions awaiting restart reconciliation.", len(pending))
+        try:
+            if broker is None:
+                from execution.factory import get_crypto_broker
+                broker = get_crypto_broker()
+            positions = await broker.get_positions(execution_mode="ALL")
+            for pos in pending:
+                matched = [
+                    p for p in positions
+                    if p.symbol == pos.symbol and p.direction == pos.direction and p.qty_base > 0.0
+                ]
+                if not matched:
+                    async with self._lock:
+                        pos.status = "CLOSED"
+                        pos.closed_at_ms = now_utc_ms()
+                        pos.exit_reason = pos.exit_reason or "RECOVERED_CLOSED"
+                        sqlite_store.upsert_paper_position(pos.to_dict())
+                        logger.info("Restart recovery: %s (%s) confirmed closed on exchange. Marked CLOSED.", pos.position_id, pos.symbol)
+                else:
+                    logger.warning("Restart recovery: %s (%s) exposure still active on exchange. Re-dispatching live exit.", pos.position_id, pos.symbol)
+                    asyncio.create_task(self._execute_live_exit(pos, pos.exit_reason or "RESTART_EXIT_RETRY", pos.mark_price))
+        except Exception as e:
+            logger.error("Error during restart exit recovery: %s", e)
 
 
 paper_engine = PaperEngine()

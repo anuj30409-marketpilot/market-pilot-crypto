@@ -52,8 +52,38 @@ class MockBinanceTransport(httpx.AsyncBaseTransport):
             "x-mbx-used-weight-1m": "15",
         }
 
-        # 1. POST /fapi/v1/order
-        if "/fapi/v1/order" in url_str and method == "POST":
+        # 1. POST /fapi/v1/algoOrder (Modern Binance Futures conditional stop-loss orders)
+        if "/fapi/v1/algoOrder" in url_str and method == "POST":
+            query_str = request.url.query.decode("utf-8")
+            params = parse_qs(query_str)
+            client_algo_id = params.get("clientAlgoId", [f"ALGO_{len(self.orders)}"])[0]
+            algo_type = params.get("algoType", ["CONDITIONAL"])[0]
+            order_type = params.get("type", ["STOP_MARKET"])[0]
+            symbol = params.get("symbol", ["BTCUSDT"])[0]
+            side = params.get("side", ["SELL"])[0]
+            trigger_price = float(params.get("triggerPrice", [82000.0])[0])
+
+            algo_id = 7766000 + len(self.orders)
+            resp_data = {
+                "algoId": algo_id,
+                "clientAlgoId": client_algo_id,
+                "algoType": algo_type,
+                "type": order_type,
+                "symbol": symbol,
+                "side": side,
+                "triggerPrice": str(trigger_price),
+                "code": "200",
+                "msg": "success",
+            }
+            self.orders[str(algo_id)] = resp_data
+            return httpx.Response(200, json=resp_data, headers=headers)
+
+        # 1b. DELETE /fapi/v1/algoOrder
+        elif "/fapi/v1/algoOrder" in url_str and method == "DELETE":
+            return httpx.Response(200, json={"code": "200", "msg": "success"}, headers=headers)
+
+        # 2. POST /fapi/v1/order
+        elif "/fapi/v1/order" in url_str and method == "POST":
             # Extract query params
             query_str = request.url.query.decode("utf-8")
             params = parse_qs(query_str)

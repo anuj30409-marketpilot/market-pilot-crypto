@@ -205,16 +205,23 @@ class ReconciliationEngine:
                         logger.info("SHADOW RECONCILIATION: %s lot variance %.2f%% (quantized %.4f vs testnet %.4f)", sym, var_pct * 100, expected_qty, actual_qty)
         return discrepancies
 
-    async def reconcile_once(self) -> List[dict]:
+    async def reconcile_once(self, external_positions: Optional[List[Any]] = None) -> List[dict]:
         """Runs a single reconciliation pass comparing internal ledger to active broker."""
         try:
             from execution.factory import get_crypto_broker
             from storage.sqlite_store import sqlite_store
 
-            broker = get_crypto_broker()
             internal_positions = sqlite_store.get_paper_positions(status="OPEN", execution_mode="ALL", exclude_test=True)
-            broker_positions = await broker.get_positions(execution_mode="ALL")
-            exchange_positions = [p.to_dict() for p in broker_positions]
+            if external_positions is None:
+                broker = get_crypto_broker()
+                broker_positions = await broker.get_positions(execution_mode="ALL")
+            else:
+                broker_positions = external_positions
+
+            exchange_positions = [
+                p.to_dict() if hasattr(p, "to_dict") else (p if isinstance(p, dict) else vars(p))
+                for p in broker_positions
+            ]
 
             return self.reconcile_positions(internal_positions, exchange_positions)
         except Exception as e:

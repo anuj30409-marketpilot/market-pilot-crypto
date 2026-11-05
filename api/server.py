@@ -164,7 +164,7 @@ async def open_paper_position(req: OpenPositionRequest):
     desk_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk=desk, execution_mode="ALL", exclude_test=True)
     closed_positions = sqlite_store.get_paper_positions(status="TERMINATED", desk=desk, execution_mode="ALL", exclude_test=True, limit=500)
 
-    passed, reason = paper_dispatcher.risk_controller.check_portfolio_risk(
+    passed, reason = paper_dispatcher.risk_controller.check_portfolio_limits(
         symbol=req.symbol.upper(),
         direction=req.direction,
         candidate_notional=req.notional_usdt,

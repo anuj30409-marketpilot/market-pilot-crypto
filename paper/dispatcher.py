@@ -13,7 +13,7 @@ from core.clock import now_utc_ms
 from core.contracts import CandidateRecord
 from collectors.orderbook import BoundedOrderbook
 from paper.paper_engine import paper_engine, PAPER_CAPITAL_USDT, DEFAULT_LEVERAGE, normalize_desk
-from execution import get_crypto_broker, OrderRequest
+from execution import get_crypto_broker, OrderRequest, BaseCryptoBroker
 from storage.sqlite_store import sqlite_store
 
 logger = logging.getLogger("paper_dispatcher")
@@ -292,6 +292,9 @@ class PortfolioRiskController:
 
         return True, "ACCEPT"
 
+    # Backward compatibility alias
+    check_portfolio_risk = check_portfolio_limits
+
 
 class PaperDispatcher:
     """Dispatches qualified candidates to paper execution desk with institutional risk controls."""
@@ -369,6 +372,7 @@ class PaperDispatcher:
         self,
         candidate: CandidateRecord,
         orderbooks: Dict[str, BoundedOrderbook],
+        broker: Optional[BaseCryptoBroker] = None,
     ) -> dict:
         """Evaluates risk controls and executes candidate on the paper desk."""
         if candidate.decision != "ACCEPT":
@@ -559,7 +563,8 @@ class PaperDispatcher:
         }
         order_type = "MAKER" if strat_id in MAKER_STRATEGIES else "TAKER"
 
-        broker = get_crypto_broker()
+        if broker is None:
+            broker = get_crypto_broker()
         client_order_id = broker.generate_client_order_id(desk, strat_id, symbol)
         order_req = OrderRequest(
             client_order_id=client_order_id,
@@ -587,32 +592,50 @@ class PaperDispatcher:
         res = await broker.open_order(order_req, orderbooks=orderbooks)
 
         if not res.is_success or res.error:
+            if res.is_resting or res.status == OrderStatus.NEW:
+                logger.info(
+                    "Order %s submitted and RESTING on orderbook (unfilled). Awaiting execution fill before hydration.",
+                    client_order_id
+                )
+                return {
+                    "status": "RESTING",
+                    "order_id": res.exchange_order_id,
+                    "client_order_id": res.client_order_id,
+                    "symbol": symbol,
+                    "side": direction,
+                    "candidate_id": candidate.candidate_id,
+                }
             err_msg = res.error or f"Order status {res.status}"
             logger.error("Broker execution error for %s: %s", candidate.candidate_id, err_msg)
             return {"status": "FAILED", "reason": err_msg}
 
+        # Guaranteed: res.is_success == True and res.executed_qty_base > 0
+        actual_qty = res.executed_qty_base
+        actual_price = res.avg_fill_price or mid_price
+        actual_notional = round(actual_qty * actual_price, 2)
+
         exec_result = res.raw_response or {
-            "position_id": res.position_id,
-            "symbol": res.symbol,
-            "direction": res.side,
-            "entry_price": res.avg_fill_price,
+            "position_id": res.position_id or res.exchange_order_id or client_order_id,
+            "symbol": res.symbol or symbol,
+            "direction": res.side or direction,
+            "entry_price": actual_price,
             "entry_slippage_bps": res.slippage_bps,
             "entry_fee_usdt": res.fee_usdt,
-            "notional_usdt": notional_usdt,
+            "notional_usdt": actual_notional,
             "leverage": DEFAULT_LEVERAGE,
-            "qty_base": res.executed_qty_base or quantized_qty_base,
+            "qty_base": actual_qty,
         }
 
-        # Auditor P0-2 Fix: If executed via live real broker, hydrate position into lifecycle supervisor
+        # Auditor P0 Fix: If executed via live real broker, hydrate position with VERIFIED executed quantity only
         if getattr(broker, "is_live_exchange", False) is True:
             pos_id = res.position_id or res.exchange_order_id or client_order_id
             await paper_engine.hydrate_live_position(
                 position_id=pos_id,
                 symbol=symbol,
                 direction=direction,
-                notional_usdt=notional_usdt,
+                notional_usdt=actual_notional,
                 leverage=DEFAULT_LEVERAGE,
-                entry_price=res.avg_fill_price or mid_price,
+                entry_price=actual_price,
                 entry_slippage_bps=res.slippage_bps or 0.0,
                 entry_fee_usdt=res.fee_usdt or 0.0,
                 stop_loss_price=sl_price,
