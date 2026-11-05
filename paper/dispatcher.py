@@ -6,9 +6,10 @@ Implements Phase 4 of the Quantitative Alpha OS:
 3. Portfolio-level constraints (200% max gross notional, 100% net directional, 2% daily DD circuit breaker).
 4. Orderbook-walk execution simulation with complete provenance linking to crypto_candidate_ledger.
 """
+import asyncio
 import logging
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Any
 from core.clock import now_utc_ms
 from core.contracts import CandidateRecord
 from collectors.orderbook import BoundedOrderbook
@@ -86,31 +87,81 @@ STRATEGY_PROFILES = {
 
 
 class PortfolioRiskController:
-    """Enforces multi-level portfolio risk boundaries and circuit breakers per desk."""
+    """Enforces multi-level portfolio risk boundaries and circuit breakers per desk with transactional SQLite persistence."""
 
-    def __init__(self):
+    def __init__(self, store: Optional[Any] = None):
+        self.store = store
         self.circuit_breaker_active: Dict[str, bool] = {"QUANT": False, "OVERMIND": False, "ALL": False}
         self.circuit_breaker_reason: Dict[str, str] = {"QUANT": "", "OVERMIND": "", "ALL": ""}
         self.circuit_breaker_until_ms: Dict[str, int] = {"QUANT": 0, "OVERMIND": 0, "ALL": 0}
         self.strategy_cooldowns: Dict[str, int] = {}
+        self.startup_reconciliation_completed: bool = True
+        self._hydrate_circuit_breakers()
+
+    def _get_store(self):
+        if self.store is not None:
+            return self.store
+        from storage.sqlite_store import sqlite_store
+        return sqlite_store
+
+    def _hydrate_circuit_breakers(self) -> None:
+        """Loads persisted circuit-breaker states from SQLite on boot."""
+        try:
+            store = self._get_store()
+            persisted = store.get_circuit_breakers()
+            for desk, data in persisted.items():
+                if data.get("is_active"):
+                    self.circuit_breaker_active[desk] = True
+                    self.circuit_breaker_reason[desk] = data.get("reason", "")
+                    self.circuit_breaker_until_ms[desk] = data.get("until_ms", 0)
+                    logger.warning("Hydrated active circuit breaker from SQLite: desk=%s, reason=%s", desk, data.get("reason"))
+        except Exception as e:
+            logger.critical("FAIL-CLOSED: Failed to hydrate circuit breakers from SQLite: %s. Locking firm.", e)
+            self.circuit_breaker_active["ALL"] = True
+            self.circuit_breaker_reason["ALL"] = f"DB_HYDRATION_FAILED_FAIL_CLOSED: {e}"
+
+    def set_circuit_breaker(self, desk: str, is_active: bool, reason: str = "", until_ms: int = 0) -> None:
+        """Sets circuit breaker state in memory and transactionally in SQLite."""
+        desk_norm = normalize_desk(desk)
+        self.circuit_breaker_active[desk_norm] = is_active
+        self.circuit_breaker_reason[desk_norm] = reason if is_active else ""
+        self.circuit_breaker_until_ms[desk_norm] = until_ms if is_active else 0
+        try:
+            store = self._get_store()
+            store.set_circuit_breaker(desk_norm, is_active, reason, until_ms)
+        except Exception as e:
+            logger.critical("FAIL-CLOSED: Failed to persist circuit breaker to SQLite: %s. Enforcing firm lockout.", e)
+            self.circuit_breaker_active["ALL"] = True
+            self.circuit_breaker_reason["ALL"] = f"DB_PERSISTENCE_FAILED_FAIL_CLOSED: {e}"
 
     def is_healthy(self, now_ms: int, desk: str = "ALL") -> Tuple[bool, str]:
+        # Fail-closed transactional verification: query SQLite to ensure persistence hasn't failed
+        try:
+            store = self._get_store()
+            persisted = store.get_circuit_breakers()
+            for d, data in persisted.items():
+                if data.get("is_active") and (data.get("until_ms", 0) == 0 or now_ms < data.get("until_ms", 0)):
+                    self.circuit_breaker_active[d] = True
+                    self.circuit_breaker_reason[d] = data.get("reason", "")
+                    self.circuit_breaker_until_ms[d] = data.get("until_ms", 0)
+        except Exception as e:
+            logger.critical("FAIL-CLOSED: Database error during circuit breaker health check: %s", e)
+            return False, f"CIRCUIT_BREAKER_DB_ERROR_FAIL_CLOSED: {e}"
+
         desk_norm = normalize_desk(desk)
         # 1. Firm-wide breaker check
         if self.circuit_breaker_active.get("ALL", False):
-            if now_ms < self.circuit_breaker_until_ms.get("ALL", 0):
+            if self.circuit_breaker_until_ms.get("ALL", 0) == 0 or now_ms < self.circuit_breaker_until_ms.get("ALL", 0):
                 return False, f"CIRCUIT_BREAKER_ACTIVE_ALL: {self.circuit_breaker_reason.get('ALL', '')}"
             else:
-                self.circuit_breaker_active["ALL"] = False
-                self.circuit_breaker_reason["ALL"] = ""
+                self.set_circuit_breaker("ALL", False, "")
 
         # 2. Desk-specific breaker check (INV-CRYPTO-010 complete isolation)
         if self.circuit_breaker_active.get(desk_norm, False):
-            if now_ms < self.circuit_breaker_until_ms.get(desk_norm, 0):
+            if self.circuit_breaker_until_ms.get(desk_norm, 0) == 0 or now_ms < self.circuit_breaker_until_ms.get(desk_norm, 0):
                 return False, f"CIRCUIT_BREAKER_ACTIVE_{desk_norm}: {self.circuit_breaker_reason.get(desk_norm, '')}"
             else:
-                self.circuit_breaker_active[desk_norm] = False
-                self.circuit_breaker_reason[desk_norm] = ""
+                self.set_circuit_breaker(desk_norm, False, "")
 
         return True, "HEALTHY"
 
@@ -125,6 +176,10 @@ class PortfolioRiskController:
         now_ms: int,
         desk: str = "QUANT",
     ) -> Tuple[bool, str]:
+        # 0. Startup reconciliation gate: entries blocked until exchange snapshot & ledger audit completes
+        if not getattr(self, "startup_reconciliation_completed", True):
+            return False, "RISK_REJECT_STARTUP_RECONCILIATION_PENDING (Exchange audit in progress)"
+
         desk_norm = normalize_desk(desk)
         healthy, reason = self.is_healthy(now_ms, desk=desk_norm)
         if not healthy:
@@ -134,10 +189,17 @@ class PortfolioRiskController:
         if len(open_positions) >= MAX_CONCURRENT_POSITIONS:
             return False, f"RISK_REJECT_MAX_CONCURRENT_EXCEEDED ({len(open_positions)}/{MAX_CONCURRENT_POSITIONS})"
 
-        # 2. Per-symbol concurrency check
-        sym_positions = [p for p in open_positions if p["symbol"] == symbol.upper()]
+        # 2. Cross-Desk Asset Mutex (MAX_POSITIONS_PER_SYMBOL = 1 across ALL desks)
+        try:
+            from storage.sqlite_store import sqlite_store
+            all_open = sqlite_store.get_paper_positions(status="OPEN", desk="ALL", execution_mode="ALL", exclude_test=True)
+        except Exception:
+            all_open = open_positions
+
+        sym_positions = [p for p in all_open if p.get("symbol") == symbol.upper()]
         if len(sym_positions) >= MAX_POSITIONS_PER_SYMBOL:
-            return False, f"RISK_REJECT_SYMBOL_CONCURRENCY_EXCEEDED ({len(sym_positions)}/{MAX_POSITIONS_PER_SYMBOL})"
+            holding_desk = sym_positions[0].get("desk", "OTHER")
+            return False, f"RISK_REJECT_SYMBOL_CONCURRENCY_EXCEEDED (Symbol {symbol} already held on {holding_desk} desk: {len(sym_positions)}/{MAX_POSITIONS_PER_SYMBOL})"
 
         # 2b. Cross-Asset Directional Beta Mutex (BTC/ETH Correlation Protection)
         # Prevents opening BTC LONG + ETH LONG or BTC SHORT + ETH SHORT simultaneously (rho ~ 0.88).
@@ -188,11 +250,11 @@ class PortfolioRiskController:
 
         max_daily_loss = -(account_equity * (DAILY_DRAWDOWN_LIMIT_PCT / 100.0))
         if net_24h_pnl < max_daily_loss:
-            self.circuit_breaker_active[desk_norm] = True
-            self.circuit_breaker_reason[desk_norm] = f"24h Drawdown limit hit on {desk_norm} (${net_24h_pnl:.2f} < ${max_daily_loss:.2f})"
-            self.circuit_breaker_until_ms[desk_norm] = now_ms + (24 * 3600 * 1000)
-            logger.critical("PORTFOLIO CIRCUIT BREAKER TRIGGERED FOR %s: %s", desk_norm, self.circuit_breaker_reason[desk_norm])
-            return False, f"RISK_REJECT_CIRCUIT_BREAKER_DAILY_DD ({self.circuit_breaker_reason[desk_norm]})"
+            reason = f"24h Drawdown limit hit on {desk_norm} (${net_24h_pnl:.2f} < ${max_daily_loss:.2f})"
+            until_ms = now_ms + (24 * 3600 * 1000)
+            self.set_circuit_breaker(desk_norm, True, reason, until_ms)
+            logger.critical("PORTFOLIO CIRCUIT BREAKER TRIGGERED FOR %s: %s", desk_norm, reason)
+            return False, f"RISK_REJECT_CIRCUIT_BREAKER_DAILY_DD ({reason})"
 
         # 5b. Total Peak-to-Trough Drawdown Circuit Breaker Check (8.0% firm limit - Auditor Mandate)
         # Calculates true peak-to-trough drawdown from high-water mark across full equity trajectory
@@ -227,14 +289,14 @@ class PortfolioRiskController:
         peak_drawdown_pct = (peak_drawdown_usd / high_water_mark * 100.0) if high_water_mark > 0 else 0.0
 
         if peak_drawdown_pct >= TOTAL_DRAWDOWN_LIMIT_PCT:
-            self.circuit_breaker_active[desk_norm] = True
-            self.circuit_breaker_reason[desk_norm] = (
+            reason = (
                 f"Peak-to-trough Drawdown limit hit on {desk_norm} "
                 f"({peak_drawdown_pct:.2f}% >= {TOTAL_DRAWDOWN_LIMIT_PCT:.1f}%, Peak: ${high_water_mark:.2f}, Current: ${current_equity:.2f})"
             )
-            self.circuit_breaker_until_ms[desk_norm] = now_ms + (7 * 24 * 3600 * 1000)
-            logger.critical("TOTAL DRAWDOWN CIRCUIT BREAKER TRIGGERED FOR %s: %s", desk_norm, self.circuit_breaker_reason[desk_norm])
-            return False, f"RISK_REJECT_CIRCUIT_BREAKER_TOTAL_DD ({self.circuit_breaker_reason[desk_norm]})"
+            until_ms = now_ms + (7 * 24 * 3600 * 1000)
+            self.set_circuit_breaker(desk_norm, True, reason, until_ms)
+            logger.critical("TOTAL DRAWDOWN CIRCUIT BREAKER TRIGGERED FOR %s: %s", desk_norm, reason)
+            return False, f"RISK_REJECT_CIRCUIT_BREAKER_TOTAL_DD ({reason})"
 
         # 6. Consecutive Loss Circuit Breaker Check (Sanitized against non-market artifacts)
         valid_market_closed = [
@@ -503,143 +565,109 @@ class PaperDispatcher:
 
         direction = self.infer_direction(candidate)
 
-        # 4a. Cross-Desk Directional Symbol Mutex (Auditor Approved: Option B & Amendment 1)
-        # Prevents QUANT and OVERMIND from opening the exact same side on the exact same asset simultaneously
-        # (e.g. if QUANT holds BTC LONG, OVERMIND cannot also BTC LONG, eliminating duplicate twin stop-outs)
+        # 4a. Cross-Desk Symbol Mutex (MAX_POSITIONS_PER_SYMBOL = 1 across ALL desks)
+        # Prevents QUANT and OVERMIND from opening conflicting/overlapping positions in the same asset
         all_firm_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk="ALL", execution_mode="ALL", exclude_test=True)
         for pos in all_firm_open_positions:
             pos_desk = normalize_desk(pos.get("desk", "QUANT"))
-            if pos_desk != desk and pos.get("symbol") == symbol and pos.get("direction") == direction:
+            if pos.get("symbol") == symbol:
                 logger.info(
-                    "Paper dispatcher rejected %s: Cross-desk duplicate direction on %s %s already held by %s desk",
-                    candidate.candidate_id, symbol, direction, pos_desk
+                    "Paper dispatcher rejected %s: Cross-desk symbol concurrency on %s already held by %s desk",
+                    candidate.candidate_id, symbol, pos_desk
                 )
                 return {
                     "status": "REJECTED",
-                    "reason": f"REJECT_CROSS_DESK_DUPLICATE_DIRECTION ({symbol} {direction} already held by {pos_desk} desk)"
+                    "reason": f"REJECT_CROSS_DESK_SYMBOL_MUTEX ({symbol} already held by {pos_desk} desk)"
                 }
 
-        # 4b. Check Portfolio-level Risk Limits (Isolated Per-Desk Check - Amendment 2)
-        allowed, risk_reason = self.risk_controller.check_portfolio_limits(
+        # 4b. Live Exchange Exposure Check: verify exchange does not already hold this symbol
+        if broker is not None and hasattr(broker, "get_positions"):
+            try:
+                live_positions = await broker.get_positions(execution_mode="ALL") if asyncio.iscoroutinefunction(broker.get_positions) else broker.get_positions(execution_mode="ALL")
+                matching_live = [p for p in live_positions if p.symbol.upper() == symbol.upper() and p.qty_base > 0.0]
+                if matching_live:
+                    logger.warning("Paper dispatcher rejected %s: Live exchange position already exists on %s (qty=%.4f)", candidate.candidate_id, symbol, matching_live[0].qty_base)
+                    return {
+                        "status": "REJECTED",
+                        "reason": f"RISK_REJECT_EXCHANGE_POSITION_ALREADY_EXISTS (Exchange already holds {matching_live[0].qty_base:.4f} contracts of {symbol})"
+                    }
+            except Exception as e:
+                logger.warning("Could not verify live exchange positions during dispatch: %s", e)
+
+        # 4c. Distributed Symbol Reservation lease across processes and VMs
+        acquired, res_msg = sqlite_store.acquire_symbol_reservation(
             symbol=symbol,
-            direction=direction,
-            candidate_notional=notional_usdt,
-            open_positions=desk_open_positions,
-            closed_positions=closed_positions,
-            account_equity=account_equity,
-            now_ms=now_ms,
             desk=desk,
-        )
-
-        if not allowed:
-            logger.warning("Paper dispatcher risk check failed for %s (%s): %s", candidate.candidate_id, strat_id, risk_reason)
-            return {"status": "REJECTED", "reason": risk_reason}
-
-        # 5. Calculate SL and TP prices
-        if direction == "LONG":
-            sl_price = mid_price * (1.0 - (sl_pct / 100.0))
-            tp_price = mid_price * (1.0 + (tp_pct / 100.0))
-        else:
-            sl_price = mid_price * (1.0 + (sl_pct / 100.0))
-            tp_price = mid_price * (1.0 - (tp_pct / 100.0))
-
-        sl_distance_usd = abs(mid_price - sl_price)
-        risk_loss_usd = round(notional_usdt * ((sl_pct / 100.0) + (ESTIMATED_ROUNDTRIP_FRICTION_PCT / 100.0)), 2)
-
-        # 6. Execute Order on Paper Desk
-        logger.info(
-            "Dispatching ACCEPTED candidate %s (%s) %s %s [%s Desk]: notional=$%.2f, risk_loss=$%.2f (%.2f%% eq)",
-            candidate.candidate_id, strat_id, symbol, direction, desk, notional_usdt, risk_loss_usd, DEFAULT_RISK_PER_TRADE_PCT
-        )
-
-        # Strategy execution style (Auditor Amendment 1 & Post-N>=100 Optimization):
-        # All swing/macro strategies (S4, SH4, SH1) use passive MAKER limits (cuts entry fee by 50% to 2.0 bps).
-        MAKER_STRATEGIES = {
-            "STRAT_FUNDING_REVERSION_V1",
-            "STRAT_SUPERHUMAN_SWING_V1",
-            "STRAT_SUPERHUMAN_MACRO_REGIME_V1",
-            "STRAT_SWING_MOMENTUM_V1",
-            "STRAT_ORDERBOOK_MOMENTUM_V1",
-        }
-        order_type = "MAKER" if strat_id in MAKER_STRATEGIES else "TAKER"
-
-        if broker is None:
-            broker = get_crypto_broker()
-        client_order_id = broker.generate_client_order_id(desk, strat_id, symbol)
-        order_req = OrderRequest(
-            client_order_id=client_order_id,
-            symbol=symbol,
-            side=direction,
-            order_type=order_type,
-            notional_usdt=notional_usdt,
-            quantity_base=quantized_qty_base,
-            leverage=DEFAULT_LEVERAGE,
-            stop_loss_price=sl_price,
-            take_profit_price=tp_price,
-            post_only=(order_type == "MAKER"),
-            desk=desk,
-            strategy_id=strat_id,
             candidate_id=candidate.candidate_id,
-            signal_score=candidate.signal_score,
-            expected_edge_bps=candidate.expected_edge_bps,
-            regime=candidate.regime,
-            max_hold_ms=max_hold_ms,
-            risk_loss_usd=risk_loss_usd,
-            stop_loss_distance_usd=sl_distance_usd,
-            execution_mode="LIVE_EXCHANGE" if getattr(broker, "is_live_exchange", False) else "LIVE_PAPER",
+            ttl_ms=30000,
         )
+        if not acquired:
+            logger.warning("Paper dispatcher rejected %s: Distributed symbol reservation blocked: %s", candidate.candidate_id, res_msg)
+            return {
+                "status": "REJECTED",
+                "reason": f"RISK_REJECT_SYMBOL_RESERVED ({res_msg})"
+            }
 
-        res = await broker.open_order(order_req, orderbooks=orderbooks)
-
-        if not res.is_success or res.error:
-            if res.is_resting or res.status == OrderStatus.NEW:
-                logger.info(
-                    "Order %s submitted and RESTING on orderbook (unfilled). Awaiting execution fill before hydration.",
-                    client_order_id
-                )
-                return {
-                    "status": "RESTING",
-                    "order_id": res.exchange_order_id,
-                    "client_order_id": res.client_order_id,
-                    "symbol": symbol,
-                    "side": direction,
-                    "candidate_id": candidate.candidate_id,
-                }
-            err_msg = res.error or f"Order status {res.status}"
-            logger.error("Broker execution error for %s: %s", candidate.candidate_id, err_msg)
-            return {"status": "FAILED", "reason": err_msg}
-
-        # Guaranteed: res.is_success == True and res.executed_qty_base > 0
-        actual_qty = res.executed_qty_base
-        actual_price = res.avg_fill_price or mid_price
-        actual_notional = round(actual_qty * actual_price, 2)
-
-        exec_result = res.raw_response or {
-            "position_id": res.position_id or res.exchange_order_id or client_order_id,
-            "symbol": res.symbol or symbol,
-            "direction": res.side or direction,
-            "entry_price": actual_price,
-            "entry_slippage_bps": res.slippage_bps,
-            "entry_fee_usdt": res.fee_usdt,
-            "notional_usdt": actual_notional,
-            "leverage": DEFAULT_LEVERAGE,
-            "qty_base": actual_qty,
-        }
-
-        # Auditor P0 Fix: If executed via live real broker, hydrate position with VERIFIED executed quantity only
-        if getattr(broker, "is_live_exchange", False) is True:
-            pos_id = res.position_id or res.exchange_order_id or client_order_id
-            await paper_engine.hydrate_live_position(
-                position_id=pos_id,
+        try:
+            # 4b. Check Portfolio-level Risk Limits (Isolated Per-Desk Check - Amendment 2)
+            allowed, risk_reason = self.risk_controller.check_portfolio_limits(
                 symbol=symbol,
                 direction=direction,
-                notional_usdt=actual_notional,
+                candidate_notional=notional_usdt,
+                open_positions=desk_open_positions,
+                closed_positions=closed_positions,
+                account_equity=account_equity,
+                now_ms=now_ms,
+                desk=desk,
+            )
+
+            if not allowed:
+                logger.warning("Paper dispatcher risk check failed for %s (%s): %s", candidate.candidate_id, strat_id, risk_reason)
+                return {"status": "REJECTED", "reason": risk_reason}
+
+            # 5. Calculate SL and TP prices
+            if direction == "LONG":
+                sl_price = mid_price * (1.0 - (sl_pct / 100.0))
+                tp_price = mid_price * (1.0 + (tp_pct / 100.0))
+            else:
+                sl_price = mid_price * (1.0 + (sl_pct / 100.0))
+                tp_price = mid_price * (1.0 - (tp_pct / 100.0))
+
+            sl_distance_usd = abs(mid_price - sl_price)
+            risk_loss_usd = round(notional_usdt * ((sl_pct / 100.0) + (ESTIMATED_ROUNDTRIP_FRICTION_PCT / 100.0)), 2)
+
+            # 6. Execute Order on Paper Desk
+            logger.info(
+                "Dispatching ACCEPTED candidate %s (%s) %s %s [%s Desk]: notional=$%.2f, risk_loss=$%.2f (%.2f%% eq)",
+                candidate.candidate_id, strat_id, symbol, direction, desk, notional_usdt, risk_loss_usd, DEFAULT_RISK_PER_TRADE_PCT
+            )
+
+            # Strategy execution style (Auditor Amendment 1 & Post-N>=100 Optimization):
+            # All swing/macro strategies (S4, SH4, SH1) use passive MAKER limits (cuts entry fee by 50% to 2.0 bps).
+            MAKER_STRATEGIES = {
+                "STRAT_FUNDING_REVERSION_V1",
+                "STRAT_SUPERHUMAN_SWING_V1",
+                "STRAT_SUPERHUMAN_MACRO_REGIME_V1",
+                "STRAT_SWING_MOMENTUM_V1",
+                "STRAT_ORDERBOOK_MOMENTUM_V1",
+            }
+            order_type = "MAKER" if strat_id in MAKER_STRATEGIES else "TAKER"
+
+            if broker is None:
+                broker = get_crypto_broker()
+            client_order_id = broker.generate_client_order_id(desk, strat_id, symbol)
+            order_req = OrderRequest(
+                client_order_id=client_order_id,
+                symbol=symbol,
+                side=direction,
+                order_type=order_type,
+                notional_usdt=notional_usdt,
+                quantity_base=quantized_qty_base,
                 leverage=DEFAULT_LEVERAGE,
-                entry_price=actual_price,
-                entry_slippage_bps=res.slippage_bps or 0.0,
-                entry_fee_usdt=res.fee_usdt or 0.0,
                 stop_loss_price=sl_price,
                 take_profit_price=tp_price,
+                post_only=(order_type == "MAKER"),
+                desk=desk,
                 strategy_id=strat_id,
                 candidate_id=candidate.candidate_id,
                 signal_score=candidate.signal_score,
@@ -648,31 +676,95 @@ class PaperDispatcher:
                 max_hold_ms=max_hold_ms,
                 risk_loss_usd=risk_loss_usd,
                 stop_loss_distance_usd=sl_distance_usd,
-                desk=desk,
-                execution_mode="LIVE_EXCHANGE",
+                execution_mode="LIVE_EXCHANGE" if getattr(broker, "is_live_exchange", False) else "LIVE_PAPER",
             )
 
-        # Update candidate hypothetical and actual entry
-        candidate.hypothetical_entry = mid_price
-        candidate.actual_paper_entry = exec_result.get("entry_price")
-        sqlite_store.update_candidate_paper_execution(
-            candidate_id=candidate.candidate_id,
-            entry_price=exec_result.get("entry_price")
-        )
+            res = await broker.open_order(order_req, orderbooks=orderbooks)
 
-        # Trigger asynchronous, non-blocking shadow dispatch to Delta Testnet (Phase 2)
-        try:
-            from execution.shadow_bridge import shadow_bridge
-            shadow_bridge.dispatch_shadow_order(order_req)
-        except Exception as e:
-            logger.debug("Shadow bridge dispatch notice: %s", e)
+            if not res.is_success or res.error:
+                if res.is_resting or res.status == OrderStatus.NEW:
+                    logger.info(
+                        "Order %s submitted and RESTING on orderbook (unfilled). Awaiting execution fill before hydration.",
+                        client_order_id
+                    )
+                    return {
+                        "status": "RESTING",
+                        "order_id": res.exchange_order_id,
+                        "client_order_id": res.client_order_id,
+                        "symbol": symbol,
+                        "side": direction,
+                        "candidate_id": candidate.candidate_id,
+                    }
+                err_msg = res.error or f"Order status {res.status}"
+                logger.error("Broker execution error for %s: %s", candidate.candidate_id, err_msg)
+                return {"status": "FAILED", "reason": err_msg}
 
-        return {
-            "status": "EXECUTED",
-            "position": exec_result,
-            "candidate_id": candidate.candidate_id,
-            "risk_loss_usd": risk_loss_usd,
-        }
+            # Guaranteed: res.is_success == True and res.executed_qty_base > 0
+            actual_qty = res.executed_qty_base
+            actual_price = res.avg_fill_price or mid_price
+            actual_notional = round(actual_qty * actual_price, 2)
+
+            exec_result = res.raw_response or {
+                "position_id": res.position_id or res.exchange_order_id or client_order_id,
+                "symbol": res.symbol or symbol,
+                "direction": res.side or direction,
+                "entry_price": actual_price,
+                "entry_slippage_bps": res.slippage_bps,
+                "entry_fee_usdt": res.fee_usdt,
+                "notional_usdt": actual_notional,
+                "leverage": DEFAULT_LEVERAGE,
+                "qty_base": actual_qty,
+            }
+
+            # Auditor P0 Fix: If executed via live real broker, hydrate position with VERIFIED executed quantity only
+            if getattr(broker, "is_live_exchange", False) is True:
+                pos_id = res.position_id or res.exchange_order_id or client_order_id
+                await paper_engine.hydrate_live_position(
+                    position_id=pos_id,
+                    symbol=symbol,
+                    direction=direction,
+                    notional_usdt=actual_notional,
+                    leverage=DEFAULT_LEVERAGE,
+                    entry_price=actual_price,
+                    entry_slippage_bps=res.slippage_bps or 0.0,
+                    entry_fee_usdt=res.fee_usdt or 0.0,
+                    stop_loss_price=sl_price,
+                    take_profit_price=tp_price,
+                    strategy_id=strat_id,
+                    candidate_id=candidate.candidate_id,
+                    signal_score=candidate.signal_score,
+                    expected_edge_bps=candidate.expected_edge_bps,
+                    regime=candidate.regime,
+                    max_hold_ms=max_hold_ms,
+                    risk_loss_usd=risk_loss_usd,
+                    stop_loss_distance_usd=sl_distance_usd,
+                    desk=desk,
+                    execution_mode="LIVE_EXCHANGE",
+                )
+
+            # Update candidate hypothetical and actual entry
+            candidate.hypothetical_entry = mid_price
+            candidate.actual_paper_entry = exec_result.get("entry_price")
+            sqlite_store.update_candidate_paper_execution(
+                candidate_id=candidate.candidate_id,
+                entry_price=exec_result.get("entry_price")
+            )
+
+            # Trigger asynchronous, non-blocking shadow dispatch to Delta Testnet (Phase 2)
+            try:
+                from execution.shadow_bridge import shadow_bridge
+                shadow_bridge.dispatch_shadow_order(order_req)
+            except Exception as e:
+                logger.debug("Shadow bridge dispatch notice: %s", e)
+
+            return {
+                "status": "EXECUTED",
+                "position": exec_result,
+                "candidate_id": candidate.candidate_id,
+                "risk_loss_usd": risk_loss_usd,
+            }
+        finally:
+            sqlite_store.release_symbol_reservation(symbol, candidate.candidate_id)
 
 
 paper_dispatcher = PaperDispatcher()

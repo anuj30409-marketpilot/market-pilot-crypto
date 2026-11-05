@@ -81,6 +81,7 @@ async def run_phase4_tests():
             open_positions=[], closed_positions=fake_closed_losses, account_equity=equity, now_ms=now_ms
         )
         assert not allowed and "CIRCUIT_BREAKER_DAILY_DD" in reason, f"Circuit breaker should trip: {reason}"
+        risk_ctrl.set_circuit_breaker("QUANT", False, "")
 
         # 2c. Consecutive Loss Circuit Breaker (3 consecutive losses -> 4h cooldown)
         risk_ctrl_streak = PortfolioRiskController()

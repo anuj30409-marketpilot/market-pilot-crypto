@@ -6,10 +6,11 @@ Configured with WAL mode and busy timeouts for high reliability on low-resource 
 import json
 import sqlite3
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Dict, Any, Tuple
 from config.settings import settings, DATA_DIR
 from core.contracts import Candle1m, DerivativesState, CandidateRecord
 from core.state_machine import FeedStatus
+from core.clock import now_utc_ms
 
 EPOCH_2_START_MS = 1793095000000  # 2026-10-27 09:56:40 UTC (Commit 6c62475: Maker Post-Only & Alpha Pruning)
 EPOCH_3_START_MS = 1793233000000  # 2026-10-29 05:30:00 UTC (Audited v2.5: Risk Quantization & Stationary Ratchets)
@@ -207,6 +208,23 @@ class SQLiteStore:
                 approved_by TEXT,
                 research_commit_hash TEXT NOT NULL,
                 PRIMARY KEY (strategy_id, version)
+            );
+
+            CREATE TABLE IF NOT EXISTS crypto_risk_circuit_breakers (
+                desk TEXT PRIMARY KEY,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                reason TEXT NOT NULL DEFAULT '',
+                until_ms INTEGER NOT NULL DEFAULT 0,
+                tripped_at_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS crypto_symbol_reservations (
+                symbol TEXT PRIMARY KEY,
+                desk TEXT NOT NULL,
+                candidate_id TEXT NOT NULL,
+                acquired_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL
             );
             """)
 
@@ -791,6 +809,99 @@ class SQLiteStore:
                     (limit,)
                 )
             return [dict(r) for r in cur.fetchall()]
+
+    def set_circuit_breaker(self, desk: str, is_active: bool, reason: str = "", until_ms: int = 0) -> None:
+        """Persists circuit breaker state transactionally in SQLite."""
+        now_ms = now_utc_ms()
+        desk_norm = desk.upper()
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO crypto_risk_circuit_breakers (desk, is_active, reason, until_ms, tripped_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(desk) DO UPDATE SET
+                    is_active = excluded.is_active,
+                    reason = excluded.reason,
+                    until_ms = excluded.until_ms,
+                    tripped_at_ms = CASE WHEN excluded.is_active = 1 THEN excluded.tripped_at_ms ELSE crypto_risk_circuit_breakers.tripped_at_ms END,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (desk_norm, 1 if is_active else 0, reason, until_ms, now_ms, now_ms)
+            )
+            conn.commit()
+
+    def get_circuit_breakers(self) -> Dict[str, Dict[str, Any]]:
+        """Loads all persisted circuit breaker records from SQLite."""
+        with self._get_connection() as conn:
+            cur = conn.execute("SELECT desk, is_active, reason, until_ms, tripped_at_ms, updated_at_ms FROM crypto_risk_circuit_breakers")
+            rows = cur.fetchall()
+            return {
+                row["desk"]: {
+                    "is_active": bool(row["is_active"]),
+                    "reason": row["reason"],
+                    "until_ms": int(row["until_ms"]),
+                    "tripped_at_ms": int(row["tripped_at_ms"]),
+                    "updated_at_ms": int(row["updated_at_ms"]),
+                }
+                for row in rows
+            }
+
+    def acquire_symbol_reservation(
+        self,
+        symbol: str,
+        desk: str,
+        candidate_id: str,
+        ttl_ms: int = 30000,
+    ) -> Tuple[bool, str]:
+        """Acquires a distributed ACID reservation lease for a symbol in SQLite.
+        Protects against concurrent dispatch across multiple processes and VMs.
+        Returns (True, "ACQUIRED") if successfully leased, or (False, reason) if blocked.
+        """
+        now_ms = now_utc_ms()
+        sym = symbol.upper()
+        with self._get_connection() as conn:
+            try:
+                # 1. Clear expired leases
+                conn.execute("DELETE FROM crypto_symbol_reservations WHERE expires_at_ms <= ?", (now_ms,))
+                # 2. Check existing active lease
+                cur = conn.execute(
+                    "SELECT desk, candidate_id, expires_at_ms FROM crypto_symbol_reservations WHERE symbol = ?",
+                    (sym,)
+                )
+                row = cur.fetchone()
+                if row:
+                    holder_desk = row["desk"]
+                    holder_cid = row["candidate_id"]
+                    rem_sec = (row["expires_at_ms"] - now_ms) / 1000.0
+                    return False, f"SYMBOL_RESERVED_BY_{holder_desk} (candidate={holder_cid}, expires_in={rem_sec:.1f}s)"
+                # 3. Insert new reservation lease
+                conn.execute(
+                    """
+                    INSERT INTO crypto_symbol_reservations (symbol, desk, candidate_id, acquired_at_ms, expires_at_ms)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (sym, desk.upper(), candidate_id, now_ms, now_ms + ttl_ms)
+                )
+                conn.commit()
+                return True, "ACQUIRED"
+            except Exception as e:
+                return False, f"RESERVATION_DB_ERROR: {e}"
+
+    def release_symbol_reservation(self, symbol: str, candidate_id: Optional[str] = None) -> None:
+        """Releases the distributed reservation lease for a symbol."""
+        sym = symbol.upper()
+        with self._get_connection() as conn:
+            try:
+                if candidate_id:
+                    conn.execute(
+                        "DELETE FROM crypto_symbol_reservations WHERE symbol = ? AND candidate_id = ?",
+                        (sym, candidate_id)
+                    )
+                else:
+                    conn.execute("DELETE FROM crypto_symbol_reservations WHERE symbol = ?", (sym,))
+                conn.commit()
+            except Exception:
+                pass
 
 
 sqlite_store = SQLiteStore()

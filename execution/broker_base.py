@@ -95,6 +95,9 @@ class OrderExecutionResult:
     tds_inr: float = 0.0
     requested_qty_base: float = 0.0
     remaining_qty_base: float = 0.0
+    protective_stop_order_id: Optional[str] = None
+    protective_stop_error: Optional[str] = None
+    emergency_recovery_status: Optional[str] = None
 
     @property
     def is_success(self) -> bool:

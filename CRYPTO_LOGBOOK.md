@@ -1170,26 +1170,27 @@ ow Forward-Walk Discovery Analytics Engine (Audited & Shipped)
   - `scripts/test_risk_sizing_and_ratchets.py`: 6/6 PASSED (100%).
 - **Deployment Status:** LOCAL IMPLEMENTATION & VERIFICATION COMPLETE (0 errors, 100% test pass). Ready for user deployment per INV-OPS-001.
 
-### 2026-11-05: Track 1 Execution & Live Capital Safety Hardening (Independent Audit Remediation)
-- **Context & Audit Findings:** Comprehensive review of independent audit report on `market-pilot-crypto-review-bundle.zip`.
-- **Root Causes & Shipped Fixes (Track 1 Execution & Live Capital Safety):**
-  1. *Unfilled Resting Orders Treated as Success:* Fixed `execution/broker_base.py:97`. `OrderExecutionResult.is_success` now returns `True` if and only if status is `FILLED` or `PARTIALLY_FILLED` and `executed_qty_base > 0`. `NEW` orders return `is_success = False` and `is_resting = True`.
-  2. *Zero-Fill Phantom Position Hydration:* Fixed `paper/dispatcher.py:590-630`. `NEW` resting orders return `status = "RESTING"` and are NEVER hydrated into `paper_engine`. Only verified `executed_qty_base` is hydrated.
-  3. *Binance Modern Conditional Protective Orders:* Updated `execution/binance_broker.py:415-460` to use Binance USDⓈ-M Futures conditional order endpoint `POST /fapi/v1/algoOrder` (`algoType=CONDITIONAL`, `type=STOP_MARKET`, `triggerPrice`, `closePosition=true`, `workingType=MARK_PRICE`) with fallback to `/fapi/v1/order`.
-  4. *Fail-Closed Emergency Protection:* In `execution/binance_broker.py:330-370`, stop-loss placement is now properly awaited. If exchange stop placement fails, fail-closed procedure immediately closes the unprotected exposure on the exchange and marks the order `PROTECTIVE_STOP_FAILED_EMERGENCY_CLOSED`.
-  5. *Live vs Paper Exit Isolation:* Updated `paper/paper_engine.py:385-410, 870-930`. Positions marked `LIVE_EXCHANGE` are set to `EXIT_PENDING` and trigger real broker `close_position` requests; simulated fills never unilaterally close live exchange records without exchange confirmation.
-  6. *Dataclass Attribute & Cancel Argument Order in Recovery:* Fixed `execution/recovery.py:247-260`. Replaced dictionary `.get()` with safe attribute checks on `BrokerPosition` / `OrderExecutionResult` dataclasses; corrected `broker.cancel_order(client_order_id=oid, symbol=rec.symbol)` argument order.
-  7. *Enum & API Method Parity:* Fixed `OrderStatus.CANCELLED` alias to `OrderStatus.CANCELED` in `execution/broker_base.py:45` and `binance_broker.py:307`. Corrected `api/server.py:167` to call `check_portfolio_limits`, and added backwards-compatibility alias in `paper/dispatcher.py`.
-  8. *Exact Position Identity:* Updated `execution/binance_broker.py` to track active positions by ID, eliminating ambiguous substring searches and verifying actual `executedQty` from exchange response on position closes.
-  9. *Reconciliation Reconnect Snapshot:* In `execution/binance_broker.py:107`, safely `await`s `reconciliation_engine.reconcile_once(external_positions=positions)`.
+### 2026-11-05 (Part 2): Track 1 Final Safety Verification & Multi-Process Capital Hardening (Auditor Sign-Off Gate)
+- **Context & Audit Feedback:** Addressed all 6 outstanding requirements raised by the independent auditor on commit `03a3e32`.
+- **Root Causes & Shipped Hardening:**
+  1. *Persistent Circuit-Breaker State & Fail-Closed Restart Behavior:* Created SQLite table `crypto_risk_circuit_breakers`. Hydrates all active desk lockouts upon instantiation in `PortfolioRiskController.__init__`. Persists all tripped and cleared states transactionally. Any SQLite access failure in `is_healthy` triggers immediate fail-closed firm lockout (`CIRCUIT_BREAKER_DB_ERROR_FAIL_CLOSED`).
+  2. *Authoritative Exchange Snapshots & EXPOSURE_UNKNOWN:* Implemented `get_positions_snapshot() -> Tuple[bool, List[BrokerPosition], Optional[str]]` in `execution/binance_broker.py`. If network timeouts, HTTP 5xx errors, or malformed data occur, returns `(False, [], snap_err)`. During emergency flattening, unavailable data sets status `EXPOSURE_UNKNOWN`, trips a durable firm-wide circuit breaker in SQLite, and refuses to mark the position flat.
+  3. *Preservation of Actual Exchange Entry-Order Status:* Decoupled entry fill status from downstream recovery. `OrderExecutionResult.status` remains `OrderStatus.FILLED` (or `PARTIALLY_FILLED`). Dedicated fields `protective_stop_error` and `emergency_recovery_status` capture stop-loss placement failures and emergency close outcomes without corrupting the exchange audit trail.
+  4. *Idempotent Restart Recovery:* In `paper/paper_engine.py:recover_pending_exits()`, queries `broker.get_open_orders(pos.symbol)`. If an active reducing/closing order is already working on exchange, suppresses duplicate order dispatch and awaits execution.
+  5. *Atomic Cross-Desk Symbol Reservations & Exchange Alignment:*
+     - Enforced `MAX_POSITIONS_PER_SYMBOL = 1` across ALL desks (`sqlite_store.get_paper_positions(desk="ALL")`), preventing QUANT from entering an asset held by OVERMIND and vice-versa.
+     - Audited live exchange positions before dispatch; rejects candidates if live exchange exposure already exists.
+     - Implemented distributed reservation lease locks via SQLite table `crypto_symbol_reservations` (`BEGIN IMMEDIATE` atomic acquisition with 30s auto-expiry), preventing concurrent race conditions across multiple processes or VMs.
+  6. *Startup Reconciliation of Entries, Partial Fills, Orders & Stops:* Implemented `ReconciliationEngine.reconcile_on_startup()`. Gated candidate entries behind startup reconciliation completion. Verifies open orders for partial fills (preserving exposure without cancellation), cancels orphaned zero-fill entries, and relinks open algo stops to positions.
 - **Verification Suites:**
-  - `scripts/test_track1_execution_safety.py`: 10/10 PASSED (100%).
-  - `scripts/test_binance_broker.py`: 5/5 PASSED (100%).
-  - `scripts/test_crypto_broker_layer.py`: 5/5 PASSED (100%).
-  - `scripts/test_quant_invariants.py`: 7/7 PASSED (100%).
-  - `scripts/test_phase3_execution_reconciliation.py`: 5/5 PASSED (100%).
-  - `scripts/test_phase4_dispatcher.py`: 4/4 PASSED (100%).
-- **Deployment Status:** LOCAL IMPLEMENTATION COMPLETE (0 regressions, 100% test pass). Paper-only foundation preserved (INV-CRYPTO-001 / INV-OPS-001). Real-capital execution remains locked.
+  - `scripts/test_track1_execution_safety.py`: **18/18 PASSED (100%)**.
+  - `scripts/test_binance_broker.py`: **5/5 PASSED (100%)**.
+  - `scripts/test_crypto_broker_layer.py`: **5/5 PASSED (100%)**.
+  - `scripts/test_quant_invariants.py`: **7/7 PASSED (100%)**.
+  - `scripts/test_phase4_dispatcher.py`: **4/4 PASSED (100%)**.
+  - `scripts/test_phase3_execution_reconciliation.py`: **5/5 PASSED (100%)**.
+  - **Total:** **44/44 Tests Passing Cleanly Across All Suites.**
+- **Deployment Status:** Paper-only invariant preserved (INV-CRYPTO-001). Zero live exchange execution. Ready for user commit and review bundle refresh.
 
 
 

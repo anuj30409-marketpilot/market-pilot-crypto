@@ -7,6 +7,10 @@ Verifies:
 4. P0-2: Live position hydration into lifecycle supervisor.
 """
 import asyncio
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from execution.recovery import OrderRecoveryEngine, OrderRecoveryState, UnknownOrderRecord
 from reconciliation.engine import ReconciliationEngine, canonical_symbol
 from paper.paper_engine import PaperEngine, DEFAULT_LEVERAGE

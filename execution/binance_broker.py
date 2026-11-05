@@ -401,6 +401,8 @@ class BinanceFuturesBroker(BaseCryptoBroker):
                     "Unprotected live exposure detected. Initiating immediate emergency market close to safeguard capital.",
                     symbol, order_res.position_id
                 )
+                order_res.protective_stop_error = "STOP_PLACEMENT_FAILED"
+
                 # 1. Submit emergency closing order
                 close_res = await self.close_position(
                     position_id=order_res.position_id,
@@ -408,8 +410,25 @@ class BinanceFuturesBroker(BaseCryptoBroker):
                     exit_price=avg_price,
                 )
 
-                # 2. Reconcile actual exchange positions — never assume success from submission alone
-                reconciled_positions = await self.get_positions()
+                # 2. Reconcile actual exchange positions with authoritative snapshot proof
+                is_valid, reconciled_positions, snap_err = await self.get_positions_snapshot()
+                from paper.dispatcher import paper_dispatcher
+
+                if not is_valid:
+                    logger.critical(
+                        "CRITICAL ESCALATION: Exchange snapshot unavailable post-emergency close for %s (%s)! "
+                        "Exposure state is EXPOSURE_UNKNOWN. Locking all desks via durable circuit breaker.",
+                        symbol, snap_err
+                    )
+                    paper_dispatcher.risk_controller.set_circuit_breaker(
+                        "ALL", True, f"EMERGENCY_FLATTEN_EXPOSURE_UNKNOWN_{symbol}", until_ms=now_utc_ms() + 86400000
+                    )
+                    # PRESERVE ACTUAL ENTRY EXECUTION STATUS (Do not rewrite to REJECTED/CANCELED)
+                    order_res.status = OrderStatus.FILLED
+                    order_res.emergency_recovery_status = "EMERGENCY_FLATTEN_EXPOSURE_UNKNOWN"
+                    order_res.error = "EMERGENCY_FLATTEN_EXPOSURE_UNKNOWN"
+                    return order_res
+
                 target_dir = "LONG" if side == "BUY" else "SHORT"
                 remaining_matching = [
                     p for p in reconciled_positions
@@ -423,19 +442,20 @@ class BinanceFuturesBroker(BaseCryptoBroker):
                         "Residual exposure remaining on exchange: %.4f contracts. Locking all desks via emergency circuit breaker.",
                         symbol, rem_qty
                     )
-                    from paper.dispatcher import paper_dispatcher
-                    paper_dispatcher.risk_controller.circuit_breaker_active["QUANT"] = True
-                    paper_dispatcher.risk_controller.circuit_breaker_active["OVERMIND"] = True
-                    paper_dispatcher.risk_controller.circuit_breaker_reason["QUANT"] = f"EMERGENCY_FLATTEN_FAILED_{symbol}_{rem_qty}"
-                    paper_dispatcher.risk_controller.circuit_breaker_reason["OVERMIND"] = f"EMERGENCY_FLATTEN_FAILED_{symbol}_{rem_qty}"
-
+                    paper_dispatcher.risk_controller.set_circuit_breaker(
+                        "ALL", True, f"EMERGENCY_FLATTEN_RESIDUAL_REMAINS_{symbol}_{rem_qty}", until_ms=now_utc_ms() + 86400000
+                    )
+                    # PRESERVE ACTUAL ENTRY EXECUTION STATUS (Do not rewrite to REJECTED/CANCELED)
+                    order_res.status = OrderStatus.FILLED
+                    order_res.emergency_recovery_status = "EMERGENCY_FLATTEN_RESIDUAL_REMAINS"
                     order_res.error = "EMERGENCY_FLATTEN_UNCONFIRMED_EXPOSURE_REMAINS"
-                    order_res.status = OrderStatus.REJECTED
                     return order_res
 
                 logger.info("Emergency flattening confirmed via exchange reconciliation: %s exposure is 0.0.", symbol)
+                # PRESERVE ACTUAL ENTRY EXECUTION STATUS (Do not rewrite to REJECTED/CANCELED)
+                order_res.status = OrderStatus.FILLED
+                order_res.emergency_recovery_status = "EMERGENCY_CLOSED_CONFIRMED"
                 order_res.error = "PROTECTIVE_STOP_FAILED_EMERGENCY_CLOSED"
-                order_res.status = OrderStatus.CANCELED
                 return order_res
 
         # Auditor Amendment 1: Macro momentum impulse Post-Only cancellation timeout (30s)
@@ -671,12 +691,28 @@ class BinanceFuturesBroker(BaseCryptoBroker):
             )
         return results
 
-    async def get_positions(self, desk: Optional[str] = None, execution_mode: Optional[str] = "ALL") -> List[BrokerPosition]:
-        """Fetches live positions on Binance Futures filtered by nonzero quantity with exact identity."""
+    async def get_open_algo_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Fetches active resting conditional/algo orders on Binance Futures."""
+        params = {}
+        if symbol:
+            params["symbol"] = symbol.upper()
+        status_code, data, err = await self._send_request("GET", "/fapi/v1/openAlgoOrders", params=params, signed=True)
+        if err or not isinstance(data, list):
+            return []
+        return data
+
+    async def get_positions_snapshot(self, desk: Optional[str] = None) -> Tuple[bool, List[BrokerPosition], Optional[str]]:
+        """Fetches live positions on Binance Futures with authoritative validity proof.
+
+        Returns:
+            (True, positions, None) on verified 200 OK from exchange.
+            (False, [], error_message) on network error, timeout, or invalid exchange response.
+        """
         status_code, data, err = await self._send_request("GET", "/fapi/v1/positionRisk", signed=True)
         if err or not isinstance(data, list):
-            logger.warning("Failed to fetch positions from exchange: %s", err)
-            return []
+            msg = f"EXCHANGE_SNAPSHOT_UNAVAILABLE: status={status_code}, error={err}"
+            logger.error(msg)
+            return False, [], msg
 
         positions = []
         for p in data:
@@ -718,6 +754,14 @@ class BinanceFuturesBroker(BaseCryptoBroker):
                     opened_at_ms=now_utc_ms(),
                 )
             )
+        return True, positions, None
+
+    async def get_positions(self, desk: Optional[str] = None, execution_mode: Optional[str] = "ALL") -> List[BrokerPosition]:
+        """Fetches live positions on Binance Futures filtered by nonzero quantity with exact identity."""
+        is_valid, positions, err = await self.get_positions_snapshot(desk=desk)
+        if not is_valid:
+            logger.warning("Failed to fetch positions from exchange: %s", err)
+            return []
         return positions
 
     async def get_balance(self, desk: Optional[str] = None) -> BrokerBalance:

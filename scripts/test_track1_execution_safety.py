@@ -53,6 +53,7 @@ class MockTrack1Transport(httpx.AsyncBaseTransport):
         self.simulated_executed_qty: float = 0.05
         self.simulated_status: str = "FILLED"
         self.residual_exposure_after_emergency: float = 0.0
+        self.fail_position_snapshot: bool = False
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         self.requests_log.append(request)
@@ -122,6 +123,8 @@ class MockTrack1Transport(httpx.AsyncBaseTransport):
 
         # 4. GET /fapi/v1/positionRisk
         elif "/fapi/v1/positionRisk" in url_str and method == "GET":
+            if self.fail_position_snapshot:
+                return httpx.Response(502, json={"code": -1003, "msg": "Exchange positions snapshot unavailable"}, headers=headers)
             # If residual exposure is configured, return remaining amount
             amt_str = f"{self.residual_exposure_after_emergency:.4f}"
             resp = [
@@ -138,6 +141,10 @@ class MockTrack1Transport(httpx.AsyncBaseTransport):
             ]
             return httpx.Response(200, json=resp, headers=headers)
 
+        # 4b. GET /fapi/v1/openAlgoOrders
+        elif "/fapi/v1/openAlgoOrders" in url_str and method == "GET":
+            return httpx.Response(200, json=list(self.algo_orders.values()), headers=headers)
+
         # 5. DELETE /fapi/v1/order
         elif "/fapi/v1/order" in url_str and method == "DELETE":
             return httpx.Response(200, json={"status": "CANCELED"}, headers=headers)
@@ -150,7 +157,7 @@ class MockTrack1Transport(httpx.AsyncBaseTransport):
 
 
 async def test_order_status_and_lifecycle():
-    print("[1/12] Testing OrderStatus Enum & Lifecycle Semantics...")
+    print("[1/18] Testing OrderStatus Enum & Lifecycle Semantics...")
     # Canonical aliasing
     assert OrderStatus.CANCELLED == OrderStatus.CANCELED
     assert OrderStatus.CANCELLED.value == "CANCELED"
@@ -179,7 +186,7 @@ async def test_order_status_and_lifecycle():
 
 
 async def test_is_success_zero_qty_nonzero_price():
-    print("[2/12] Testing is_success Strict Execution Gate (Price Alone Never Proves Fill)...")
+    print("[2/18] Testing is_success Strict Execution Gate (Price Alone Never Proves Fill)...")
     # Defect condition flagged by reviewer: nonzero avg_fill_price with executed_qty_base == 0.0
     bad_fill = OrderExecutionResult(
         client_order_id="LEAK_TEST",
@@ -200,7 +207,7 @@ async def test_is_success_zero_qty_nonzero_price():
 
 
 async def test_zero_fill_no_hydration():
-    print("[3/12] Testing Zero-Fill Isolation (Unfilled Orders NEVER Hydrated)...")
+    print("[3/18] Testing Zero-Fill Isolation (Unfilled Orders NEVER Hydrated)...")
     from collectors.orderbook import BoundedOrderbook
 
     ob = BoundedOrderbook("BTCUSDT")
@@ -263,7 +270,7 @@ async def test_zero_fill_no_hydration():
 
 
 async def test_partial_fill_exact_quantity():
-    print("[4/12] Testing Partial Fill Exact Quantity Hydration...")
+    print("[4/18] Testing Partial Fill Exact Quantity Hydration...")
     from collectors.orderbook import BoundedOrderbook
 
     ob = BoundedOrderbook("BTCUSDT")
@@ -329,7 +336,7 @@ async def test_partial_fill_exact_quantity():
 
 
 async def test_binance_algo_order_one_way_mode():
-    print("[5/12] Testing Binance One-Way Mode Lot-Scoped Protective Orders...")
+    print("[5/18] Testing Binance One-Way Mode Lot-Scoped Protective Orders...")
     mock_transport = MockTrack1Transport()
     mock_transport.dual_side_mode = False
     client = httpx.AsyncClient(transport=mock_transport)
@@ -361,7 +368,7 @@ async def test_binance_algo_order_one_way_mode():
 
 
 async def test_binance_algo_order_hedge_mode():
-    print("[6/12] Testing Binance Hedge Mode (Dual-Side) Parameter Restrictions...")
+    print("[6/18] Testing Binance Hedge Mode (Dual-Side) Parameter Restrictions...")
     mock_transport = MockTrack1Transport()
     mock_transport.dual_side_mode = True
     client = httpx.AsyncClient(transport=mock_transport)
@@ -392,7 +399,7 @@ async def test_binance_algo_order_hedge_mode():
 
 
 async def test_fail_closed_confirmed_flattening_success():
-    print("[7/12] Testing Fail-Closed Confirmed Exchange Flattening on Stop Failure...")
+    print("[7/18] Testing Fail-Closed Confirmed Exchange Flattening on Stop Failure...")
     mock_transport = MockTrack1Transport()
     mock_transport.fail_algo_order = True
     # Configure mock exchange to return 0 residual position after close
@@ -414,7 +421,9 @@ async def test_fail_closed_confirmed_flattening_success():
 
     res = await broker.open_order(req)
     assert res.error == "PROTECTIVE_STOP_FAILED_EMERGENCY_CLOSED"
-    assert res.status == OrderStatus.CANCELED
+    assert res.status == OrderStatus.FILLED, "Entry order status on exchange was FILLED and must never be misrepresented as CANCELED"
+    assert res.protective_stop_error == "STOP_PLACEMENT_FAILED"
+    assert res.emergency_recovery_status == "EMERGENCY_CLOSED_CONFIRMED"
 
     # Verify reduceOnly closing order was submitted
     close_orders = [
@@ -422,11 +431,11 @@ async def test_fail_closed_confirmed_flattening_success():
         if r.method == "POST" and "reduceOnly=true" in r.url.query.decode("utf-8")
     ]
     assert len(close_orders) >= 1
-    print("       [OK] Emergency close confirmed via exchange position reconciliation.")
+    print("       [OK] Emergency close confirmed via exchange position reconciliation (entry FILLED status preserved).")
 
 
 async def test_fail_closed_residual_exposure_circuit_breaker():
-    print("[8/12] Testing Residual Exposure Escalation & Circuit Breaker Lockout...")
+    print("[8/18] Testing Residual Exposure Escalation & Circuit Breaker Lockout...")
     mock_transport = MockTrack1Transport()
     mock_transport.fail_algo_order = True
     # Simulate exchange failing to flatten: 0.05 BTC residual exposure remains!
@@ -447,21 +456,23 @@ async def test_fail_closed_residual_exposure_circuit_breaker():
     )
 
     res = await broker.open_order(req)
-    # Must reject and raise unconfirmed exposure error
+    # Must preserve entry fill status and record residual exposure error
     assert res.error == "EMERGENCY_FLATTEN_UNCONFIRMED_EXPOSURE_REMAINS"
-    assert res.status == OrderStatus.REJECTED
+    assert res.status == OrderStatus.FILLED, "Entry order status on exchange was FILLED and must never be misrepresented as REJECTED"
+    assert res.protective_stop_error == "STOP_PLACEMENT_FAILED"
+    assert res.emergency_recovery_status == "EMERGENCY_FLATTEN_RESIDUAL_REMAINS"
 
-    # Verify circuit breakers locked out all desks
-    assert paper_dispatcher.risk_controller.circuit_breaker_active["QUANT"] is True
-    assert paper_dispatcher.risk_controller.circuit_breaker_active["OVERMIND"] is True
-    print("       [OK] Unconfirmed residual exposure escalated; circuit breakers locked across all desks.")
+    # Verify firm-wide circuit breaker locked out all desks in SQLite
+    assert paper_dispatcher.risk_controller.circuit_breaker_active["ALL"] is True
+    persisted = sqlite_store.get_circuit_breakers()
+    assert persisted.get("ALL", {}).get("is_active") is True
+    print("       [OK] Unconfirmed residual exposure escalated; persistent circuit breaker locked across all desks.")
     # Reset circuit breaker for subsequent tests
-    paper_dispatcher.risk_controller.circuit_breaker_active["QUANT"] = False
-    paper_dispatcher.risk_controller.circuit_breaker_active["OVERMIND"] = False
+    paper_dispatcher.risk_controller.set_circuit_breaker("ALL", False, "")
 
 
 async def test_recovery_supervisor_dataclass_handling():
-    print("[9/12] Testing Recovery Supervisor Dataclass & Cancel Argument Order...")
+    print("[9/18] Testing Recovery Supervisor Dataclass & Cancel Argument Order...")
     class MockBrokerForRecovery:
         def __init__(self):
             self.cancelled_args = []
@@ -514,7 +525,7 @@ async def test_recovery_supervisor_dataclass_handling():
 
 
 async def test_api_server_method_parity():
-    print("[10/12] Testing API Risk Controller Method Parity...")
+    print("[10/18] Testing API Risk Controller Method Parity...")
     controller = PortfolioRiskController()
     assert hasattr(controller, "check_portfolio_limits")
     assert hasattr(controller, "check_portfolio_risk")
@@ -523,7 +534,7 @@ async def test_api_server_method_parity():
 
 
 async def test_durable_positions_tracked_restart_recovery():
-    print("[11/12] Testing Durable _positions_tracked Hydration on Restart...")
+    print("[11/18] Testing Durable _positions_tracked Hydration on Restart...")
     # Persist a test open position into SQLite
     test_pos_id = "DURABLE_TEST_POS_99"
     pos = PaperPosition(
@@ -558,7 +569,7 @@ async def test_durable_positions_tracked_restart_recovery():
 
 
 async def test_restart_exit_pending_reconciliation():
-    print("[12/12] Testing EXIT_PENDING Restart Recovery & Reconciliation...")
+    print("[12/18] Testing EXIT_PENDING Restart Recovery & Reconciliation...")
     # Persist an EXIT_PENDING position into SQLite (simulating process death during exit)
     pending_pos_id = "EXIT_PENDING_RECOVER_01"
     pending_pos = PaperPosition(
@@ -597,6 +608,400 @@ async def test_restart_exit_pending_reconciliation():
     print("       [OK] EXIT_PENDING position audited and confirmed CLOSED upon restart reconciliation.")
 
 
+async def test_persistent_circuit_breaker_survives_restart():
+    print("[13/18] Testing Persistent Circuit-Breaker State & Fail-Closed Restart Behavior...")
+    from core.clock import now_utc_ms
+    now_ms = now_utc_ms()
+    lockout_until = now_ms + 3600000
+
+    # 1. Trip circuit breaker via controller
+    paper_dispatcher.risk_controller.set_circuit_breaker("QUANT", True, "TEST_TRANSACTIONAL_LOCKOUT", until_ms=lockout_until)
+
+    # 2. Verify state is transactionally committed to SQLite
+    persisted = sqlite_store.get_circuit_breakers()
+    assert "QUANT" in persisted, "Circuit breaker record must exist in SQLite"
+    assert persisted["QUANT"]["is_active"] is True
+    assert persisted["QUANT"]["reason"] == "TEST_TRANSACTIONAL_LOCKOUT"
+    assert persisted["QUANT"]["until_ms"] == lockout_until
+
+    # 3. Simulate process restart by instantiating a completely fresh PortfolioRiskController
+    fresh_controller = PortfolioRiskController()
+    assert fresh_controller.circuit_breaker_active["QUANT"] is True, "Fresh controller must hydrate active breaker on boot"
+    healthy, reason = fresh_controller.is_healthy(now_ms, desk="QUANT")
+    assert healthy is False, "Fresh controller must fail-closed on active hydrated breaker"
+    assert "TEST_TRANSACTIONAL_LOCKOUT" in reason
+
+    # 4. Verify fail-closed database error behavior: if DB is inaccessible, is_healthy must reject
+    class MockFailingStore:
+        def get_circuit_breakers(self):
+            raise RuntimeError("Database connection corrupted / disk I/O failure")
+    broken_controller = PortfolioRiskController(store=MockFailingStore())
+    healthy, reason = broken_controller.is_healthy(now_ms, desk="QUANT")
+    assert healthy is False, "Database failure during health check must fail-closed"
+    assert "FAIL_CLOSED" in reason
+
+    # Cleanup breaker
+    fresh_controller.set_circuit_breaker("QUANT", False, "")
+    assert fresh_controller.is_healthy(now_ms, desk="QUANT")[0] is True
+    print("       [OK] Circuit breaker persistence verified across simulated restart with fail-closed DB handling.")
+
+
+async def test_authoritative_snapshot_exposure_unknown():
+    print("[14/18] Testing Authoritative Exchange Snapshot & EXPOSURE_UNKNOWN Handling...")
+    mock_transport = MockTrack1Transport()
+    mock_transport.fail_algo_order = True
+    # Simulate network timeout / 502 Bad Gateway during exchange position query post-emergency close
+    mock_transport.fail_position_snapshot = True
+
+    client = httpx.AsyncClient(transport=mock_transport)
+    broker = BinanceFuturesBroker(api_key="k", api_secret="s", testnet=True, client=client)
+
+    # 1. Verify get_positions_snapshot explicitly distinguishes unavailable data
+    is_valid, snap_positions, snap_err = await broker.get_positions_snapshot()
+    assert is_valid is False, "Exchange snapshot must report is_valid=False when exchange returns error"
+    assert snap_err is not None
+    assert "EXCHANGE_SNAPSHOT_UNAVAILABLE" in snap_err
+    assert snap_positions == []
+
+    req = OrderRequest(
+        client_order_id="MPC_TEST_SNAPSHOT_FAIL",
+        symbol="BTCUSDT",
+        side="BUY",
+        order_type="MARKET",
+        quantity_base=0.05,
+        notional_usdt=4150.0,
+        stop_loss_price=82000.0,
+        desk="QUANT",
+        strategy_id="STRAT_ORDERBOOK_MOMENTUM_V1",
+    )
+
+    res = await broker.open_order(req)
+    # 2. Status must be EXPOSURE_UNKNOWN, entry status FILLED preserved, firm-wide breaker tripped
+    assert res.error == "EMERGENCY_FLATTEN_EXPOSURE_UNKNOWN"
+    assert res.status == OrderStatus.FILLED, "Entry order status was FILLED and must never be masked"
+    assert res.protective_stop_error == "STOP_PLACEMENT_FAILED"
+    assert res.emergency_recovery_status == "EMERGENCY_FLATTEN_EXPOSURE_UNKNOWN"
+
+    persisted = sqlite_store.get_circuit_breakers()
+    assert persisted.get("ALL", {}).get("is_active") is True, "EXPOSURE_UNKNOWN must trip firm-wide breaker in SQLite"
+
+    # Reset breaker
+    paper_dispatcher.risk_controller.set_circuit_breaker("ALL", False, "")
+    print("       [OK] Authoritative snapshot prevents treating unavailable data as flat; trips EXPOSURE_UNKNOWN lockout.")
+
+
+async def test_entry_status_preservation_under_failure():
+    print("[15/18] Testing Strict Preservation of Actual Exchange Entry-Order Status...")
+    # Verify OrderExecutionResult fields
+    res = OrderExecutionResult(
+        client_order_id="TEST_CID_PRESERVE",
+        exchange_order_id="12345",
+        symbol="BTCUSDT",
+        status=OrderStatus.FILLED,
+        side="BUY",
+        executed_qty_base=0.05,
+        avg_fill_price=83000.0,
+        protective_stop_error="STOP_TIMEOUT",
+        emergency_recovery_status="EMERGENCY_CLOSED_CONFIRMED",
+    )
+    assert res.status == OrderStatus.FILLED
+    assert res.status.value == "FILLED"
+    assert res.protective_stop_error == "STOP_TIMEOUT"
+    assert res.emergency_recovery_status == "EMERGENCY_CLOSED_CONFIRMED"
+    print("       [OK] Entry status FILLED strictly decoupled from downstream protective stop and emergency recovery.")
+
+
+async def test_idempotent_restart_recovery_with_active_exit():
+    print("[16/18] Testing Idempotent Restart Recovery With Pre-Existing Working Exit Orders...")
+    from core.contracts import CandidateRecord
+
+    pos_id = "IDEMPOTENT_EXIT_POS_77"
+    pending_pos = PaperPosition(
+        position_id=pos_id,
+        symbol="ETHUSDT",
+        direction="LONG",
+        notional_usdt=3000.0,
+        leverage=5,
+        entry_price=3000.0,
+        entry_slippage_bps=1.0,
+        entry_fee_usdt=0.60,
+        margin_usdt=600.0,
+        mark_price=2990.0,
+        status="EXIT_PENDING",
+        opened_at_ms=1000000,
+        last_funding_at_ms=1000000,
+        desk="QUANT",
+        execution_mode="LIVE_EXCHANGE",
+        exit_reason="STOP_LOSS",
+    )
+    sqlite_store.upsert_paper_position(pending_pos.to_dict())
+    paper_engine.hydrate_from_db()
+
+    # Create mock broker where exchange STILL holds position AND ALREADY has an active SELL order working
+    class MockWorkingExitBroker:
+        def __init__(self):
+            self.dispatched_orders = []
+
+        async def get_positions_snapshot(self):
+            return True, [
+                BrokerPosition(
+                    position_id=pos_id,
+                    symbol="ETHUSDT",
+                    direction="LONG",
+                    qty_base=1.0,
+                    notional_usdt=3000.0,
+                    entry_price=3000.0,
+                    mark_price=2990.0,
+                    unrealised_pnl=-10.0,
+                    leverage=5,
+                    margin_usdt=600.0,
+                    desk="QUANT",
+                    strategy_id="STRAT_SWING",
+                    status="OPEN",
+                )
+            ], None
+
+        async def get_positions(self, execution_mode="ALL"):
+            ok, pos, err = await self.get_positions_snapshot()
+            return pos
+
+        async def get_open_orders(self, symbol=None):
+            # Pre-existing active exit order on exchange
+            return [
+                OrderExecutionResult(
+                    client_order_id="CLOSE_ETH_PRE_EXISTING",
+                    symbol="ETHUSDT",
+                    side="SELL",
+                    status=OrderStatus.NEW,
+                    executed_qty_base=0.0,
+                    avg_fill_price=2990.0,
+                )
+            ]
+
+        async def close_position(self, *args, **kwargs):
+            self.dispatched_orders.append(kwargs)
+            return None
+
+    mock_broker = MockWorkingExitBroker()
+    await paper_engine.recover_pending_exits(broker=mock_broker)
+
+    # Verify ZERO duplicate close orders dispatched
+    assert len(mock_broker.dispatched_orders) == 0, "Must NOT submit duplicate exit order when one is already active on exchange"
+    print("       [OK] Idempotent recovery skips duplicate dispatch when active exit order already exists on exchange.")
+
+
+async def test_atomic_cross_desk_asset_mutex_and_exchange_alignment():
+    print("[17/18] Testing Atomic Cross-Desk Symbol Reservations & Exchange Alignment...")
+    from core.contracts import CandidateRecord
+    from core.clock import now_utc_ms
+
+    now_ms = now_utc_ms()
+
+    # 1. QUANT desk holds BTCUSDT in SQLite
+    btc_pos = PaperPosition(
+        position_id="QUANT_BTC_LOCK_POS",
+        symbol="BTCUSDT",
+        direction="LONG",
+        notional_usdt=4000.0,
+        leverage=5,
+        entry_price=80000.0,
+        entry_slippage_bps=1.0,
+        entry_fee_usdt=1.60,
+        margin_usdt=800.0,
+        mark_price=80500.0,
+        status="OPEN",
+        opened_at_ms=now_ms,
+        last_funding_at_ms=now_ms,
+        desk="QUANT",
+        execution_mode="LIVE_EXCHANGE",
+    )
+    sqlite_store.upsert_paper_position(btc_pos.to_dict())
+
+    # 2. OVERMIND attempts to enter BTCUSDT (same symbol, any direction)
+    overmind_candidate = CandidateRecord(
+        candidate_id="TEST-DISPATCH-OVERMIND-BTC",
+        symbol="BTCUSDT",
+        signal_score=0.88,
+        expected_edge_bps=15.0,
+        estimated_cost_bps=4.0,
+        expected_net_edge_bps=11.0,
+        regime="TRENDING_UP",
+        strategy_id="STRAT_SUPERHUMAN_SWING_V1",
+        desk="OVERMIND",
+        decision="ACCEPT",
+        decision_reason="OVERMIND SWING SIGNAL",
+        created_at_iso="2026-11-05T00:00:00Z",
+        timestamp_ms=now_ms,
+    )
+    from collectors.orderbook import BoundedOrderbook
+    ob_btc = BoundedOrderbook("BTCUSDT")
+    ob_btc.apply_snapshot(bids=[["80500.0", "1.0"]], asks=[["80510.0", "1.0"]], last_update_id=100)
+    ob_sol = BoundedOrderbook("SOLUSDT")
+    ob_sol.apply_snapshot(bids=[["180.0", "10.0"]], asks=[["180.2", "10.0"]], last_update_id=100)
+    ob_eth = BoundedOrderbook("ETHUSDT")
+    ob_eth.apply_snapshot(bids=[["3000.0", "5.0"]], asks=[["3001.0", "5.0"]], last_update_id=100)
+    orderbooks = {"BTCUSDT": ob_btc, "SOLUSDT": ob_sol, "ETHUSDT": ob_eth}
+
+    res_dispatch = await paper_dispatcher.dispatch_candidate(overmind_candidate, orderbooks=orderbooks)
+    assert res_dispatch["status"] == "REJECTED"
+    assert "REJECT_CROSS_DESK_SYMBOL_MUTEX" in res_dispatch["reason"]
+
+    # 3. Exchange Alignment: Unsynced DB where SQLite is clear, but exchange holds SOLUSDT
+    class MockExchangeWithSol:
+        async def get_positions(self, execution_mode="ALL"):
+            return [
+                BrokerPosition(
+                    position_id="EXCHANGE_SOL_POS",
+                    symbol="SOLUSDT",
+                    direction="LONG",
+                    qty_base=10.0,
+                    notional_usdt=1800.0,
+                    entry_price=180.0,
+                    mark_price=180.0,
+                    unrealised_pnl=0.0,
+                    leverage=5,
+                    margin_usdt=360.0,
+                    desk="QUANT",
+                    strategy_id="STRAT_SOL",
+                    status="OPEN",
+                )
+            ]
+
+    quant_sol_cand = CandidateRecord(
+        candidate_id="TEST-DISPATCH-QUANT-SOL",
+        symbol="SOLUSDT",
+        signal_score=0.90,
+        expected_edge_bps=18.0,
+        estimated_cost_bps=4.0,
+        expected_net_edge_bps=14.0,
+        regime="RANGE",
+        strategy_id="STRAT_FUNDING_REVERSION_V1",
+        desk="QUANT",
+        decision="ACCEPT",
+        decision_reason="FUNDING SIGNAL",
+        created_at_iso="2026-11-05T00:00:00Z",
+        timestamp_ms=now_ms,
+    )
+    res_sol = await paper_dispatcher.dispatch_candidate(quant_sol_cand, orderbooks=orderbooks, broker=MockExchangeWithSol())
+    assert res_sol["status"] == "REJECTED"
+    assert "RISK_REJECT_EXCHANGE_POSITION_ALREADY_EXISTS" in res_sol["reason"]
+
+    # 4. Distributed ACID reservation lease across processes/VMs
+    lease1, msg1 = sqlite_store.acquire_symbol_reservation("AVAXUSDT", "QUANT", "CAND_L1")
+    assert lease1 is True
+    assert msg1 == "ACQUIRED"
+
+    # Concurrent process attempts reservation
+    lease2, msg2 = sqlite_store.acquire_symbol_reservation("AVAXUSDT", "OVERMIND", "CAND_L2")
+    assert lease2 is False
+    assert "SYMBOL_RESERVED_BY_QUANT" in msg2
+
+    # Release reservation
+    sqlite_store.release_symbol_reservation("AVAXUSDT", "CAND_L1")
+    lease3, msg3 = sqlite_store.acquire_symbol_reservation("AVAXUSDT", "OVERMIND", "CAND_L2")
+    assert lease3 is True
+    sqlite_store.release_symbol_reservation("AVAXUSDT", "CAND_L2")
+
+    # Cleanup test position
+    btc_pos.status = "CLOSED"
+    sqlite_store.upsert_paper_position(btc_pos.to_dict())
+    print("       [OK] Cross-desk symbol mutex, exchange exposure alignment, and distributed SQLite reservation verified.")
+
+
+async def test_comprehensive_startup_reconciliation():
+    print("[18/18] Testing Startup Reconciliation of Entries, Partial Fills, Orders & Stops...")
+    # 1. Gate is closed before startup reconciliation
+    paper_dispatcher.risk_controller.startup_reconciliation_completed = False
+    allowed, reason = paper_dispatcher.risk_controller.check_portfolio_limits(
+        symbol="ETHUSDT",
+        direction="LONG",
+        candidate_notional=1000.0,
+        open_positions=[],
+        closed_positions=[],
+        account_equity=10000.0,
+        now_ms=1000,
+        desk="QUANT",
+    )
+    assert allowed is False
+    assert "RISK_REJECT_STARTUP_RECONCILIATION_PENDING" in reason
+
+    # 2. Mock broker with 1 position, 1 partially filled resting order (0.02 filled of 0.05), 1 algo stop
+    class MockStartupReconciliationBroker:
+        def __init__(self):
+            self.cancelled_orders = []
+            self._resting_stop_orders = {}
+
+        async def get_positions_snapshot(self):
+            return True, [
+                BrokerPosition(
+                    position_id="STARTUP_ETH_POS",
+                    symbol="ETHUSDT",
+                    direction="LONG",
+                    qty_base=0.5,
+                    notional_usdt=1500.0,
+                    entry_price=3000.0,
+                    mark_price=3005.0,
+                    unrealised_pnl=2.5,
+                    leverage=5,
+                    margin_usdt=300.0,
+                    desk="QUANT",
+                    strategy_id="STRAT_ETH",
+                    status="OPEN",
+                )
+            ], None
+
+        async def get_positions(self, execution_mode="ALL"):
+            ok, p, err = await self.get_positions_snapshot()
+            return p
+
+        async def get_open_orders(self):
+            return [
+                OrderExecutionResult(
+                    client_order_id="TEST_PARTIAL_FILL_ORDER",
+                    symbol="BTCUSDT",
+                    side="BUY",
+                    status=OrderStatus.PARTIALLY_FILLED,
+                    executed_qty_base=0.02,
+                    avg_fill_price=83000.0,
+                ),
+                OrderExecutionResult(
+                    client_order_id="TEST_ORPHAN_ZERO_FILL",
+                    symbol="SOLUSDT",
+                    side="BUY",
+                    status=OrderStatus.NEW,
+                    executed_qty_base=0.0,
+                    avg_fill_price=0.0,
+                ),
+            ]
+
+        async def get_open_algo_orders(self, symbol=None):
+            return [{"algoId": 778899, "symbol": "ETHUSDT"}]
+
+        async def cancel_order(self, client_order_id, symbol, is_algo=False):
+            self.cancelled_orders.append(client_order_id)
+            return True
+
+    mock_broker = MockStartupReconciliationBroker()
+    recon_res = await reconciliation_engine.reconcile_on_startup(broker=mock_broker)
+
+    assert recon_res["success"] is True
+    assert recon_res["positions_audited"] == 1
+    assert recon_res["orders_audited"] == 2
+    # Partial fill must be preserved and NOT cancelled
+    assert recon_res["partial_fills_reconciled"] == 1
+    assert "TEST_PARTIAL_FILL_ORDER" not in mock_broker.cancelled_orders
+    # Orphaned 0-fill order cancelled
+    assert recon_res["orphaned_cancelled"] == 1
+    assert "TEST_ORPHAN_ZERO_FILL" in mock_broker.cancelled_orders
+    # Algo stop relinked
+    assert recon_res["algo_stops_audited"] == 1
+    assert mock_broker._resting_stop_orders.get("STARTUP_ETH_POS") == "778899"
+
+    # Startup reconciliation completed un-gates entry checks
+    assert paper_dispatcher.risk_controller.startup_reconciliation_completed is True
+    print("       [OK] Comprehensive startup reconciliation audited positions, protected partial fills, relinked stops, and un-gated entries.")
+
+
 async def main():
     print("=" * 72)
     print("RUNNING TRACK 1: FINAL EXECUTION & LIVE CAPITAL SAFETY AUDIT SUITE")
@@ -613,8 +1018,14 @@ async def main():
     await test_api_server_method_parity()
     await test_durable_positions_tracked_restart_recovery()
     await test_restart_exit_pending_reconciliation()
+    await test_persistent_circuit_breaker_survives_restart()
+    await test_authoritative_snapshot_exposure_unknown()
+    await test_entry_status_preservation_under_failure()
+    await test_idempotent_restart_recovery_with_active_exit()
+    await test_atomic_cross_desk_asset_mutex_and_exchange_alignment()
+    await test_comprehensive_startup_reconciliation()
     print("=" * 72)
-    print("ALL AUDITOR TRACK 1 VERIFICATION TESTS PASSED (12/12 - 100%)")
+    print("ALL AUDITOR TRACK 1 VERIFICATION TESTS PASSED (18/18 - 100%)")
     print("=" * 72)
 
 

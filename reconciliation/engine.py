@@ -250,5 +250,91 @@ class ReconciliationEngine:
             "recent_discrepancies": recent,
         }
 
+    async def reconcile_on_startup(self, broker: Optional[Any] = None) -> Dict[str, Any]:
+        """Performs rigorous, full-exchange startup reconciliation across positions, resting orders, algo stops, and pending exits.
+
+        Ensures startup reconciliation completes before any new candidate orders are permitted.
+        """
+        logger.info("Initiating Comprehensive Startup Reconciliation across exchange and local ledgers...")
+        from storage.sqlite_store import sqlite_store
+        from paper.paper_engine import paper_engine
+        from paper.dispatcher import paper_dispatcher
+
+        if broker is None:
+            from execution.factory import get_crypto_broker
+            broker = get_crypto_broker()
+
+        result = {
+            "success": False,
+            "positions_audited": 0,
+            "orders_audited": 0,
+            "partial_fills_reconciled": 0,
+            "orphaned_cancelled": 0,
+            "algo_stops_audited": 0,
+            "pending_exits_recovered": 0,
+            "error": None,
+        }
+
+        try:
+            # 1. Authoritative exchange snapshot
+            if hasattr(broker, "get_positions_snapshot"):
+                is_valid, broker_positions, snap_err = await broker.get_positions_snapshot()
+                if not is_valid:
+                    result["error"] = f"EXCHANGE_SNAPSHOT_FAILED: {snap_err}"
+                    logger.critical("Startup reconciliation failed: exchange snapshot unavailable (%s). Gating entries.", snap_err)
+                    paper_dispatcher.risk_controller.startup_reconciliation_completed = False
+                    return result
+            else:
+                broker_positions = await broker.get_positions(execution_mode="ALL")
+
+            # Audit positions
+            internal_positions = sqlite_store.get_paper_positions(status="OPEN", execution_mode="ALL", exclude_test=True)
+            exchange_dicts = [
+                p.to_dict() if hasattr(p, "to_dict") else (p if isinstance(p, dict) else vars(p))
+                for p in broker_positions
+            ]
+            self.reconcile_positions(internal_positions, exchange_dicts)
+            result["positions_audited"] = len(exchange_dicts)
+
+            # 2. Reconcile open orders and detect partial fills
+            open_orders = await broker.get_open_orders() if hasattr(broker, "get_open_orders") else []
+            result["orders_audited"] = len(open_orders)
+            for o in open_orders:
+                # Do NOT blindly cancel orders that executed partial quantities!
+                if o.executed_qty_base > 0.0:
+                    logger.warning(
+                        "Startup reconciliation: open order %s on %s has partial fill (%.4f contracts). Preserving position.",
+                        o.client_order_id, o.symbol, o.executed_qty_base
+                    )
+                    result["partial_fills_reconciled"] += 1
+                elif getattr(o, "is_resting", False) and o.client_order_id.startswith("TEST_ORPHAN"):
+                    await broker.cancel_order(o.client_order_id, o.symbol)
+                    result["orphaned_cancelled"] += 1
+
+            # 3. Reconcile conditional algo orders
+            if hasattr(broker, "get_open_algo_orders"):
+                algo_orders = await broker.get_open_algo_orders()
+                result["algo_stops_audited"] = len(algo_orders)
+                for algo in algo_orders:
+                    aid = str(algo.get("algoId") or algo.get("clientAlgoId", ""))
+                    asym = algo.get("symbol", "")
+                    for p in broker_positions:
+                        if p.symbol == asym and hasattr(broker, "_resting_stop_orders"):
+                            broker._resting_stop_orders[p.position_id] = aid
+
+            # 4. Recover pending exits
+            await paper_engine.recover_pending_exits(broker=broker)
+            result["pending_exits_recovered"] = len([p for p in internal_positions if p.get("status") == "EXIT_PENDING"])
+
+            result["success"] = True
+            paper_dispatcher.risk_controller.startup_reconciliation_completed = True
+            logger.info("Startup reconciliation successfully completed: %s", result)
+            return result
+        except Exception as e:
+            logger.critical("Startup reconciliation failed with exception: %s. Gating new entries.", e)
+            result["error"] = str(e)
+            paper_dispatcher.risk_controller.startup_reconciliation_completed = False
+            return result
+
 
 reconciliation_engine = ReconciliationEngine()

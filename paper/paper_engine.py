@@ -999,7 +999,19 @@ class PaperEngine:
             if broker is None:
                 from execution.factory import get_crypto_broker
                 broker = get_crypto_broker()
-            positions = await broker.get_positions(execution_mode="ALL")
+
+            # 1. Authoritative snapshot verification (never assume 0 exposure on network error)
+            if hasattr(broker, "get_positions_snapshot"):
+                is_valid, positions, snap_err = await broker.get_positions_snapshot()
+                if not is_valid:
+                    logger.error("Restart recovery: exchange snapshot unavailable (%s). Aborting to prevent unsafe exit action.", snap_err)
+                    return
+            else:
+                positions = await broker.get_positions(execution_mode="ALL")
+
+            # 2. Query open orders on exchange to prevent duplicate exit submissions
+            open_orders = await broker.get_open_orders() if hasattr(broker, "get_open_orders") else []
+
             for pos in pending:
                 matched = [
                     p for p in positions
@@ -1013,8 +1025,20 @@ class PaperEngine:
                         sqlite_store.upsert_paper_position(pos.to_dict())
                         logger.info("Restart recovery: %s (%s) confirmed closed on exchange. Marked CLOSED.", pos.position_id, pos.symbol)
                 else:
-                    logger.warning("Restart recovery: %s (%s) exposure still active on exchange. Re-dispatching live exit.", pos.position_id, pos.symbol)
-                    asyncio.create_task(self._execute_live_exit(pos, pos.exit_reason or "RESTART_EXIT_RETRY", pos.mark_price))
+                    # Check if an exit order is already active on exchange
+                    closing_side = "SELL" if pos.direction == "LONG" else "BUY"
+                    active_exit_orders = [
+                        o for o in open_orders
+                        if o.symbol == pos.symbol and (o.side == closing_side or getattr(o, "reduce_only", False))
+                    ]
+                    if active_exit_orders:
+                        logger.info(
+                            "Restart recovery: %s (%s) already has active exit order on exchange (%s). Awaiting execution; skipping duplicate dispatch.",
+                            pos.position_id, pos.symbol, active_exit_orders[0].client_order_id
+                        )
+                    else:
+                        logger.warning("Restart recovery: %s (%s) exposure still active on exchange with no working exit. Re-dispatching live exit.", pos.position_id, pos.symbol)
+                        asyncio.create_task(self._execute_live_exit(pos, pos.exit_reason or "RESTART_EXIT_RETRY", pos.mark_price))
         except Exception as e:
             logger.error("Error during restart exit recovery: %s", e)
 
