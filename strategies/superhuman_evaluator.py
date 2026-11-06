@@ -538,10 +538,11 @@ def evaluate_superhuman_swing(deriv: DerivativesState, ob: OrderbookSnapshot, tr
         expected_net_edge_bps = -friction_bps_total
 
     decision = "ACCEPT" if not rejections else "REJECT"
+    ml_shadow_note = None
     if decision == "ACCEPT":
-        # Institutional ML Meta-Model Filter Gating (AFML Ch. 3 / Ch. 7)
+        # Institutional ML Meta-Model Filter Gating (AFML Ch. 3 / Ch. 7) - STRICT SHADOW_LOG_ONLY MODE
         try:
-            from ml.inference import evaluate_meta_filter
+            from ml.inference import evaluate_meta_filter, load_active_model
             passed, proba, reason = evaluate_meta_filter(
                 cand_data={
                     "symbol": deriv.symbol,
@@ -554,11 +555,15 @@ def evaluate_superhuman_swing(deriv: DerivativesState, ob: OrderbookSnapshot, tr
                 },
                 tracker=tracker,
             )
-            if not passed:
-                decision = "REJECT"
-                rejections.append(reason)
+            # Mandatory Invariant: ML operates strictly in non-blocking shadow mode during forward paper validation.
+            # ML must never veto or reject an otherwise valid Quant candidate. Record ML telemetry into shadow notes.
+            active_m = load_active_model()
+            m_id = active_m.model_id if active_m else "none"
+            m_thresh = active_m.threshold if active_m else 0.55
+            pred_outcome = "ACCEPT" if passed else "REJECT"
+            ml_shadow_note = f"ML_SHADOW(prob={proba:.3f},pred={pred_outcome},m={m_id},th={m_thresh:.2f},rec={reason})"
         except Exception as e:
-            logger.debug("Meta model filter evaluation bypassed: %s", e)
+            logger.debug("Meta model filter shadow evaluation bypassed: %s", e)
 
     if decision == "ACCEPT":
         decision_reason = (
@@ -566,6 +571,8 @@ def evaluate_superhuman_swing(deriv: DerivativesState, ob: OrderbookSnapshot, tr
             f"net_edge={expected_net_edge_bps:.1f} bps, book_imb={ob.imbalance_5:+.2f}"
         )
         shadow_notes = []
+        if ml_shadow_note:
+            shadow_notes.append(ml_shadow_note)
         if direction == "LONG" and spot_perp_div <= -1.00 and spot_z <= 0.50:
             shadow_notes.append(f"SHADOW_TRAP_100(D={spot_perp_div:+.2f})")
         elif direction == "SHORT" and spot_perp_div >= 1.00 and spot_z >= -0.50:

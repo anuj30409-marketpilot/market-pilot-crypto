@@ -298,6 +298,92 @@ class TestTrack3MLDataPipeline(unittest.TestCase):
         self.assertIsNotNone(cand)
         self.assertIn(cand.decision, ("ACCEPT", "REJECT"))
 
+    def test_12_ml_shadow_mode_non_blocking_regression(self):
+        """Regression test verifying that ML rejection does not block an otherwise valid Quant candidate (SHADOW_LOG_ONLY)."""
+        from unittest.mock import patch
+        from strategies.superhuman_evaluator import evaluate_superhuman_swing
+        from core.contracts import DerivativesState, OrderbookSnapshot
+
+        now_ms = now_utc_ms()
+        deriv = DerivativesState(
+            symbol="BTCUSDT",
+            mark_price=50_000.0,
+            index_price=50_000.0,
+            basis_bps=0.0,
+            open_interest=100.0,
+            oi_change_pct_1h=0.5,
+            funding_rate=0.0001,
+            cvd_notional_usd_zscore=1.5,
+            regime="TRENDING_UP",
+            quarantine_state="NORMAL",
+            state_time_ms=now_ms,
+            created_at_iso="2026-11-06T00:00:00Z",
+        )
+        ob = OrderbookSnapshot(
+            symbol="BTCUSDT",
+            market_type="FUTURES",
+            best_bid=49_998.0,
+            best_ask=50_000.0,
+            mid_price=49_999.0,
+            microprice=49_999.0,
+            spread=2.0,
+            spread_bps=0.4,
+            bid_depth_5=10.0,
+            ask_depth_5=10.0,
+            imbalance_5=0.1,
+            update_id=1,
+            event_time_ms=now_ms,
+            received_at_ms=now_ms,
+        )
+
+        class MockTracker:
+            # 500 1m bars designed to produce clean 15m bars matching SH4 long pullback rules
+            recent_closes = [49000.0 + i * 2.0 for i in range(500)]
+            recent_highs = [c + 15 for c in recent_closes]
+            recent_lows = [c - 15 for c in recent_closes]
+            recent_volumes = [100.0] * 500
+            recent_open_times = [now_ms - (500 - i) * 60_000 for i in range(500)]
+
+        # Case 1: When ML predicts REJECT (e.g. prob=0.12 < threshold 0.55),
+        # an otherwise valid Quant signal MUST STILL BE ACCEPTED (non-blocking shadow mode).
+        with patch("ml.inference.evaluate_meta_filter", return_value=(False, 0.120, "REJECT_META_MODEL_EDGE_LT_55PCT")):
+            # Mock the internal calculation to trigger Quant ACCEPT
+            with patch("strategies.swing_momentum.resample_1m_to_15m") as mock_resample, \
+                 patch("strategies.swing_momentum._adx", return_value=30.0), \
+                 patch("strategies.swing_momentum._atr_bps", return_value=25.0):
+                # 35 bars: ema_fast > ema_slow
+                bars = [50000.0 + i * 5 for i in range(35)]
+                mock_resample.return_value = (bars, [b+10 for b in bars], [b-10 for b in bars], [100.0]*35)
+                with patch("strategies.swing_momentum._ema", side_effect=lambda c, p: 50000.0 if p==6 else 49500.0):
+                    cand = evaluate_superhuman_swing(deriv, ob, tracker=MockTracker())
+                    # Must remain ACCEPT (Quant signal preserved)
+                    self.assertEqual(cand.decision, "ACCEPT")
+                    # Decision reason must contain shadow telemetry including prob, outcome, and recommendation
+                    self.assertIn("ML_SHADOW", cand.decision_reason)
+                    self.assertIn("prob=0.120", cand.decision_reason)
+                    self.assertIn("pred=REJECT", cand.decision_reason)
+                    self.assertIn("rec=REJECT_META_MODEL_EDGE_LT_55PCT", cand.decision_reason)
+
+        # Case 2: When Quant strategy rejects (e.g. regime is unfavorable RANGE),
+        # candidate must remain REJECTED (Quant safety gates preserved).
+        deriv_unfavorable = DerivativesState(
+            symbol="BTCUSDT",
+            mark_price=50_000.0,
+            index_price=50_000.0,
+            basis_bps=0.0,
+            open_interest=100.0,
+            funding_rate=0.0001,
+            cvd_notional_usd_zscore=1.5,
+            regime="RANGE",  # Disallowed regime
+            quarantine_state="NORMAL",
+            state_time_ms=now_ms,
+            created_at_iso="2026-11-06T00:00:00Z",
+        )
+        with patch("ml.inference.evaluate_meta_filter", return_value=(True, 0.850, "PASS_META_MODEL")):
+            cand_rejected = evaluate_superhuman_swing(deriv_unfavorable, ob, tracker=MockTracker())
+            self.assertEqual(cand_rejected.decision, "REJECT")
+            self.assertIn("REJECT_REGIME_UNFAVORABLE", cand_rejected.rejection_codes)
+
 
 def run_tests():
     suite = unittest.TestLoader().loadTestsFromNames([
