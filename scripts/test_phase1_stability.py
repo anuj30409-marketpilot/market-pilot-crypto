@@ -134,6 +134,10 @@ def test_per_desk_circuit_breaker_isolation():
 
 def test_total_peak_to_trough_drawdown_breaker():
     rc = PortfolioRiskController()
+    # Reset any prior test circuit breaker state
+    rc.set_circuit_breaker("QUANT", is_active=False)
+    rc.set_circuit_breaker("OVERMIND", is_active=False)
+    rc.set_circuit_breaker("ALL", is_active=False)
     now_ms = 1_700_000_000_000
 
     # Simulate multi-day cumulative loss exceeding 8.0% of $10,000 initial capital ($800 loss)
@@ -156,6 +160,10 @@ def test_total_peak_to_trough_drawdown_breaker():
     )
     assert not allowed, "Should trip total peak-to-trough drawdown circuit breaker"
     assert "CIRCUIT_BREAKER_TOTAL_DD" in reason
+    # Clean up test circuit breaker state
+    rc.set_circuit_breaker("QUANT", is_active=False)
+    rc.set_circuit_breaker("OVERMIND", is_active=False)
+    rc.set_circuit_breaker("ALL", is_active=False)
 
 
 if __name__ == "__main__":
