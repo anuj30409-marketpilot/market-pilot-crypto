@@ -83,15 +83,21 @@ class PaperBroker(BaseCryptoBroker):
             )
 
         entry_price = float(pos_dict.get("entry_price", 0.0))
-        qty_base = (notional / entry_price) if entry_price > 0 else 0.0
+        actual_notional = float(pos_dict.get("notional_usdt", notional))
+        qty_base = (actual_notional / entry_price) if entry_price > 0 else 0.0
+        requested_qty = (notional / entry_price) if entry_price > 0 else 0.0
+        is_partial = bool(pos_dict.get("partial", False))
+        order_status = OrderStatus.PARTIALLY_FILLED if is_partial else OrderStatus.FILLED
 
         return OrderExecutionResult(
             client_order_id=request.client_order_id,
             exchange_order_id=pos_dict.get("position_id"),
             symbol=request.symbol,
-            status=OrderStatus.FILLED,
+            status=order_status,
             side=direction,
             executed_qty_base=qty_base,
+            requested_qty_base=requested_qty,
+            remaining_qty_base=max(0.0, requested_qty - qty_base),
             avg_fill_price=entry_price,
             slippage_bps=float(pos_dict.get("entry_slippage_bps", 0.0)),
             fee_usdt=float(pos_dict.get("entry_fee_usdt", 0.0)),

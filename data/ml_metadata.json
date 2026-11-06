@@ -1,30 +1,43 @@
 {
   "status": "ACTIVE",
+  "training_status": "SUCCESS",
   "engine_version": "v2.2-FEATURE-STORE",
-  "active_model_id": "meta_lgb_crypto_20261012_1509",
-  "last_trained_at_utc": "2026-10-12T15:09:14Z",
-  "next_retrain_at_utc": "2026-10-19T00:00:00Z",
+  "active_model_id": "meta_lgb_crypto_20261106_0321",
+  "last_trained_at_utc": "2026-11-06T03:21:19Z",
+  "next_retrain_at_utc": "2026-11-09T00:00:00Z",
   "cadence": "WEEKLY_MONDAY_0000_UTC",
   "dataset_vitals": {
-    "total_bars_evaluated": 0,
-    "candidate_records": 9,
-    "real_trades_recorded": 42,
-    "effective_sample_size_neff": 615,
-    "positive_meta_label_ratio": 0.382,
+    "total_bars_evaluated": 22608,
+    "candidate_records": 164705,
+    "real_trades_recorded": 202,
+    "effective_sample_size_neff": 4521,
+    "positive_meta_label_ratio": 0.207,
     "regime_coverage": [
       "RANGE"
     ]
   },
   "validation_metrics": {
-    "oos_roc_auc": 0.634,
-    "brier_score": 0.182,
-    "net_expectancy_bps": 6.8,
-    "walk_forward_efficiency": 0.72,
-    "cost_stress_2x_passed": true
+    "oos_roc_auc": 0.614,
+    "brier_score": 0.161,
+    "net_expectancy_bps": -5.49,
+    "walk_forward_efficiency": 1.0,
+    "cost_stress_2x_passed": false,
+    "feature_importance": {
+      "vol_15m_bps": 0.3661,
+      "parkinson_vol_bps": 0.2143,
+      "ret_5m_bps": 0.1068,
+      "basis_velocity_1m": 0.0844,
+      "ret_1m_bps": 0.0636,
+      "absorption_ratio": 0.0634,
+      "cvd_acceleration_1m": 0.0342,
+      "taker_buy_ratio": 0.0322,
+      "volume_zscore": 0.022,
+      "funding_zscore": 0.013
+    }
   },
   "drift_monitor": {
-    "feature_psi_24h": 0.082,
+    "feature_psi_24h": 0.0229,
     "drift_status": "NORMAL",
-    "evaluated_at_utc": "2026-10-12T15:09:14.361809+00:00"
+    "evaluated_at_utc": "2026-11-06T03:21:19.509588+00:00"
   }
 }

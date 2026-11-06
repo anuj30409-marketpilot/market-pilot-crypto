@@ -20,7 +20,8 @@ import argparse
 import datetime
 import subprocess
 from pathlib import Path
-from typing import Dict, List, Tuple, Any, Optional
+from typing import Dict, List, Tuple, Any, Optional, Union
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
@@ -195,7 +196,8 @@ print(json.dumps({{'candles': candles[::-1], 'derivs': derivs[::-1]}}))
             df["basis_velocity_1m"] = 0.0
             df["funding_zscore"] = 0.0
 
-        return df.bfill().ffill()
+        # Strict lookahead-free forward imputation
+        return df.ffill().fillna(0.0)
 
     def extract_features(
         self, candles_df: pd.DataFrame, deriv_df: Optional[pd.DataFrame] = None
@@ -331,15 +333,118 @@ print(json.dumps({{'candles': candles[::-1], 'derivs': derivs[::-1]}}))
         return self._label_single_symbol(df, horizon_bars, tp_bps, sl_bps, friction_bps, direction=direction)
 
 
-class PurgedKFold:
-    """Purged and Embargoed K-Fold Cross-Validation (AFML Ch. 7)."""
+def expit(x: Any) -> np.ndarray:
+    """Numerically stable standard sigmoid function without external dependencies."""
+    x_arr = np.asarray(x, dtype=float)
+    return 1.0 / (1.0 + np.exp(-np.clip(x_arr, -50.0, 50.0)))
 
-    def __init__(self, n_splits: int = 5, horizon_bars: int = 5, embargo_bars: int = DEFAULT_EMBARGO_BARS):
+
+@dataclass
+class MetaLabelModel:
+    """Production deployable meta-labeling model artifact."""
+    model_id: str
+    feature_cols: List[str]
+    weights: List[float]       # w[0] = intercept, w[1:] = feature coefficients
+    means: List[float]         # feature means for standardization
+    stds: List[float]          # feature stds for standardization
+    threshold: float = 0.55
+    trained_at_ms: int = 0
+    validation_metrics: Dict[str, Any] = field(default_factory=dict)
+
+    def predict_proba(self, X: Union[pd.DataFrame, np.ndarray, Dict[str, float]]) -> np.ndarray:
+        if isinstance(X, dict):
+            row = np.array([float(X.get(col, 0.0) or 0.0) for col in self.feature_cols], dtype=float)
+            X_arr = row.reshape(1, -1)
+        elif isinstance(X, pd.DataFrame):
+            df_copy = X.copy()
+            for col in self.feature_cols:
+                if col not in df_copy.columns:
+                    df_copy[col] = 0.0
+            X_arr = df_copy[self.feature_cols].values
+        else:
+            X_arr = np.asarray(X, dtype=float)
+            if X_arr.ndim == 1:
+                X_arr = X_arr.reshape(1, -1)
+
+        means = np.asarray(self.means, dtype=float)
+        stds = np.asarray(self.stds, dtype=float)
+        stds = np.where(stds == 0, 1.0, stds)
+
+        X_scaled = np.nan_to_num(np.clip((X_arr - means) / stds, -10.0, 10.0))
+        X_design = np.hstack([np.ones((len(X_scaled), 1)), X_scaled])
+        w = np.asarray(self.weights, dtype=float)
+        with np.errstate(all="ignore"):
+            return expit(X_design @ w)
+
+    def predict(self, X: Union[pd.DataFrame, np.ndarray, Dict[str, float]]) -> np.ndarray:
+        probs = self.predict_proba(X)
+        return (probs >= self.threshold).astype(int)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "model_id": self.model_id,
+            "feature_cols": self.feature_cols,
+            "weights": [float(x) for x in self.weights],
+            "means": [float(x) for x in self.means],
+            "stds": [float(x) for x in self.stds],
+            "threshold": float(self.threshold),
+            "trained_at_ms": int(self.trained_at_ms),
+            "validation_metrics": self.validation_metrics,
+        }
+
+    def save(self, filepath: Union[str, Path]) -> None:
+        p = Path(filepath)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, indent=2)
+        logger.info("MetaLabelModel successfully saved to %s", p)
+
+    @classmethod
+    def load(cls, filepath: Union[str, Path]) -> "MetaLabelModel":
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return cls(
+            model_id=data["model_id"],
+            feature_cols=data["feature_cols"],
+            weights=data["weights"],
+            means=data["means"],
+            stds=data["stds"],
+            threshold=float(data.get("threshold", 0.55)),
+            trained_at_ms=int(data.get("trained_at_ms", 0)),
+            validation_metrics=data.get("validation_metrics", {}),
+        )
+
+
+class PurgedKFold:
+    """Purged and Embargoed K-Fold Cross-Validation (AFML Ch. 7).
+    
+    Supports both sample-index counting and event-time interval purging/embargoing.
+    Guarantees no training observation overlaps with test sample prediction horizons
+    or subsequent post-event memory periods.
+    """
+
+    def __init__(
+        self,
+        n_splits: int = 5,
+        horizon_bars: int = 5,
+        embargo_bars: int = DEFAULT_EMBARGO_BARS,
+        bar_duration_ms: int = 60_000,
+    ):
         self.n_splits = n_splits
         self.horizon_bars = horizon_bars
         self.embargo_bars = embargo_bars
+        self.bar_duration_ms = bar_duration_ms
+        self.horizon_ms = horizon_bars * bar_duration_ms
+        self.embargo_ms = embargo_bars * bar_duration_ms
 
-    def split(self, n_samples: int):
+    def split(self, n_samples_or_times: Any, timestamps_ms: Optional[Any] = None):
+        if isinstance(n_samples_or_times, (int, np.integer)):
+            n_samples = int(n_samples_or_times)
+            times = np.asarray(timestamps_ms) if timestamps_ms is not None else None
+        else:
+            times = np.asarray(n_samples_or_times)
+            n_samples = len(times)
+
         indices = np.arange(n_samples)
         fold_size = n_samples // self.n_splits
 
@@ -348,12 +453,25 @@ class PurgedKFold:
             test_end = (i + 1) * fold_size if i < self.n_splits - 1 else n_samples
             test_idx = indices[test_start:test_end]
 
-            purge_start = max(0, test_start - self.horizon_bars)
-            embargo_end = min(n_samples, test_end + self.embargo_bars)
+            if times is not None and len(times) == n_samples:
+                # Event-time millisecond purging and embargoing
+                test_t0 = times[test_start]
+                test_t1 = times[test_end - 1]
 
-            train_mask = np.ones(n_samples, dtype=bool)
-            train_mask[purge_start:embargo_end] = False
-            train_idx = indices[train_mask]
+                purge_t0 = test_t0 - self.horizon_ms
+                embargo_t1 = test_t1 + self.embargo_ms
+
+                # Train samples strictly outside [purge_t0, embargo_t1]
+                train_mask = (times < purge_t0) | (times > embargo_t1)
+                train_idx = indices[train_mask]
+            else:
+                # Row-count based purging fallback
+                purge_start = max(0, test_start - self.horizon_bars)
+                embargo_end = min(n_samples, test_end + self.embargo_bars)
+
+                train_mask = np.ones(n_samples, dtype=bool)
+                train_mask[purge_start:embargo_end] = False
+                train_idx = indices[train_mask]
 
             yield train_idx, test_idx
 
@@ -365,16 +483,17 @@ def train_and_validate_meta_model(
     n_splits: int = 5,
     horizon_bars: int = 5,
     embargo_bars: int = DEFAULT_EMBARGO_BARS,
+    model_artifact_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Trains a regularized Logistic meta-labeling model across Purged K-Fold CV."""
-    from scipy.special import expit
-
+    """Trains a regularized Logistic meta-labeling model across Purged K-Fold CV,
+    fits a final production model artifact, and persists weights and scalers to disk.
+    """
     df = feature_df.dropna(subset=feature_cols + [label_col]).reset_index(drop=True)
-    X = df[feature_cols].values
+    X = np.nan_to_num(df[feature_cols].values.astype(float), nan=0.0, posinf=1e4, neginf=-1e4)
     raw_y = df[label_col].values
-    # In binary meta-labeling: 1 = positive realized edge / TP, 0 = loss / stop loss (-1) or flat
     y = (raw_y > 0).astype(float)
 
+    timestamps = df["timestamp_ms"].values if "timestamp_ms" in df.columns else None
     cv = PurgedKFold(n_splits=n_splits, horizon_bars=horizon_bars, embargo_bars=embargo_bars)
 
     oos_probs = np.zeros(len(df))
@@ -383,62 +502,69 @@ def train_and_validate_meta_model(
     l2_reg = 10.0
     weights_list = []
 
-    for fold, (train_idx, test_idx) in enumerate(cv.split(len(df))):
-        X_tr_raw = X[train_idx]
-        X_te_raw = X[test_idx]
-        y_tr = y[train_idx]
-        y_te = y[test_idx]
+    with np.errstate(all="ignore"):
+        for fold, (train_idx, test_idx) in enumerate(cv.split(len(df), timestamps_ms=timestamps)):
+            if len(train_idx) == 0 or len(test_idx) == 0:
+                continue
+            X_tr_raw = X[train_idx]
+            X_te_raw = X[test_idx]
+            y_tr = y[train_idx]
+            y_te = y[test_idx]
 
-        # Fit feature standardizer strictly on training fold to prevent lookahead leak
-        means_tr = np.mean(X_tr_raw, axis=0)
-        stds_tr = np.std(X_tr_raw, axis=0)
-        stds_tr[stds_tr == 0] = 1.0
+            means_tr = np.mean(X_tr_raw, axis=0)
+            stds_tr = np.std(X_tr_raw, axis=0)
+            stds_tr = np.where((stds_tr < 1e-4) | np.isnan(stds_tr), 1.0, stds_tr)
 
-        X_tr_scaled = (X_tr_raw - means_tr) / stds_tr
-        X_te_scaled = (X_te_raw - means_tr) / stds_tr
+            X_tr_scaled = np.nan_to_num(np.clip((X_tr_raw - means_tr) / stds_tr, -10.0, 10.0))
+            X_te_scaled = np.nan_to_num(np.clip((X_te_raw - means_tr) / stds_tr, -10.0, 10.0))
 
-        X_tr = np.hstack([np.ones((len(X_tr_scaled), 1)), X_tr_scaled])
-        X_te = np.hstack([np.ones((len(X_te_scaled), 1)), X_te_scaled])
+            X_tr = np.hstack([np.ones((len(X_tr_scaled), 1)), X_tr_scaled])
+            X_te = np.hstack([np.ones((len(X_te_scaled), 1)), X_te_scaled])
 
-        w = np.zeros(X_tr.shape[1])
-        for _ in range(5):
-            p = expit(X_tr @ w)
-            p = np.clip(p, 1e-6, 1.0 - 1e-6)
-            W = p * (1 - p)
-            grad = X_tr.T @ (p - y_tr) + l2_reg * w
-            H = (X_tr.T * W) @ X_tr + l2_reg * np.eye(len(w))
-            try:
-                step = np.linalg.solve(H, grad)
-                w -= step
-            except np.linalg.LinAlgError:
-                break
+            w = np.zeros(X_tr.shape[1])
+            for _ in range(5):
+                p = expit(X_tr @ w)
+                p = np.clip(p, 1e-6, 1.0 - 1e-6)
+                W = p * (1 - p)
+                grad = X_tr.T @ (p - y_tr) + l2_reg * w
+                H = (X_tr.T * W) @ X_tr + (l2_reg + 1e-3) * np.eye(len(w))
+                try:
+                    step = np.linalg.solve(H, grad)
+                    step = np.nan_to_num(np.clip(step, -2.0, 2.0))
+                    w -= step
+                except np.linalg.LinAlgError:
+                    break
 
-        weights_list.append(w)
-        pred_te = expit(X_te @ w)
-        oos_probs[test_idx] = pred_te
+            weights_list.append(w)
+            pred_te = expit(X_te @ w)
+            oos_probs[test_idx] = pred_te
 
-        pos = pred_te[y_te == 1]
-        neg = pred_te[y_te == 0]
-        if len(pos) > 0 and len(neg) > 0:
-            u_stat = np.sum(pos[:, None] > neg[None, :]) + 0.5 * np.sum(pos[:, None] == neg[None, :])
-            auc = u_stat / (len(pos) * len(neg))
-            fold_aucs.append(float(auc))
-            brier = float(np.mean((pred_te - y_te) ** 2))
-            brier_scores.append(brier)
+            pos = pred_te[y_te == 1]
+            neg = pred_te[y_te == 0]
+            if len(pos) > 0 and len(neg) > 0:
+                u_stat = np.sum(pos[:, None] > neg[None, :]) + 0.5 * np.sum(pos[:, None] == neg[None, :])
+                auc = u_stat / (len(pos) * len(neg))
+                fold_aucs.append(float(auc))
+                brier = float(np.mean((pred_te - y_te) ** 2))
+                brier_scores.append(brier)
 
     mean_auc = float(np.mean(fold_aucs)) if fold_aucs else 0.50
     mean_brier = float(np.mean(brier_scores)) if brier_scores else 0.25
 
     selected_mask = oos_probs >= 0.55
-    gated_net_edges = df.loc[selected_mask, "net_edge_bps"]
-    net_expectancy = float(gated_net_edges.mean()) if len(gated_net_edges) > 0 else 0.0
+    net_edge_col = "net_edge_bps" if "net_edge_bps" in df.columns else None
+    if net_edge_col:
+        gated_net_edges = df.loc[selected_mask, net_edge_col]
+        net_expectancy = float(gated_net_edges.mean()) if len(gated_net_edges) > 0 else 0.0
+    else:
+        net_expectancy = 0.0
 
     avg_weights = np.mean([np.abs(w[1:]) for w in weights_list], axis=0) if weights_list else np.zeros(len(feature_cols))
     total_w = np.sum(avg_weights) or 1.0
     feature_importance = {col: float(round(w / total_w, 4)) for col, w in zip(feature_cols, avg_weights)}
     sorted_importance = dict(sorted(feature_importance.items(), key=lambda x: x[1], reverse=True))
 
-    return {
+    validation_metrics = {
         "mean_oos_roc_auc": round(mean_auc, 3),
         "mean_brier_score": round(mean_brier, 3),
         "net_expectancy_bps": round(net_expectancy, 2),
@@ -447,6 +573,51 @@ def train_and_validate_meta_model(
         "gated_candidates_count": int(selected_mask.sum()),
         "feature_importance": sorted_importance,
     }
+
+    # Fit final production model artifact across full dataset
+    now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
+    means_full = np.mean(X, axis=0)
+    stds_full = np.std(X, axis=0)
+    stds_full = np.where((stds_full < 1e-4) | np.isnan(stds_full), 1.0, stds_full)
+
+    X_scaled_full = np.nan_to_num(np.clip((X - means_full) / stds_full, -10.0, 10.0))
+    X_full = np.hstack([np.ones((len(X_scaled_full), 1)), X_scaled_full])
+
+    w_prod = np.zeros(X_full.shape[1])
+    with np.errstate(all="ignore"):
+        for _ in range(10):
+            p = expit(X_full @ w_prod)
+            p = np.clip(p, 1e-6, 1.0 - 1e-6)
+            W = p * (1 - p)
+            grad = X_full.T @ (p - y) + l2_reg * w_prod
+            H = (X_full.T * W) @ X_full + (l2_reg + 1e-3) * np.eye(len(w_prod))
+            try:
+                step = np.linalg.solve(H, grad)
+                step = np.nan_to_num(np.clip(step, -2.0, 2.0))
+                w_prod -= step
+            except np.linalg.LinAlgError:
+                break
+
+    prod_model = MetaLabelModel(
+        model_id=f"meta_model_v1_{now_ts}",
+        feature_cols=list(feature_cols),
+        weights=[float(x) for x in w_prod],
+        means=[float(x) for x in means_full],
+        stds=[float(x) for x in stds_full],
+        threshold=0.55,
+        trained_at_ms=now_ts,
+        validation_metrics=validation_metrics,
+    )
+
+    if model_artifact_path:
+        prod_model.save(model_artifact_path)
+    else:
+        default_path = Path(__file__).resolve().parent.parent / "data" / "models" / "meta_model_active.json"
+        prod_model.save(default_path)
+
+    res = dict(validation_metrics)
+    res["model"] = prod_model
+    return res
 
 
 def main():

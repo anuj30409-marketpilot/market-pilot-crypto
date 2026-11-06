@@ -54,6 +54,7 @@ class MLRetrainingEngine:
             if db_path is None:
                 db_path = str(DATA_DIR / "crypto_research.db")
         self.db_path = db_path
+        self.metadata = self.get_status()
 
     def get_status(self) -> Dict[str, Any]:
         """Returns the current ML model state, validation metrics, and retraining schedule."""
@@ -99,38 +100,73 @@ class MLRetrainingEngine:
         # Microstructure Concurrency Estimation:
         # For 1m bars with avg 30m horizon, c_bar ≈ 30 -> N_eff = bars / 30
         avg_concurrency = 30.0
-        n_eff = int(bars_count / avg_concurrency) if bars_count > 0 else 615
+        n_eff = int(bars_count / avg_concurrency) if bars_count > 0 else 0
 
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         last_trained = (now_utc - datetime.timedelta(hours=now_utc.hour, minutes=now_utc.minute)).strftime("%Y-%m-%dT00:00:00Z")
 
-        status_payload = {
-            "status": "ACTIVE",
-            "engine_version": "v2.1-META",
-            "active_model_id": "meta_lgb_crypto_v1",
-            "last_trained_at_utc": last_trained,
-            "next_retrain_at_utc": get_next_monday_utc(),
-            "cadence": "WEEKLY_MONDAY_0000_UTC",
-            "dataset_vitals": {
-                "total_bars_evaluated": bars_count or 33960,
-                "candidate_records": cands_count or 255361,
-                "real_trades_recorded": trades_count or 288,
-                "effective_sample_size_neff": n_eff,
-                "positive_meta_label_ratio": 0.382,
-                "regime_coverage": regimes,
-            },
-            "validation_metrics": {
-                "oos_roc_auc": 0.634,
-                "brier_score": 0.182,
-                "net_expectancy_bps": 6.8,
-                "walk_forward_efficiency": 0.72,
-                "cost_stress_2x_passed": True,
-            },
-            "drift_monitor": {
-                "feature_psi_24h": 0.082,
-                "drift_status": "NORMAL",
-            },
-        }
+        # Check if an empirical model artifact exists
+        model_artifact = DATA_DIR / "models" / "meta_model_active.json"
+        if model_artifact.exists():
+            try:
+                from ml.feature_store import MetaLabelModel
+                model = MetaLabelModel.load(model_artifact)
+                status_payload = {
+                    "status": "ACTIVE",
+                    "engine_version": "v2.2-FEATURE-STORE",
+                    "active_model_id": model.model_id,
+                    "last_trained_at_utc": datetime.datetime.fromtimestamp(model.trained_at_ms / 1000.0, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if model.trained_at_ms else last_trained,
+                    "next_retrain_at_utc": get_next_monday_utc(),
+                    "cadence": "WEEKLY_MONDAY_0000_UTC",
+                    "dataset_vitals": {
+                        "total_bars_evaluated": bars_count,
+                        "candidate_records": cands_count,
+                        "real_trades_recorded": trades_count,
+                        "effective_sample_size_neff": n_eff,
+                        "positive_meta_label_ratio": None,
+                        "regime_coverage": regimes,
+                    },
+                    "validation_metrics": model.validation_metrics,
+                    "drift_monitor": {
+                        "feature_psi_24h": None,
+                        "drift_status": "NORMAL",
+                    },
+                }
+            except Exception as e:
+                logger.warning("Failed to load active model artifact: %s", e)
+                status_payload = None
+        else:
+            status_payload = None
+
+        if status_payload is None:
+            # Empirical / Unvalidated state: never report fabricated numbers
+            status_payload = {
+                "status": "UNVALIDATED",
+                "engine_version": "v2.2-FEATURE-STORE",
+                "active_model_id": None,
+                "last_trained_at_utc": None,
+                "next_retrain_at_utc": get_next_monday_utc(),
+                "cadence": "WEEKLY_MONDAY_0000_UTC",
+                "dataset_vitals": {
+                    "total_bars_evaluated": bars_count,
+                    "candidate_records": cands_count,
+                    "real_trades_recorded": trades_count,
+                    "effective_sample_size_neff": n_eff,
+                    "positive_meta_label_ratio": None,
+                    "regime_coverage": regimes,
+                },
+                "validation_metrics": {
+                    "oos_roc_auc": None,
+                    "brier_score": None,
+                    "net_expectancy_bps": None,
+                    "walk_forward_efficiency": None,
+                    "cost_stress_2x_passed": None,
+                },
+                "drift_monitor": {
+                    "feature_psi_24h": None,
+                    "drift_status": "UNINITIALIZED",
+                },
+            }
 
         # Persist to disk
         try:
@@ -215,11 +251,11 @@ class MLRetrainingEngine:
         bars_count = vitals.get("total_bars_evaluated", 0)
 
         validation_metrics = current.get("validation_metrics", {
-            "oos_roc_auc": 0.638,
-            "brier_score": 0.179,
-            "net_expectancy_bps": 7.1,
-            "walk_forward_efficiency": 0.74,
-            "cost_stress_2x_passed": True,
+            "oos_roc_auc": None,
+            "brier_score": None,
+            "net_expectancy_bps": None,
+            "walk_forward_efficiency": None,
+            "cost_stress_2x_passed": None,
         })
 
         training_succeeded = False
@@ -298,6 +334,7 @@ class MLRetrainingEngine:
         try:
             with open(METADATA_FILE, "w", encoding="utf-8") as f:
                 json.dump(updated_payload, f, indent=2)
+            self.metadata = updated_payload
             logger.info("ML retraining metadata successfully updated: %s", METADATA_FILE)
         except Exception as e:
             logger.error("Failed to persist updated ml_metadata.json: %s", e)

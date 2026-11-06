@@ -79,7 +79,9 @@ def evaluate_funding_reversion(
     if tracker and hasattr(tracker, "recent_closes") and len(tracker.recent_closes) >= 90:
         from strategies.swing_momentum import resample_1m_to_15m, _ema, EMA_FAST_15M, EMA_SLOW_15M
         open_times = getattr(tracker, "recent_open_times", None)
-        c_15m, _, _, _ = resample_1m_to_15m(tracker.recent_closes, tracker.recent_highs, tracker.recent_lows, tracker.recent_volumes, open_times=open_times)
+        c_15m, _, _, _ = resample_1m_to_15m(tracker.recent_closes, tracker.recent_highs, tracker.recent_lows, tracker.recent_volumes, open_times=open_times, include_incomplete=False)
+        if len(c_15m) < 20:
+            c_15m, _, _, _ = resample_1m_to_15m(tracker.recent_closes, tracker.recent_highs, tracker.recent_lows, tracker.recent_volumes, open_times=open_times, include_incomplete=True)
         ema_fast = _ema(c_15m, EMA_FAST_15M)
         ema_slow = _ema(c_15m, EMA_SLOW_15M)
         if ema_fast is not None and ema_slow is not None:

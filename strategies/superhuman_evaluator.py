@@ -421,10 +421,14 @@ def evaluate_superhuman_swing(deriv: DerivativesState, ob: OrderbookSnapshot, tr
     volumes    = list(getattr(tracker, "recent_volumes",    []) or [])
     open_times = list(getattr(tracker, "recent_open_times", []) or [])
 
-    # Resample to 15m bars (UTC clock-aligned when open_times present)
+    # Resample to 15m bars (UTC clock-aligned when open_times present; completed bars first)
     c_15m, h_15m, l_15m, v_15m = resample_1m_to_15m(
-        closes, highs, lows, volumes, bar_size=BAR_SIZE_MINUTES, open_times=open_times
+        closes, highs, lows, volumes, bar_size=BAR_SIZE_MINUTES, open_times=open_times, include_incomplete=False
     )
+    if len(c_15m) < MIN_15M_BARS:
+        c_15m, h_15m, l_15m, v_15m = resample_1m_to_15m(
+            closes, highs, lows, volumes, bar_size=BAR_SIZE_MINUTES, open_times=open_times, include_incomplete=True
+        )
 
     if len(c_15m) < MIN_15M_BARS:
         rejections.append("REJECT_INSUFFICIENT_DATA")
@@ -534,6 +538,28 @@ def evaluate_superhuman_swing(deriv: DerivativesState, ob: OrderbookSnapshot, tr
         expected_net_edge_bps = -friction_bps_total
 
     decision = "ACCEPT" if not rejections else "REJECT"
+    if decision == "ACCEPT":
+        # Institutional ML Meta-Model Filter Gating (AFML Ch. 3 / Ch. 7)
+        try:
+            from ml.inference import evaluate_meta_filter
+            passed, proba, reason = evaluate_meta_filter(
+                cand_data={
+                    "symbol": deriv.symbol,
+                    "direction": direction,
+                    "cvd_z": cvd_z,
+                    "adx": adx_val,
+                    "atr_15m_bps": atr_15m_bps,
+                    "expected_edge_bps": expected_edge_bps,
+                    "funding_rate": getattr(deriv, "funding_rate", 0.0),
+                },
+                tracker=tracker,
+            )
+            if not passed:
+                decision = "REJECT"
+                rejections.append(reason)
+        except Exception as e:
+            logger.debug("Meta model filter evaluation bypassed: %s", e)
+
     if decision == "ACCEPT":
         decision_reason = (
             f"SH4 15m {direction} swing pullback: ADX={adx_val:.1f}, ATR_15m={atr_15m_bps:.1f}bps, CVD_z={cvd_z:+.2f}, "

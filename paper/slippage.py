@@ -43,14 +43,23 @@ def simulate_maker_fill(
     best_price: float,                  # Best bid (for BUY) or best ask (for SELL)
     mid_price: float,
     adverse_selection_bps: float = ADVERSE_SELECTION_HAIRCUT_BPS,
+    opposite_best_price: Optional[float] = None,
 ) -> FillResult:
     """Simulates a non-optimistic passive Maker fill at top-of-book.
 
     Captures the passive limit price with zero book-walk slippage, earns maker fee tier (2.0 bps),
     and applies an institutional adverse selection penalty (1.0 - 2.0 bps) to ensure paper rigor.
+    Enforces post-only boundary against crossing the spread.
     """
     if best_price <= 0.0:
         best_price = mid_price
+
+    # Post-only check: if maker limit order crosses opposite best price, clamp to preserve passive queue
+    if opposite_best_price and opposite_best_price > 0.0:
+        if side == "BUY" and best_price >= opposite_best_price:
+            best_price = opposite_best_price - 0.01
+        elif side == "SELL" and best_price <= opposite_best_price:
+            best_price = opposite_best_price + 0.01
 
     # Adverse selection penalty: buyer fills slightly higher than un-shocked limit, seller slightly lower
     if side == "BUY":
@@ -122,6 +131,12 @@ def simulate_fill(
 
     if gap_risk:
         raw_slippage_bps *= GAP_RISK_MULTIPLIER
+        # Re-derive avg_price to reflect adverse gap slippage
+        if side == "BUY":
+            avg_price = mid_price * (1.0 + raw_slippage_bps / 10_000)
+        else:
+            avg_price = mid_price * (1.0 - raw_slippage_bps / 10_000)
+        filled_notional = total_base * avg_price
 
     fee_usdt = filled_notional * (TAKER_FEE_BPS / 10_000)
 

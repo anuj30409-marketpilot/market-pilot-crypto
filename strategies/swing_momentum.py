@@ -52,6 +52,7 @@ def resample_1m_to_15m(
     closes: List[float], highs: List[float], lows: List[float], volumes: List[float],
     bar_size: int = 15,
     open_times: Optional[List[int]] = None,
+    include_incomplete: bool = True,
 ) -> Tuple[List[float], List[float], List[float], List[float]]:
     """Resamples 1-minute arrays into aggregated bar_size (15m) OHLCV series.
 
@@ -59,12 +60,16 @@ def resample_1m_to_15m(
     UTC clock boundaries (:00, :15, :30, :45) so historical 15m bars never
     phase-shift as new 1m bars arrive. Falls back to modulo indexing when
     timestamps are unavailable.
+
+    When include_incomplete is False, unclosed trailing buckets with fewer than
+    bar_size 1m bars are excluded to ensure indicators evaluate purely on
+    completed, stationary intervals without repainting.
     """
     n = len(closes)
     if n < bar_size:
         return [], [], [], []
 
-    if open_times and len(open_times) == n and open_times[0] > 0:
+    if open_times and len(open_times) == n and open_times[0] >= 0:
         bucket_ms = bar_size * 60_000
         buckets = []
         cur_bucket_id = None
@@ -91,6 +96,13 @@ def resample_1m_to_15m(
         if len(buckets) > MIN_15M_BARS and len(buckets[0][0]) < bar_size:
             buckets = buckets[1:]
 
+        # Drop trailing partial fragment if include_incomplete is False
+        if not include_incomplete and len(buckets) > 0 and len(buckets[-1][0]) < bar_size:
+            buckets = buckets[:-1]
+
+        if not buckets:
+            return [], [], [], []
+
         c_15m = [b[0][-1] for b in buckets]
         h_15m = [max(b[1]) for b in buckets]
         l_15m = [min(b[2]) for b in buckets]
@@ -106,7 +118,7 @@ def resample_1m_to_15m(
         chunk_h = highs[i:i + bar_size]
         chunk_l = lows[i:i + bar_size]
         chunk_v = volumes[i:i + bar_size]
-        if chunk_c:
+        if len(chunk_c) == bar_size or (include_incomplete and chunk_c):
             c_15m.append(chunk_c[-1])
             h_15m.append(max(chunk_h))
             l_15m.append(min(chunk_l))
@@ -226,10 +238,14 @@ def evaluate_swing_momentum(
     volumes    = list(getattr(tracker, "recent_volumes",    []) or [])
     open_times = list(getattr(tracker, "recent_open_times", []) or [])
 
-    # Resample to 15m bars (UTC clock-aligned when open_times present)
+    # Resample to 15m bars (UTC clock-aligned when open_times present; completed bars first)
     c_15m, h_15m, l_15m, v_15m = resample_1m_to_15m(
-        closes, highs, lows, volumes, bar_size=BAR_SIZE_MINUTES, open_times=open_times
+        closes, highs, lows, volumes, bar_size=BAR_SIZE_MINUTES, open_times=open_times, include_incomplete=False
     )
+    if len(c_15m) < MIN_15M_BARS:
+        c_15m, h_15m, l_15m, v_15m = resample_1m_to_15m(
+            closes, highs, lows, volumes, bar_size=BAR_SIZE_MINUTES, open_times=open_times, include_incomplete=True
+        )
 
     if len(c_15m) < MIN_15M_BARS:
         rejection_codes.append("REJECT_INSUFFICIENT_DATA")

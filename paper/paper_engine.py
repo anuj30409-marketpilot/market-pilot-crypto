@@ -312,7 +312,10 @@ class PaperEngine:
             f"entry={fill.avg_price:.2f} slippage={fill.slippage_bps:.2f}bps "
             f"fee=${fill.fee_usdt:.4f}"
         )
-        return pos.to_dict()
+        res = pos.to_dict()
+        res["partial"] = fill.partial
+        res["requested_notional"] = fill.requested_notional
+        return res
 
     async def hydrate_live_position(
         self,
@@ -430,7 +433,7 @@ class PaperEngine:
             pos.exit_price = exit_price
             pos.exit_slippage_bps = exit_slippage
             pos.exit_fee_usdt = exit_fee
-            pos.total_fees_usdt = pos.entry_fee_usdt + exit_fee
+            pos.total_fees_usdt = total_fees
             pos.realised_pnl = realised_pnl
             pos.exit_reason = reason
             pos.status = "CLOSED"
@@ -908,7 +911,7 @@ class PaperEngine:
             pos.exit_price = exit_price
             pos.exit_slippage_bps = exit_slippage
             pos.exit_fee_usdt = exit_fee
-            pos.total_fees_usdt = pos.entry_fee_usdt + exit_fee
+            pos.total_fees_usdt = total_fees
             pos.realised_pnl = gross - total_fees
             pos.exit_reason = reason
             pos.status = "CLOSED"
@@ -967,7 +970,7 @@ class PaperEngine:
                 pos.exit_price = exit_price
                 pos.exit_slippage_bps = exit_slippage
                 pos.exit_fee_usdt = exit_fee
-                pos.total_fees_usdt = pos.entry_fee_usdt + exit_fee
+                pos.total_fees_usdt = total_fees
                 pos.realised_pnl = gross - total_fees
                 pos.exit_reason = reason
                 pos.status = "CLOSED"
