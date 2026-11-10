@@ -364,5 +364,9 @@ async def run_delta_broker_suite():
     print("=" * 65)
 
 
+async def test_delta_broker():
+    await run_delta_broker_suite()
+
+
 if __name__ == "__main__":
     asyncio.run(run_delta_broker_suite())

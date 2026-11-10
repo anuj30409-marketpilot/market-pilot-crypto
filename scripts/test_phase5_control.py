@@ -117,5 +117,9 @@ async def run_phase5_tests():
     print("=" * 60)
 
 
+async def test_phase5_control():
+    await run_phase5_tests()
+
+
 if __name__ == "__main__":
     asyncio.run(run_phase5_tests())

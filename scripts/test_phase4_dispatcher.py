@@ -223,5 +223,9 @@ async def run_phase4_tests():
                 pass
 
 
+async def test_phase4_dispatcher():
+    await run_phase4_tests()
+
+
 if __name__ == "__main__":
     asyncio.run(run_phase4_tests())

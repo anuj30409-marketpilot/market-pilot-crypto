@@ -268,6 +268,7 @@ def evaluate_superhuman_vol_expansion(deriv: DerivativesState, ob: OrderbookSnap
     if len(closes) < 25:
         rejections.append("REJECT_INSUFFICIENT_DATA")
         period_closes = closes
+        atr20 = 0.0
         squeeze_active = False
         squeeze_streak = 0
         kc_upper = ob.mid_price
@@ -341,7 +342,7 @@ def evaluate_superhuman_vol_expansion(deriv: DerivativesState, ob: OrderbookSnap
     # 6. Microstructure Economics (Auditor Recalibrated: 10.0 bps full Taker round-trip + dynamic ATR expansion edge)
     spread_bps = (abs(ob.best_ask - ob.best_bid) / ob.mid_price * 10000.0) if ob.mid_price > 0 else 1.5
     friction_bps = 8.0 + spread_bps + 0.5  # 8.0 bps taker RT + spread + slippage
-    atr_bps = (atr20 / cur_price * 10000.0) if cur_price > 0 else 30.0
+    atr_bps = (atr20 / cur_price * 10000.0) if (cur_price > 0 and atr20 > 0) else 30.0
     expected_edge_bps = max(60.0, 2.0 * atr_bps)
     expected_net_edge_bps = expected_edge_bps - friction_bps
 

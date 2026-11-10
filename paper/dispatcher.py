@@ -190,11 +190,16 @@ class PortfolioRiskController:
             return False, f"RISK_REJECT_MAX_CONCURRENT_EXCEEDED ({len(open_positions)}/{MAX_CONCURRENT_POSITIONS})"
 
         # 2. Cross-Desk Asset Mutex (MAX_POSITIONS_PER_SYMBOL = 1 across ALL desks)
+        merged_open: Dict[str, dict] = {}
         try:
             from storage.sqlite_store import sqlite_store
-            all_open = sqlite_store.get_paper_positions(status="OPEN", desk="ALL", execution_mode="ALL", exclude_test=True)
+            db_open = sqlite_store.get_paper_positions(status="OPEN", desk="ALL", execution_mode="ALL", exclude_test=True)
         except Exception:
-            all_open = open_positions
+            db_open = []
+        for idx, p in enumerate(list(db_open) + list(open_positions)):
+            pid = p.get("position_id") or f"__anon_{idx}_{p.get('symbol')}_{p.get('desk')}_{p.get('direction')}"
+            merged_open[pid] = p
+        all_open = list(merged_open.values())
 
         sym_positions = [p for p in all_open if p.get("symbol") == symbol.upper()]
         if len(sym_positions) >= MAX_POSITIONS_PER_SYMBOL:

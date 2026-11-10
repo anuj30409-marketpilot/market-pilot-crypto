@@ -192,6 +192,17 @@ class TestSH3Squeeze(unittest.TestCase):
         self.assertEqual(res["status"], "SHADOW_RECORDED")
         self.assertEqual(res["reason"], "SH3_SHADOW_DISCOVERY_ACTIVE_PER_FM5")
 
+    @patch("strategies.superhuman_evaluator.parity_engine.evaluate_parity")
+    def test_sh3_cold_start_under_25_bars(self, mock_parity):
+        """Cold start (<25 bars) must reject cleanly with REJECT_INSUFFICIENT_DATA instead of UnboundLocalError."""
+        mock_parity.return_value = (True, "PARITY_VERIFIED", {"dislocation_bps": 1.0, "delta_spread_bps": 1.0})
+        deriv, ob = self._create_mock_state(cvd_z=0.5, imb_5=0.1, mid_price=80000.0)
+        tracker = MockTracker(closes=[80000.0, 80005.0, 80010.0])
+
+        cand = evaluate_superhuman_vol_expansion(deriv, ob, tracker=tracker)
+        self.assertEqual(cand.decision, "REJECT")
+        self.assertIn("REJECT_INSUFFICIENT_DATA", cand.rejection_codes)
+
 
 if __name__ == "__main__":
     unittest.main()

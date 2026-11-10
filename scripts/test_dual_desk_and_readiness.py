@@ -172,5 +172,9 @@ async def run_dual_desk_tests():
                 pass
 
 
+async def test_dual_desk_and_readiness():
+    await run_dual_desk_tests()
+
+
 if __name__ == "__main__":
     asyncio.run(run_dual_desk_tests())
