@@ -184,5 +184,93 @@ class TestWatchdogEdgeStructure(unittest.TestCase):
         self.assertIsNone(res["edge_structure"]["stop_overshoot"]["avg_bps"])
 
 
+class TestMLDriftAndMetadata(unittest.TestCase):
+
+    def _make_candle_db(self, path: Path, n_futures: int = 1200, add_spot_after: int = 800, gap_at: int = None, flat: bool = False):
+        import math, sqlite3
+        conn = sqlite3.connect(str(path))
+        conn.execute(
+            "CREATE TABLE crypto_candles_1m (symbol TEXT, market_type TEXT, open_time_ms INTEGER, "
+            "open REAL, high REAL, low REAL, close REAL, volume REAL, "
+            "PRIMARY KEY (symbol, market_type, open_time_ms))"
+        )
+        t0 = 1793000000000
+        rows = []
+        px = 80000.0
+        for i in range(n_futures):
+            ts = t0 + i * 60_000
+            if gap_at is not None and i >= gap_at:
+                ts += 3 * 3600 * 1000  # 3-hour collector outage gap
+            if not flat:
+                px = 80000.0 + 40.0 * math.sin(i * 0.35) + 15.0 * math.cos(i * 0.17)
+            rows.append(("BTCUSDT", "FUTURES", ts, px, px + 5, px - 5, px, 10.0))
+            if add_spot_after is not None and i >= add_spot_after:
+                # Interleaved SPOT with +8 bps basis jump: must be excluded from Futures drift
+                spot_px = px * 0.9992
+                rows.append(("BTCUSDT", "SPOT", ts, spot_px, spot_px + 5, spot_px - 5, spot_px, 8.0))
+        conn.executemany("INSERT INTO crypto_candles_1m VALUES (?,?,?,?,?,?,?,?)", rows)
+        conn.commit()
+        conn.close()
+
+    def test_drift_ignores_interleaved_spot_candles(self):
+        import json, tempfile
+        from unittest.mock import patch
+        import ml.retraining_engine as re_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "candles.db"
+            meta_p = Path(td) / "ml_metadata.json"
+            self._make_candle_db(db_p, n_futures=1200, add_spot_after=700)
+            with patch.object(re_mod, "METADATA_FILE", meta_p):
+                meta_p.write_text(json.dumps({"status": "DRIFT_ALERT", "active_model_id": "m1"}))
+                eng = re_mod.MLRetrainingEngine(db_path=str(db_p))
+                drift = eng.calculate_feature_drift()
+                self.assertIsNotNone(drift["feature_psi_24h"])
+                self.assertLess(drift["feature_psi_24h"], 0.25, f"Spot candles leaked into PSI: {drift}")
+                self.assertNotEqual(drift["drift_status"], "DRIFT_ALERT")
+
+                # run_retraining_cycle clears stale DRIFT_ALERT when PSI normalizes and preserves real model_id
+                updated = eng.run_retraining_cycle()
+                self.assertEqual(updated["status"], "ACTIVE")
+                self.assertEqual(updated["active_model_id"], "m1")
+                self.assertEqual(updated["training_status"], "INSUFFICIENT_DATA")
+                self.assertEqual(updated["dataset_vitals"]["total_bars_evaluated"], 1200)
+
+    def test_drift_handles_gaps_and_flat_tape_without_crashing(self):
+        import tempfile
+        from unittest.mock import patch
+        import ml.retraining_engine as re_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            db_gap = Path(td) / "gap.db"
+            meta_p = Path(td) / "meta.json"
+            self._make_candle_db(db_gap, n_futures=1000, add_spot_after=None, gap_at=850)
+            with patch.object(re_mod, "METADATA_FILE", meta_p):
+                eng = re_mod.MLRetrainingEngine(db_path=str(db_gap))
+                d1 = eng.calculate_feature_drift()
+                self.assertLess(d1["feature_psi_24h"], 0.25)
+
+                db_flat = Path(td) / "flat.db"
+                self._make_candle_db(db_flat, n_futures=700, add_spot_after=None, flat=True)
+                eng2 = re_mod.MLRetrainingEngine(db_path=str(db_flat))
+                d2 = eng2.calculate_feature_drift()
+                self.assertEqual(d2["drift_status"], "NORMAL")
+
+    def test_drift_does_not_fabricate_0082_on_error(self):
+        import sqlite3, tempfile
+        from unittest.mock import patch
+        import ml.retraining_engine as re_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            db_bad = Path(td) / "empty.db"
+            sqlite3.connect(str(db_bad)).close()  # missing crypto_candles_1m table
+            meta_p = Path(td) / "meta.json"
+            with patch.object(re_mod, "METADATA_FILE", meta_p):
+                eng = re_mod.MLRetrainingEngine(db_path=str(db_bad))
+                d = eng.calculate_feature_drift()
+                self.assertEqual(d["drift_status"], "ERROR")
+                self.assertIsNone(d["feature_psi_24h"])
+
+
 if __name__ == "__main__":
     unittest.main()

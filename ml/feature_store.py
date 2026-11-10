@@ -100,6 +100,7 @@ c = conn.cursor()
 candles = c.execute('''
     SELECT open_time_ms, symbol, open, high, low, close, volume, taker_buy_base_volume 
     FROM crypto_candles_1m 
+    WHERE market_type = 'FUTURES'
     ORDER BY open_time_ms DESC LIMIT {limit_bars}
 ''').fetchall()
 derivs = c.execute('''

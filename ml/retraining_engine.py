@@ -56,6 +56,28 @@ class MLRetrainingEngine:
         self.db_path = db_path
         self.metadata = self.get_status()
 
+    def _connect_ro(self) -> sqlite3.Connection:
+        """Opens a read-only SQLite connection with a 60s WAL busy timeout."""
+        abs_path = os.path.abspath(self.db_path).replace("\\", "/")
+        try:
+            conn = sqlite3.connect(f"file:{abs_path}?mode=ro", uri=True, timeout=60.0)
+        except Exception:
+            conn = sqlite3.connect(self.db_path, timeout=60.0)
+        conn.execute("PRAGMA busy_timeout = 60000;")
+        return conn
+
+    @staticmethod
+    def _count_real_closed_trades(c: sqlite3.Cursor) -> int:
+        """Counts genuine closed LIVE_PAPER trades, falling back on minimal schemas."""
+        cols = {r[1] for r in c.execute("PRAGMA table_info(crypto_paper_positions)").fetchall()}
+        if "execution_mode" in cols and "exit_reason" in cols:
+            return c.execute(
+                "SELECT count(*) FROM crypto_paper_positions "
+                "WHERE status IN ('CLOSED', 'LIQUIDATED') AND execution_mode = 'LIVE_PAPER' "
+                "AND (exit_reason IS NULL OR exit_reason NOT IN ('TEST_CLOSE', 'TEST_DISPATCH', 'ADMIN_PURGE'))"
+            ).fetchone()[0]
+        return c.execute("SELECT count(*) FROM crypto_paper_positions WHERE status='CLOSED'").fetchone()[0]
+
     def get_status(self) -> Dict[str, Any]:
         """Returns the current ML model state, validation metrics, and retraining schedule."""
         if METADATA_FILE.exists():
@@ -81,18 +103,20 @@ class MLRetrainingEngine:
 
         if os.path.exists(self.db_path):
             try:
-                conn = sqlite3.connect(self.db_path)
+                conn = self._connect_ro()
                 c = conn.cursor()
                 tables = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
                 if "crypto_candles_1m" in tables:
-                    bars_count = c.execute("SELECT count(*) FROM crypto_candles_1m").fetchone()[0]
+                    bars_count = c.execute(
+                        "SELECT count(*) FROM crypto_candles_1m WHERE market_type='FUTURES'"
+                    ).fetchone()[0]
                 if "crypto_candidate_ledger" in tables:
                     cands_count = c.execute("SELECT count(*) FROM crypto_candidate_ledger").fetchone()[0]
                     reg_rows = c.execute("SELECT DISTINCT regime FROM crypto_candidate_ledger WHERE regime IS NOT NULL").fetchall()
                     if reg_rows:
                         regimes = [r[0] for r in reg_rows]
                 if "crypto_paper_positions" in tables:
-                    trades_count = c.execute("SELECT count(*) FROM crypto_paper_positions WHERE status='CLOSED'").fetchone()[0]
+                    trades_count = self._count_real_closed_trades(c)
                 conn.close()
             except Exception as e:
                 logger.warning("Error reading DB for ML status: %s", e)
@@ -179,48 +203,76 @@ class MLRetrainingEngine:
         return status_payload
 
     def calculate_feature_drift(self) -> Dict[str, Any]:
-        """Calculates empirical Population Stability Index (PSI) between rolling 24h features and baseline."""
-        psi_value = 0.082
-        if os.path.exists(self.db_path):
+        """Calculates empirical Population Stability Index (PSI) on bounded Futures 1m returns (rolling 14d vs 24h)."""
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if not os.path.exists(self.db_path):
+            return {"feature_psi_24h": None, "drift_status": "INSUFFICIENT_DATA", "evaluated_at_utc": now_iso}
+
+        try:
+            import numpy as np
+            conn = self._connect_ro()
             try:
-                import numpy as np
-                conn = sqlite3.connect(self.db_path)
-                c = conn.cursor()
-                rows = c.execute(
-                    "SELECT close FROM crypto_candles_1m WHERE symbol='BTCUSDT' ORDER BY open_time_ms ASC"
+                rows = conn.execute(
+                    "SELECT open_time_ms, close FROM crypto_candles_1m "
+                    "WHERE symbol='BTCUSDT' AND market_type='FUTURES' "
+                    "ORDER BY open_time_ms DESC LIMIT 21600"
                 ).fetchall()
+            finally:
                 conn.close()
-                if len(rows) >= 500:
-                    closes = np.array([float(r[0]) for r in rows if r[0] and r[0] > 0], dtype=float)
-                    rets = np.diff(closes) / closes[:-1] * 10_000.0
-                    split_idx = max(100, len(rets) - min(1440, len(rets) // 3))
-                    baseline = rets[:split_idx]
-                    recent = rets[split_idx:]
-                    if len(baseline) >= 50 and len(recent) >= 50:
-                        quantiles = np.linspace(0, 100, 11)
-                        bins = np.percentile(baseline, quantiles)
-                        bins[0] -= 1e-6
-                        bins[-1] += 1e-6
-                        expected_counts, _ = np.histogram(baseline, bins=bins)
-                        actual_counts, _ = np.histogram(recent, bins=bins)
-                        expected_pct = np.clip(expected_counts / max(1, len(baseline)), 1e-4, 1.0)
-                        actual_pct = np.clip(actual_counts / max(1, len(recent)), 1e-4, 1.0)
-                        psi_raw = float(np.sum((actual_pct - expected_pct) * np.log(actual_pct / expected_pct)))
-                        psi_value = round(max(0.001, min(1.0, psi_raw)), 4)
-            except Exception as e:
-                logger.debug("Empirical PSI fallback triggered: %s", e)
 
-        drift_status = "NORMAL"
-        if psi_value > 0.25:
-            drift_status = "DRIFT_ALERT"
-        elif psi_value >= 0.10:
-            drift_status = "MODERATE_DRIFT"
+            rows = [(int(r[0]), float(r[1])) for r in rows if r[0] is not None and r[1] and float(r[1]) > 0]
+            rows.reverse()
+            if len(rows) < 500:
+                return {"feature_psi_24h": None, "drift_status": "INSUFFICIENT_DATA", "evaluated_at_utc": now_iso}
 
-        return {
-            "feature_psi_24h": psi_value,
-            "drift_status": drift_status,
-            "evaluated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        }
+            ts = np.array([r[0] for r in rows], dtype=np.int64)
+            closes = np.array([r[1] for r in rows], dtype=float)
+            # Only contiguous 1-minute pairs so collector gaps never masquerade as 1m returns
+            contiguous = (ts[1:] - ts[:-1]) == 60_000
+            rets = (np.diff(closes) / closes[:-1] * 10_000.0)[contiguous]
+            if len(rets) < 500:
+                return {"feature_psi_24h": None, "drift_status": "INSUFFICIENT_DATA", "evaluated_at_utc": now_iso}
+
+            recent_len = min(1440, len(rets) // 3)
+            split_idx = len(rets) - recent_len
+            baseline = rets[:split_idx]
+            recent = rets[split_idx:]
+            if len(baseline) < 50 or len(recent) < 50:
+                return {"feature_psi_24h": None, "drift_status": "INSUFFICIENT_DATA", "evaluated_at_utc": now_iso}
+
+            bins = np.unique(np.percentile(baseline, np.linspace(0, 100, 11)))
+            if len(bins) < 3:
+                b_min, b_max = float(baseline.min()), float(baseline.max())
+                if b_max <= b_min:
+                    return {"feature_psi_24h": 0.001, "drift_status": "NORMAL", "evaluated_at_utc": now_iso}
+                bins = np.linspace(b_min, b_max, 11)
+            bins[0] = min(bins[0], float(min(baseline.min(), recent.min()))) - 1e-6
+            bins[-1] = max(bins[-1], float(max(baseline.max(), recent.max()))) + 1e-6
+
+            expected_counts, _ = np.histogram(baseline, bins=bins)
+            actual_counts, _ = np.histogram(recent, bins=bins)
+            expected_pct = np.clip(expected_counts / max(1, len(baseline)), 1e-4, 1.0)
+            actual_pct = np.clip(actual_counts / max(1, len(recent)), 1e-4, 1.0)
+            psi_raw = float(np.sum((actual_pct - expected_pct) * np.log(actual_pct / expected_pct)))
+            psi_value = round(max(0.001, min(1.0, psi_raw)), 4)
+
+            drift_status = "NORMAL"
+            if psi_value > 0.25:
+                drift_status = "DRIFT_ALERT"
+            elif psi_value >= 0.10:
+                drift_status = "MODERATE_DRIFT"
+
+            return {
+                "feature_psi_24h": psi_value,
+                "drift_status": drift_status,
+                "evaluated_at_utc": now_iso,
+            }
+        except Exception as e:
+            logger.warning("Empirical PSI calculation failed: %s", e)
+            prior = getattr(self, "metadata", {}).get("drift_monitor")
+            if isinstance(prior, dict) and prior.get("feature_psi_24h") is not None and prior.get("drift_status"):
+                return prior
+            return {"feature_psi_24h": None, "drift_status": "ERROR", "evaluated_at_utc": now_iso}
 
     def run_retraining_cycle(self) -> Dict[str, Any]:
         """Executes walk-forward meta-model training cycle via MicrostructuralFeatureStore."""
@@ -230,18 +282,20 @@ class MLRetrainingEngine:
         current = self.get_status()
         vitals = current.get("dataset_vitals", {})
 
-        # Refresh dataset counts from database
+        # Refresh dataset counts from database (Futures-only candles, real LIVE_PAPER trades)
         if os.path.exists(self.db_path):
             try:
-                conn = sqlite3.connect(self.db_path)
+                conn = self._connect_ro()
                 c = conn.cursor()
                 tables = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
                 if "crypto_candles_1m" in tables:
-                    vitals["total_bars_evaluated"] = c.execute("SELECT count(*) FROM crypto_candles_1m").fetchone()[0]
+                    vitals["total_bars_evaluated"] = c.execute(
+                        "SELECT count(*) FROM crypto_candles_1m WHERE market_type='FUTURES'"
+                    ).fetchone()[0]
                 if "crypto_candidate_ledger" in tables:
                     vitals["candidate_records"] = c.execute("SELECT count(*) FROM crypto_candidate_ledger").fetchone()[0]
                 if "crypto_paper_positions" in tables:
-                    vitals["real_trades_recorded"] = c.execute("SELECT count(*) FROM crypto_paper_positions WHERE status='CLOSED'").fetchone()[0]
+                    vitals["real_trades_recorded"] = self._count_real_closed_trades(c)
                 conn.close()
             except Exception as e:
                 logger.warning("Error refreshing DB vitals during retraining: %s", e)
@@ -259,6 +313,7 @@ class MLRetrainingEngine:
         })
 
         training_succeeded = False
+        trained_model_id: Optional[str] = None
         if bars_count >= MIN_RETRAIN_BARS:
             try:
                 from ml.feature_store import (
@@ -303,6 +358,7 @@ class MLRetrainingEngine:
                     }
                     vitals["effective_sample_size_neff"] = cv_results["effective_samples_neff"]
                     vitals["positive_meta_label_ratio"] = round(float((labeled_df["meta_label"] > 0).mean()), 3)
+                    trained_model_id = getattr(cv_results.get("model"), "model_id", None)
                     training_succeeded = True
                     logger.info(
                         "Walk-forward retraining cycle completed. OOS ROC-AUC: %.3f, Net Expectancy: +%.2fbps",
@@ -315,14 +371,21 @@ class MLRetrainingEngine:
 
         drift = self.calculate_feature_drift()
 
-        existing_model_id = self.metadata.get("active_model_id", "meta_lgb_crypto_v2")
-        existing_last_trained = self.metadata.get("last_trained_at_utc", now_utc)
+        existing_model_id = current.get("active_model_id")
+        existing_last_trained = current.get("last_trained_at_utc")
+        active_model_id = trained_model_id or existing_model_id
+        if not active_model_id:
+            overall_status = "UNVALIDATED"
+        elif drift["drift_status"] == "DRIFT_ALERT":
+            overall_status = "DRIFT_ALERT"
+        else:
+            overall_status = "ACTIVE"
 
         updated_payload = {
-            "status": "ACTIVE" if drift["drift_status"] != "DRIFT_ALERT" else "DRIFT_ALERT",
+            "status": overall_status,
             "training_status": "SUCCESS" if training_succeeded else ("INSUFFICIENT_DATA" if bars_count < MIN_RETRAIN_BARS else "FAILED"),
             "engine_version": "v2.2-FEATURE-STORE",
-            "active_model_id": f"meta_lgb_crypto_{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d_%H%M')}" if training_succeeded else existing_model_id,
+            "active_model_id": active_model_id,
             "last_trained_at_utc": now_utc if training_succeeded else existing_last_trained,
             "next_retrain_at_utc": get_next_monday_utc(),
             "cadence": "WEEKLY_MONDAY_0000_UTC",
