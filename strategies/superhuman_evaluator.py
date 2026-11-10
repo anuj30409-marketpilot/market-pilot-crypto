@@ -100,6 +100,28 @@ def evaluate_superhuman_macro_regime(deriv: DerivativesState, ob: OrderbookSnaps
     )
     if not rejections:
         shadow_notes = []
+        try:
+            from ml.inference import observe_candidate_ml_shadow
+            ml_note = observe_candidate_ml_shadow(
+                candidate_id=cand_id,
+                strategy_id=SH1_ID,
+                symbol=deriv.symbol,
+                direction=direction,
+                event_timestamp_ms=now_ms,
+                signal_decision=decision,
+                tracker=tracker,
+                cand_data={
+                    "symbol": deriv.symbol,
+                    "direction": direction,
+                    "cvd_z": cvd_z,
+                    "expected_edge_bps": expected_edge_bps,
+                    "funding_rate": getattr(deriv, "funding_rate", 0.0),
+                },
+            )
+            if ml_note:
+                shadow_notes.append(ml_note)
+        except Exception:
+            pass
         if direction == "LONG" and spot_perp_div <= -1.00 and spot_z <= 0.50:
             shadow_notes.append(f"SHADOW_TRAP_100(D={spot_perp_div:+.2f})")
         elif direction == "SHORT" and spot_perp_div >= 1.00 and spot_z >= -0.50:
@@ -543,8 +565,15 @@ def evaluate_superhuman_swing(deriv: DerivativesState, ob: OrderbookSnapshot, tr
     if decision == "ACCEPT":
         # Institutional ML Meta-Model Filter Gating (AFML Ch. 3 / Ch. 7) - STRICT SHADOW_LOG_ONLY MODE
         try:
-            from ml.inference import evaluate_meta_filter, load_active_model
-            passed, proba, reason = evaluate_meta_filter(
+            from ml.inference import observe_candidate_ml_shadow
+            ml_shadow_note = observe_candidate_ml_shadow(
+                candidate_id=cand_id,
+                strategy_id=SH4_ID,
+                symbol=deriv.symbol,
+                direction=direction,
+                event_timestamp_ms=now_ms,
+                signal_decision=decision,
+                tracker=tracker,
                 cand_data={
                     "symbol": deriv.symbol,
                     "direction": direction,
@@ -554,15 +583,7 @@ def evaluate_superhuman_swing(deriv: DerivativesState, ob: OrderbookSnapshot, tr
                     "expected_edge_bps": expected_edge_bps,
                     "funding_rate": getattr(deriv, "funding_rate", 0.0),
                 },
-                tracker=tracker,
             )
-            # Mandatory Invariant: ML operates strictly in non-blocking shadow mode during forward paper validation.
-            # ML must never veto or reject an otherwise valid Quant candidate. Record ML telemetry into shadow notes.
-            active_m = load_active_model()
-            m_id = active_m.model_id if active_m else "none"
-            m_thresh = active_m.threshold if active_m else 0.55
-            pred_outcome = "ACCEPT" if passed else "REJECT"
-            ml_shadow_note = f"ML_SHADOW(prob={proba:.3f},pred={pred_outcome},m={m_id},th={m_thresh:.2f},rec={reason})"
         except Exception as e:
             logger.debug("Meta model filter shadow evaluation bypassed: %s", e)
 

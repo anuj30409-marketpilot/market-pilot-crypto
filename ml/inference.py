@@ -1,16 +1,25 @@
 """Production ML Inference Interface for Meta-Labeling.
 
-Provides fast, thread-safe, low-latency evaluation of incoming candidate signals
-against the active persisted MetaLabelModel artifact (AFML Ch. 3 / Ch. 7).
+Provides fast, thread-safe, non-blocking evaluation of incoming candidate signals
+against the active persisted MetaLabelModel artifact using the shared causal
+completed-bar feature contract (ml.feature_contract).
 """
 import os
 import json
 import logging
 from pathlib import Path
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple, List
 
 import numpy as np
+import pandas as pd
 
+from core.clock import now_utc_ms
+from ml.feature_contract import (
+    FEATURE_SCHEMA_VERSION,
+    FEATURE_COLS_V2,
+    compute_inference_feature_vector,
+    direction_to_sign,
+)
 from ml.feature_store import MetaLabelModel
 
 logger = logging.getLogger("crypto_ml_inference")
@@ -19,83 +28,234 @@ ACTIVE_MODEL_PATH = Path(__file__).resolve().parent.parent / "data" / "models" /
 
 _CACHED_MODEL: Optional[MetaLabelModel] = None
 _CACHED_MODEL_MTIME: float = 0.0
+_INCOMPATIBLE_WARNED_ID: Optional[str] = None
 
 
-def load_active_model(force_reload: bool = False, model_path: Optional[Path] = None) -> Optional[MetaLabelModel]:
-    """Loads and caches the active MetaLabelModel from disk, reloading automatically if the file updates."""
-    global _CACHED_MODEL, _CACHED_MODEL_MTIME
+def is_model_schema_compatible(model: MetaLabelModel) -> bool:
+    """Validates feature schema version and parameter dimensions strictly before inference."""
+    if getattr(model, "feature_schema_version", None) != FEATURE_SCHEMA_VERSION:
+        return False
+    if list(getattr(model, "feature_cols", [])) != FEATURE_COLS_V2:
+        return False
+    n_f = len(model.feature_cols)
+    return (
+        len(model.weights) == n_f + 1
+        and len(model.means) == n_f
+        and len(model.stds) == n_f
+    )
 
-    path = model_path or ACTIVE_MODEL_PATH
+
+def load_active_model(
+    force_reload: bool = False,
+    model_path: Optional[Path] = None,
+    require_schema_match: bool = True,
+) -> Optional[MetaLabelModel]:
+    """Loads and caches active MetaLabelModel, rejecting incompatible schema versions."""
+    global _CACHED_MODEL, _CACHED_MODEL_MTIME, _INCOMPATIBLE_WARNED_ID
+
+    path = Path(model_path) if model_path else ACTIVE_MODEL_PATH
     if not path.exists():
         return None
 
     try:
         mtime = os.path.getmtime(path)
-        if force_reload or _CACHED_MODEL is None or mtime > _CACHED_MODEL_MTIME:
-            _CACHED_MODEL = MetaLabelModel.load(path)
-            _CACHED_MODEL_MTIME = mtime
-            logger.info("Loaded active ML meta-model: %s (features=%d)", _CACHED_MODEL.model_id, len(_CACHED_MODEL.feature_cols))
+        if force_reload or _CACHED_MODEL is None or mtime > _CACHED_MODEL_MTIME or model_path is not None:
+            loaded = MetaLabelModel.load(path)
+            if require_schema_match and not is_model_schema_compatible(loaded):
+                if _INCOMPATIBLE_WARNED_ID != loaded.model_id:
+                    logger.warning(
+                        "Refusing to load incompatible ML model %s (schema=%s, expected=%s). Running in safe bypass.",
+                        loaded.model_id,
+                        getattr(loaded, "feature_schema_version", "UNKNOWN"),
+                        FEATURE_SCHEMA_VERSION,
+                    )
+                    _INCOMPATIBLE_WARNED_ID = loaded.model_id
+                if model_path is None:
+                    _CACHED_MODEL = None
+                    _CACHED_MODEL_MTIME = mtime
+                return None
+            if model_path is None:
+                _CACHED_MODEL = loaded
+                _CACHED_MODEL_MTIME = mtime
+            return loaded
         return _CACHED_MODEL
     except Exception as e:
         logger.warning("Failed to load active model from %s: %s", path, e)
         return None
 
 
-def extract_inference_features(cand_data: Dict[str, Any], tracker: Any = None) -> Dict[str, float]:
-    """Constructs real-time feature vector aligned with MetaLabelModel feature schema."""
+def _tracker_to_dataframes(tracker: Any) -> Tuple[Optional[pd.DataFrame], Optional[pd.DataFrame]]:
+    """Extracts completed/in-memory candle and derivatives frames from SymbolDerivativesTracker."""
+    if tracker is None:
+        return None, None
+    open_times = list(getattr(tracker, "recent_open_times", []) or [])
+    closes = list(getattr(tracker, "recent_closes", []) or [])
+    highs = list(getattr(tracker, "recent_highs", []) or [])
+    lows = list(getattr(tracker, "recent_lows", []) or [])
+    volumes = list(getattr(tracker, "recent_volumes", []) or [])
+    taker_buys = list(getattr(tracker, "recent_taker_buy_volumes", []) or [])
+
+    n = min(len(open_times), len(closes), len(highs), len(lows), len(volumes))
+    if n == 0:
+        return None, None
+
+    # Align lengths from the right (most recent bars)
+    open_times = open_times[-n:]
+    closes = closes[-n:]
+    highs = highs[-n:]
+    lows = lows[-n:]
+    volumes = volumes[-n:]
+    if len(taker_buys) >= n:
+        tb_aligned = taker_buys[-n:]
+    else:
+        tb_aligned = [float("nan")] * (n - len(taker_buys)) + taker_buys
+
+    candles_df = pd.DataFrame({
+        "timestamp_ms": open_times,
+        "open": closes,
+        "high": highs,
+        "low": lows,
+        "close": closes,
+        "volume": volumes,
+        "taker_buy_base_volume": tb_aligned,
+    })
+
+    d_times = list(getattr(tracker, "recent_deriv_times", []) or [])
+    d_basis = list(getattr(tracker, "recent_deriv_basis_bps", []) or [])
+    d_fund = list(getattr(tracker, "recent_deriv_funding_rates", []) or [])
+    dn = min(len(d_times), len(d_basis), len(d_fund))
+    deriv_df = None
+    if dn > 0:
+        deriv_df = pd.DataFrame({
+            "timestamp_ms": d_times[-dn:],
+            "basis_bps": d_basis[-dn:],
+            "funding_rate": d_fund[-dn:],
+        })
+
+    return candles_df, deriv_df
+
+
+def extract_inference_features_with_quality(
+    cand_data: Dict[str, Any],
+    tracker: Any = None,
+    eval_ts_ms: Optional[int] = None,
+) -> Tuple[Dict[str, float], List[str], str]:
+    """Extracts causal completed-bar features + explicit missing-data quality report."""
+    direction = cand_data.get("direction")
+    ts_eval = eval_ts_ms if eval_ts_ms is not None else cand_data.get("timestamp_ms")
+
+    candles_df, deriv_df = _tracker_to_dataframes(tracker)
+    if candles_df is not None:
+        return compute_inference_feature_vector(
+            candles_completed_df=candles_df,
+            deriv_df=deriv_df,
+            direction=direction,
+            eval_ts_ms=ts_eval if ts_eval is not None else now_utc_ms(),
+        )
+
+    # Fallback when called directly in unit tests without a tracker: preserve explicit missingness
     features: Dict[str, float] = {}
+    missing: List[str] = []
+    for col in FEATURE_COLS_V2:
+        if col == "direction_sign":
+            val = direction_to_sign(direction) if direction else cand_data.get("direction_sign")
+        else:
+            val = cand_data.get(col)
+        if val is None or not np.isfinite(float(val)):
+            missing.append(col)
+            features[col] = float("nan")
+        else:
+            features[col] = float(val)
 
-    # Extract price returns and historical stats from tracker if available
-    closes = getattr(tracker, "recent_closes", []) if tracker else []
-    highs = getattr(tracker, "recent_highs", []) if tracker else []
-    lows = getattr(tracker, "recent_lows", []) if tracker else []
-    volumes = getattr(tracker, "recent_volumes", []) if tracker else []
+    quality = "COMPLETE" if not missing else ("DEGRADED" if len(missing) <= 3 else "INVALID")
+    return features, missing, quality
 
-    if len(closes) >= 2:
-        features["ret_1m_bps"] = float((closes[-1] - closes[-2]) / closes[-2] * 10_000.0)
-    else:
-        features["ret_1m_bps"] = float(cand_data.get("ret_1m_bps", 0.0))
 
-    if len(closes) >= 6:
-        features["ret_5m_bps"] = float((closes[-1] - closes[-6]) / closes[-6] * 10_000.0)
-    else:
-        features["ret_5m_bps"] = float(cand_data.get("ret_5m_bps", 0.0))
-
-    if len(closes) >= 16:
-        features["ret_15m_bps"] = float((closes[-1] - closes[-16]) / closes[-16] * 10_000.0)
-        ret_1m_series = [float((closes[i] - closes[i - 1]) / closes[i - 1] * 10_000.0) for i in range(len(closes) - 15, len(closes))]
-        features["vol_15m_bps"] = float(np.std(ret_1m_series))
-    else:
-        features["ret_15m_bps"] = float(cand_data.get("ret_15m_bps", 0.0))
-        features["vol_15m_bps"] = float(cand_data.get("vol_15m_bps", 0.0))
-
-    if len(closes) >= 61:
-        ret_60m_series = [float((closes[i] - closes[i - 1]) / closes[i - 1] * 10_000.0) for i in range(len(closes) - 60, len(closes))]
-        features["vol_60m_bps"] = float(np.std(ret_60m_series))
-    else:
-        features["vol_60m_bps"] = float(cand_data.get("vol_60m_bps", features["vol_15m_bps"]))
-
-    if len(highs) >= 1 and len(lows) >= 1 and lows[-1] > 0:
-        hl_ratio = np.log(highs[-1] / lows[-1])
-        features["parkinson_vol_bps"] = float((hl_ratio**2 / (4 * np.log(2))) ** 0.5 * 10_000.0)
-    else:
-        features["parkinson_vol_bps"] = float(cand_data.get("parkinson_vol_bps", 0.0))
-
-    if len(volumes) >= 60:
-        vol_window = volumes[-60:]
-        v_mean = np.mean(vol_window)
-        v_std = np.std(vol_window) or 1.0
-        features["volume_zscore"] = float((volumes[-1] - v_mean) / v_std)
-    else:
-        features["volume_zscore"] = float(cand_data.get("volume_zscore", 0.0))
-
-    features["taker_buy_ratio"] = float(cand_data.get("taker_buy_ratio", 0.5))
-    features["cvd_acceleration_1m"] = float(cand_data.get("cvd_acceleration_1m", cand_data.get("cvd_z", 0.0)))
-    features["absorption_ratio"] = float(cand_data.get("absorption_ratio", 0.0))
-    features["basis_velocity_1m"] = float(cand_data.get("basis_velocity_1m", 0.0))
-    features["funding_zscore"] = float(cand_data.get("funding_zscore", 0.0))
-
+def extract_inference_features(cand_data: Dict[str, Any], tracker: Any = None) -> Dict[str, float]:
+    """Constructs real-time causal feature vector aligned with FEATURE_COLS_V2."""
+    features, _, _ = extract_inference_features_with_quality(cand_data, tracker=tracker)
     return features
+
+
+def evaluate_meta_shadow_detail(
+    cand_data: Dict[str, Any],
+    tracker: Any = None,
+    model_path: Optional[Path] = None,
+    eval_ts_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Runs non-blocking shadow ML evaluation and returns structured prediction + quality status."""
+    features, missing, quality = extract_inference_features_with_quality(
+        cand_data, tracker=tracker, eval_ts_ms=eval_ts_ms
+    )
+    model = load_active_model(model_path=model_path)
+    if model is None:
+        return {
+            "passed": True,
+            "prob": None,
+            "reason": "PASS_META_MODEL_NO_COMPATIBLE_MODEL_BYPASS",
+            "model_id": None,
+            "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "threshold": None,
+            "ml_recommendation": "BYPASS",
+            "feature_quality_status": quality if quality != "COMPLETE" else "NO_MODEL",
+            "missing_features": missing,
+        }
+
+    if quality == "INVALID":
+        return {
+            "passed": True,
+            "prob": None,
+            "reason": "PASS_META_MODEL_INVALID_FEATURES_BYPASS",
+            "model_id": model.model_id,
+            "feature_schema_version": model.feature_schema_version,
+            "threshold": model.threshold,
+            "ml_recommendation": "BYPASS",
+            "feature_quality_status": "INVALID",
+            "missing_features": missing,
+        }
+
+    try:
+        if quality != "COMPLETE":
+            return {
+                "passed": True,
+                "prob": None,
+                "reason": f"PASS_META_MODEL_DEGRADED_FEATURES ({','.join(missing[:3])})",
+                "model_id": model.model_id,
+                "feature_schema_version": model.feature_schema_version,
+                "threshold": model.threshold,
+                "ml_recommendation": "BYPASS",
+                "feature_quality_status": "DEGRADED",
+                "missing_features": missing,
+            }
+
+        probs = model.predict_proba(features)
+        prob = float(probs[0]) if len(probs) > 0 else 0.50
+        passed = prob >= model.threshold
+        rec_code = "PASS_META_MODEL" if passed else f"REJECT_META_MODEL_EDGE_LT_{int(model.threshold * 100)}PCT"
+        return {
+            "passed": passed,
+            "prob": prob,
+            "reason": rec_code,
+            "model_id": model.model_id,
+            "feature_schema_version": model.feature_schema_version,
+            "threshold": model.threshold,
+            "ml_recommendation": "ACCEPT" if passed else "REJECT",
+            "feature_quality_status": quality,
+            "missing_features": [],
+        }
+    except Exception as e:
+        logger.warning("Error evaluating meta model filter: %s", e)
+        return {
+            "passed": True,
+            "prob": None,
+            "reason": f"PASS_META_MODEL_ERROR_BYPASS:{e}",
+            "model_id": getattr(model, "model_id", None),
+            "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "threshold": getattr(model, "threshold", None),
+            "ml_recommendation": "BYPASS",
+            "feature_quality_status": "INVALID",
+            "missing_features": missing,
+        }
 
 
 def evaluate_meta_filter(
@@ -103,24 +263,81 @@ def evaluate_meta_filter(
     tracker: Any = None,
     model_path: Optional[Path] = None,
 ) -> Tuple[bool, float, str]:
-    """Evaluates candidate opportunity through the active ML meta-labeling model.
+    """Evaluates candidate opportunity through active ML meta-labeling model (3-tuple wrapper)."""
+    detail = evaluate_meta_shadow_detail(cand_data, tracker=tracker, model_path=model_path)
+    prob = detail["prob"] if detail["prob"] is not None else 0.50
+    return bool(detail["passed"]), float(prob), str(detail["reason"])
 
-    Returns:
-        (passed: bool, predicted_probability: float, reason_code: str)
-    """
-    model = load_active_model(model_path=model_path)
-    if model is None:
-        return True, 0.50, "PASS_META_MODEL_UNVALIDATED_BYPASS"
 
+def observe_candidate_ml_shadow(
+    candidate_id: str,
+    strategy_id: str,
+    symbol: str,
+    direction: Optional[str],
+    event_timestamp_ms: int,
+    signal_decision: str,
+    tracker: Any = None,
+    cand_data: Optional[Dict[str, Any]] = None,
+    persist: bool = True,
+) -> Optional[str]:
+    """Records a strictly non-blocking ML shadow prediction into crypto_ml_predictions and returns a telemetry tag."""
     try:
-        feat_dict = extract_inference_features(cand_data, tracker=tracker)
-        probs = model.predict_proba(feat_dict)
-        prob = float(probs[0]) if len(probs) > 0 else 0.50
+        payload = dict(cand_data or {})
+        payload.setdefault("symbol", symbol)
+        payload.setdefault("direction", direction)
+        payload.setdefault("timestamp_ms", event_timestamp_ms)
 
-        if prob >= model.threshold:
-            return True, prob, "PASS_META_MODEL"
+        passed, proba, reason = evaluate_meta_filter(cand_data=payload, tracker=tracker)
+        _, missing, quality = extract_inference_features_with_quality(
+            payload, tracker=tracker, eval_ts_ms=event_timestamp_ms
+        )
+        active_m = load_active_model()
+        m_id = active_m.model_id if active_m else None
+        m_thresh = active_m.threshold if active_m else 0.55
+        f_ver = active_m.feature_schema_version if active_m else FEATURE_SCHEMA_VERSION
+
+        is_bypass = "BYPASS" in reason or "DEGRADED_FEATURES" in reason
+        if is_bypass:
+            ml_rec = "BYPASS"
+            stored_prob = None
+            if active_m is None and quality == "COMPLETE":
+                eff_quality = "NO_MODEL"
+            else:
+                eff_quality = quality
         else:
-            return False, prob, f"REJECT_META_MODEL_EDGE_LT_{int(model.threshold * 100)}PCT"
+            ml_rec = "ACCEPT" if passed else "REJECT"
+            stored_prob = float(proba)
+            eff_quality = quality
+
+        if persist:
+            from storage.sqlite_store import sqlite_store
+            sqlite_store.upsert_ml_prediction({
+                "candidate_id": candidate_id,
+                "strategy_id": strategy_id,
+                "symbol": symbol.upper(),
+                "direction": direction,
+                "event_timestamp_ms": int(event_timestamp_ms),
+                "model_id": m_id,
+                "feature_schema_version": f_ver,
+                "prediction_probability": stored_prob,
+                "threshold": float(m_thresh) if active_m else None,
+                "ml_recommendation": ml_rec,
+                "feature_quality_status": eff_quality,
+                "missing_features_json": json.dumps(missing),
+                "signal_decision": signal_decision,
+                "dispatch_outcome": "PENDING" if signal_decision == "ACCEPT" else "NOT_DISPATCHED",
+                "dispatch_reason": None,
+                "position_id": None,
+                "trade_outcome_pnl": None,
+                "trade_exit_reason": None,
+                "created_at_ms": now_utc_ms(),
+            })
+
+        prob_str = f"{proba:.3f}" if not is_bypass else "NA"
+        return (
+            f"ML_SHADOW(prob={prob_str},pred={ml_rec},m={m_id or 'none'},"
+            f"th={m_thresh:.2f},fv={f_ver},q={eff_quality},rec={reason})"
+        )
     except Exception as e:
-        logger.warning("Error evaluating meta model filter: %s", e)
-        return True, 0.50, f"PASS_META_MODEL_ERROR_BYPASS:{e}"
+        logger.debug("Non-blocking ML shadow observation skipped for %s: %s", candidate_id, e)
+        return None

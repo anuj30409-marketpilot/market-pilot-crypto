@@ -366,6 +366,22 @@ def trigger_ml_retraining():
     return {"status": "SUCCESS", "result": result}
 
 
+@app.get("/ml/history")
+def get_ml_model_history(limit: int = Query(50, ge=1, le=200)):
+    """Returns append-only champion/challenger model retraining history."""
+    return {"history": sqlite_store.get_ml_model_history(limit=limit)}
+
+
+@app.get("/ml/predictions")
+def get_ml_shadow_predictions(
+    model_id: Optional[str] = Query(None),
+    strategy_id: Optional[str] = Query(None),
+    limit: int = Query(200, ge=1, le=1000),
+):
+    """Returns structured non-blocking ML shadow predictions and trade outcome attribution."""
+    return {"predictions": sqlite_store.get_ml_predictions(model_id=model_id, strategy_id=strategy_id, limit=limit)}
+
+
 # ── Copilot Governance & Policy Endpoints ──────────────────────────────────
 
 class CopilotModeRequest(BaseModel):

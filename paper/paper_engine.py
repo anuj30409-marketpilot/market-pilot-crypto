@@ -310,7 +310,7 @@ class PaperEngine:
             self._positions[pos.position_id] = pos
             sqlite_store.upsert_paper_position(pos.to_dict())
             if candidate_id:
-                sqlite_store.update_candidate_paper_execution(candidate_id, entry_price=fill.avg_price)
+                sqlite_store.update_candidate_paper_execution(candidate_id, entry_price=fill.avg_price, position_id=pos.position_id)
 
         logger.info(
             f"[PAPER OPEN] {symbol} {direction} ${notional_usdt} "
@@ -377,7 +377,7 @@ class PaperEngine:
             self._positions[pos.position_id] = pos
             sqlite_store.upsert_paper_position(pos.to_dict())
             if candidate_id:
-                sqlite_store.update_candidate_paper_execution(candidate_id, entry_price=entry_price)
+                sqlite_store.update_candidate_paper_execution(candidate_id, entry_price=entry_price, position_id=pos.position_id)
         logger.info(
             f"[LIVE HYDRATE] {pos.symbol} {pos.direction} notional=${pos.notional_usdt:.2f} "
             f"entry={pos.entry_price:.2f} SL={pos.stop_loss_price} TP={pos.take_profit_price} desk={pos.desk} mode={pos.execution_mode}"
@@ -450,7 +450,8 @@ class PaperEngine:
                 sqlite_store.update_candidate_paper_execution(
                     candidate_id=pos.candidate_id,
                     exit_price=exit_price,
-                    pnl=realised_pnl
+                    pnl=realised_pnl,
+                    exit_reason=reason,
                 )
 
         logger.info(
@@ -588,6 +589,13 @@ class PaperEngine:
                             pos.exit_reason = "LIQUIDATION"
                             pos.closed_at_ms = now_utc_ms()
                             sqlite_store.upsert_paper_position(pos.to_dict())
+                            if pos.candidate_id:
+                                sqlite_store.update_candidate_paper_execution(
+                                    candidate_id=pos.candidate_id,
+                                    exit_price=pos.exit_price,
+                                    pnl=pos.realised_pnl,
+                                    exit_reason="LIQUIDATION",
+                                )
                             logger.warning(f"[PAPER LIQUIDATED] {pos.symbol} {pos.direction} position_id={pos.position_id}")
 
     async def run_funding_charger(self):
@@ -933,7 +941,8 @@ class PaperEngine:
                 sqlite_store.update_candidate_paper_execution(
                     candidate_id=pos.candidate_id,
                     exit_price=exit_price,
-                    pnl=pos.realised_pnl
+                    pnl=pos.realised_pnl,
+                    exit_reason=reason,
                 )
             logger.info(f"[PAPER {reason}] {pos.symbol} {pos.direction} exit={exit_price:.2f} pnl=${pos.realised_pnl:.4f}")
 
@@ -993,6 +1002,7 @@ class PaperEngine:
                         candidate_id=pos.candidate_id,
                         exit_price=exit_price,
                         pnl=pos.realised_pnl,
+                        exit_reason=reason,
                     )
             logger.info(
                 "[LIVE EXIT CONFIRMED] %s %s exit=%.2f qty=%.4f pnl=$%.4f",

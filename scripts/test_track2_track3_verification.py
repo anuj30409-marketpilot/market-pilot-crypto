@@ -184,8 +184,8 @@ class TestTrack3MLDataPipeline(unittest.TestCase):
             "taker_buy_base_volume": [5.0, 10.0, 8.0, 15.0, 12.0],
         })
         feat_df = store._extract_single_symbol_features(candles)
-        # First row cannot contain future values; NaN in lag diffs should be 0.0 or nan, never future values
-        self.assertEqual(feat_df.loc[0, "ret_1m_bps"], 0.0)
+        # First row has no prior bar; missing return must stay NaN (not silently replaced with synthetic 0.0)
+        self.assertTrue(pd.isna(feat_df.loc[0, "ret_1m_bps"]))
 
     def test_07_event_time_purged_kfold(self):
         """Verifies PurgedKFold event-time millisecond purging and embargoing."""

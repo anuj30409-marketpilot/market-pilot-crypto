@@ -360,8 +360,32 @@ def evaluate_swing_momentum(
             f"ADX_15m={adx_val:.1f}, ATR_15m={atr_15m_bps:.1f}bps, CVD_z={cvd_z:+.2f}, "
             f"net_edge={expected_net_edge_bps:.1f} bps"
         )
-        # Shadow telemetry for tighter +/- 1.00 threshold & 5m impulse (Amendment 3)
+        # Shadow telemetry for tighter +/- 1.00 threshold, 5m impulse & non-blocking ML shadow observation
         shadow_notes = []
+        try:
+            from ml.inference import observe_candidate_ml_shadow
+            ml_note = observe_candidate_ml_shadow(
+                candidate_id=candidate_id,
+                strategy_id=STRATEGY_ID,
+                symbol=deriv.symbol,
+                direction=direction,
+                event_timestamp_ms=now_ms,
+                signal_decision=decision,
+                tracker=tracker,
+                cand_data={
+                    "symbol": deriv.symbol,
+                    "direction": direction,
+                    "cvd_z": cvd_z,
+                    "adx": adx_val,
+                    "atr_15m_bps": atr_15m_bps,
+                    "expected_edge_bps": expected_edge_bps,
+                    "funding_rate": getattr(deriv, "funding_rate", 0.0),
+                },
+            )
+            if ml_note:
+                shadow_notes.append(ml_note)
+        except Exception:
+            pass
         if direction == "LONG" and spot_perp_div <= -1.00 and spot_z <= 0.50:
             shadow_notes.append(f"SHADOW_TRAP_100(D={spot_perp_div:+.2f})")
         elif direction == "SHORT" and spot_perp_div >= 1.00 and spot_z >= -0.50:

@@ -26,10 +26,24 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from ml.feature_contract import (
+    FEATURE_SCHEMA_VERSION,
+    FEATURE_COLS_V2,
+    CANDLE_STEP_MS,
+    compute_causal_features_df,
+    compute_roc_auc_fast,
+    direction_to_sign,
+)
+
 logger = logging.getLogger("crypto_feature_store")
 
 ROUNDTRIP_MAKER_TAKER_FRICTION_BPS = 6.0  # 2.0 bps Maker entry + 4.0 bps Taker exit
 DEFAULT_EMBARGO_BARS = 480  # 8 hours = 480 1-minute bars
+DEFAULT_LOOKBACK_DAYS = 30
+DEFAULT_MAX_CANDLE_ROWS = 90_000
+DEFAULT_MAX_DERIV_ROWS = 90_000
+DEFAULT_MAX_CANDLE_ROWS_PER_SYMBOL = 45_000
+DEFAULT_MAX_CANDIDATE_ROWS = 15_000
 DEFAULT_VM2_IP = "129.154.244.236"
 DEFAULT_REMOTE_DB = "/home/ubuntu/market-pilot-crypto/data/crypto_research.db"
 
@@ -40,52 +54,230 @@ class MicrostructuralFeatureStore:
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = db_path
 
-    def load_raw_data(self, min_bars: int = 200, market_type: str = "FUTURES") -> Tuple[pd.DataFrame, pd.DataFrame]:
-        """Loads 1m candles and derivatives states from SQLite in read-only mode."""
+    def _connect_ro(self) -> sqlite3.Connection:
+        abs_path = os.path.abspath(self.db_path).replace("\\", "/")
+        try:
+            conn = sqlite3.connect(f"file:{abs_path}?mode=ro", uri=True, timeout=60.0)
+        except Exception:
+            conn = sqlite3.connect(self.db_path, timeout=60.0)
+        conn.execute("PRAGMA busy_timeout = 60000;")
+        return conn
+
+    def load_symbol_data(
+        self,
+        symbol: str,
+        market_type: str = "FUTURES",
+        lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+        max_rows: int = DEFAULT_MAX_CANDLE_ROWS_PER_SYMBOL,
+    ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Memory-bounded per-symbol loader selecting only columns required by the causal contract."""
         if not self.db_path or not os.path.exists(self.db_path):
             raise FileNotFoundError(f"Database not found at {self.db_path}")
 
-        # Amendment 2: Read-Only WAL Concurrency Guard (zero lock on active trade writers)
-        abs_path = os.path.abspath(self.db_path).replace("\\", "/")
-        db_uri = f"file:{abs_path}?mode=ro"
+        cutoff_ms = int((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=lookback_days)).timestamp() * 1000)
+        sym_u = symbol.upper()
+        conn = self._connect_ro()
         try:
-            conn = sqlite3.connect(db_uri, uri=True, timeout=60.0)
-        except Exception:
-            conn = sqlite3.connect(self.db_path, timeout=60.0)
-
-        try:
-            conn.execute("PRAGMA busy_timeout = 60000;")
             candles_df = pd.read_sql_query(
                 """
-                SELECT 
-                    open_time_ms AS timestamp_ms,
-                    symbol, market_type, open, high, low, close, volume, 
-                    taker_buy_base_volume, taker_buy_quote_volume
-                FROM crypto_candles_1m 
-                WHERE market_type = ?
-                ORDER BY open_time_ms ASC
+                SELECT open_time_ms AS timestamp_ms, high, low, close, volume, taker_buy_base_volume
+                FROM crypto_candles_1m
+                WHERE symbol = ? AND market_type = ? AND open_time_ms >= ?
+                ORDER BY open_time_ms DESC
+                LIMIT ?
                 """,
                 conn,
-                params=(market_type.upper(),)
+                params=(sym_u, market_type.upper(), cutoff_ms, int(max_rows)),
             )
+            if candles_df.empty and lookback_days > 0:
+                candles_df = pd.read_sql_query(
+                    """
+                    SELECT open_time_ms AS timestamp_ms, high, low, close, volume, taker_buy_base_volume
+                    FROM crypto_candles_1m
+                    WHERE symbol = ? AND market_type = ?
+                    ORDER BY open_time_ms DESC
+                    LIMIT ?
+                    """,
+                    conn,
+                    params=(sym_u, market_type.upper(), int(max_rows)),
+                )
+            if not candles_df.empty:
+                candles_df["symbol"] = sym_u
+                candles_df = candles_df.iloc[::-1].reset_index(drop=True)
+
             try:
+                deriv_cutoff = int(candles_df["timestamp_ms"].min()) - 86_400_000 if not candles_df.empty else cutoff_ms
                 deriv_df = pd.read_sql_query(
                     """
-                    SELECT 
-                        state_time_ms AS timestamp_ms,
-                        symbol, mark_price, index_price, basis_bps,
-                        funding_rate, funding_zscore_7d, cvd_1m, taker_buy_ratio_1m
-                    FROM crypto_derivatives_state 
-                    ORDER BY state_time_ms ASC
+                    SELECT state_time_ms AS timestamp_ms, basis_bps, funding_rate
+                    FROM crypto_derivatives_state
+                    WHERE symbol = ? AND state_time_ms >= ?
+                    ORDER BY state_time_ms DESC
+                    LIMIT ?
                     """,
-                    conn
+                    conn,
+                    params=(sym_u, deriv_cutoff, int(max_rows)),
                 )
+                if not deriv_df.empty:
+                    deriv_df["symbol"] = sym_u
+                    deriv_df = deriv_df.iloc[::-1].reset_index(drop=True)
             except Exception:
                 deriv_df = pd.DataFrame()
         finally:
             conn.close()
 
         return candles_df, deriv_df
+
+    def load_raw_data(
+        self,
+        min_bars: int = 200,
+        market_type: str = "FUTURES",
+        lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+        max_candle_rows: int = DEFAULT_MAX_CANDLE_ROWS,
+        max_deriv_rows: int = DEFAULT_MAX_DERIV_ROWS,
+    ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Loads bounded 1m candles and derivatives states from SQLite in read-only mode."""
+        if not self.db_path or not os.path.exists(self.db_path):
+            raise FileNotFoundError(f"Database not found at {self.db_path}")
+
+        cutoff_ms = int((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=lookback_days)).timestamp() * 1000)
+        conn = self._connect_ro()
+        try:
+            candles_df = pd.read_sql_query(
+                """
+                SELECT
+                    open_time_ms AS timestamp_ms,
+                    symbol, market_type, open, high, low, close, volume,
+                    taker_buy_base_volume, taker_buy_quote_volume
+                FROM crypto_candles_1m
+                WHERE market_type = ? AND open_time_ms >= ?
+                ORDER BY open_time_ms DESC
+                LIMIT ?
+                """,
+                conn,
+                params=(market_type.upper(), cutoff_ms, int(max_candle_rows)),
+            )
+            if candles_df.empty and lookback_days > 0:
+                # Fallback for offline historical test DBs whose synthetic/recorded timestamps predate local wall clock
+                candles_df = pd.read_sql_query(
+                    """
+                    SELECT
+                        open_time_ms AS timestamp_ms,
+                        symbol, market_type, open, high, low, close, volume,
+                        taker_buy_base_volume, taker_buy_quote_volume
+                    FROM crypto_candles_1m
+                    WHERE market_type = ?
+                    ORDER BY open_time_ms DESC
+                    LIMIT ?
+                    """,
+                    conn,
+                    params=(market_type.upper(), int(max_candle_rows)),
+                )
+            if not candles_df.empty:
+                candles_df = candles_df.iloc[::-1].reset_index(drop=True)
+
+            try:
+                deriv_cutoff = int(candles_df["timestamp_ms"].min()) - 86_400_000 if not candles_df.empty else cutoff_ms
+                deriv_df = pd.read_sql_query(
+                    """
+                    SELECT
+                        state_time_ms AS timestamp_ms,
+                        symbol, mark_price, index_price, basis_bps,
+                        funding_rate, funding_zscore_7d, cvd_1m, taker_buy_ratio_1m
+                    FROM crypto_derivatives_state
+                    WHERE state_time_ms >= ?
+                    ORDER BY state_time_ms DESC
+                    LIMIT ?
+                    """,
+                    conn,
+                    params=(deriv_cutoff, int(max_deriv_rows)),
+                )
+                if not deriv_df.empty:
+                    deriv_df = deriv_df.iloc[::-1].reset_index(drop=True)
+            except Exception:
+                deriv_df = pd.DataFrame()
+        finally:
+            conn.close()
+
+        return candles_df, deriv_df
+
+    def load_eligible_candidates(
+        self,
+        lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+        max_rows: int = DEFAULT_MAX_CANDIDATE_ROWS,
+        min_timestamp_ms: Optional[int] = None,
+    ) -> pd.DataFrame:
+        """Loads bounded eligible S4/SH1/SH4 signal-accepted candidate events (plus execution outcomes if present)."""
+        if not self.db_path or not os.path.exists(self.db_path):
+            raise FileNotFoundError(f"Database not found at {self.db_path}")
+
+        cutoff_ms = min_timestamp_ms if min_timestamp_ms is not None else int(
+            (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=lookback_days)).timestamp() * 1000
+        )
+        eligible_strats = (
+            "STRAT_SWING_MOMENTUM_V1",
+            "STRAT_SUPERHUMAN_MACRO_REGIME_V1",
+            "STRAT_SUPERHUMAN_SWING_V1",
+        )
+        conn = self._connect_ro()
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(crypto_candidate_ledger)").fetchall()}
+            sig_expr = "COALESCE(c.signal_decision, c.decision)" if "signal_decision" in cols else "c.decision"
+            disp_expr = "c.dispatch_status" if "dispatch_status" in cols else "NULL"
+
+            has_pos = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='crypto_paper_positions'"
+            ).fetchone() is not None
+
+            if has_pos:
+                query = f"""
+                    SELECT
+                        c.candidate_id, c.timestamp_ms, c.symbol, c.origin, c.strategy_id,
+                        {sig_expr} AS signal_decision, c.decision, c.decision_reason,
+                        {disp_expr} AS dispatch_status, c.regime,
+                        c.expected_edge_bps, c.estimated_cost_bps, c.expected_net_edge_bps,
+                        c.actual_paper_entry, c.actual_paper_exit, c.actual_pnl,
+                        p.position_id, p.realised_pnl AS pos_realised_pnl,
+                        p.exit_reason AS pos_exit_reason, p.opened_at_ms AS pos_opened_at_ms,
+                        p.closed_at_ms AS pos_closed_at_ms
+                    FROM crypto_candidate_ledger c
+                    LEFT JOIN crypto_paper_positions p ON p.candidate_id = c.candidate_id
+                    WHERE c.strategy_id IN (?, ?, ?)
+                      AND c.timestamp_ms >= ?
+                      AND c.candidate_id NOT LIKE 'TEST-%'
+                      AND ({sig_expr} = 'ACCEPT' OR c.decision_reason LIKE '%DISPATCH_REJECT%')
+                    ORDER BY c.timestamp_ms DESC
+                    LIMIT ?
+                """
+            else:
+                query = f"""
+                    SELECT
+                        c.candidate_id, c.timestamp_ms, c.symbol, c.origin, c.strategy_id,
+                        {sig_expr} AS signal_decision, c.decision, c.decision_reason,
+                        {disp_expr} AS dispatch_status, c.regime,
+                        c.expected_edge_bps, c.estimated_cost_bps, c.expected_net_edge_bps,
+                        c.actual_paper_entry, c.actual_paper_exit, c.actual_pnl
+                    FROM crypto_candidate_ledger c
+                    WHERE c.strategy_id IN (?, ?, ?)
+                      AND c.timestamp_ms >= ?
+                      AND c.candidate_id NOT LIKE 'TEST-%'
+                      AND ({sig_expr} = 'ACCEPT' OR c.decision_reason LIKE '%DISPATCH_REJECT%')
+                    ORDER BY c.timestamp_ms DESC
+                    LIMIT ?
+                """
+            df = pd.read_sql_query(query, conn, params=(*eligible_strats, int(cutoff_ms), int(max_rows)))
+            if df.empty and min_timestamp_ms is None:
+                # Fallback if DB holds older historical research snapshot
+                df = pd.read_sql_query(
+                    query.replace("AND c.timestamp_ms >= ?", "AND c.timestamp_ms >= 0"),
+                    conn,
+                    params=(*eligible_strats, int(max_rows)),
+                )
+            if not df.empty:
+                df = df.iloc[::-1].reset_index(drop=True)
+            return df
+        finally:
+            conn.close()
 
     def load_remote_data(self, ip: str = DEFAULT_VM2_IP, limit_bars: int = 5000) -> Tuple[pd.DataFrame, pd.DataFrame]:
         """Loads recent bars and derivatives directly from Oracle VM 2 over SSH."""
@@ -129,76 +321,10 @@ print(json.dumps({{'candles': candles[::-1], 'derivs': derivs[::-1]}}))
         return candles_df, deriv_df
 
     def _extract_single_symbol_features(
-        self, df: pd.DataFrame, ddf: Optional[pd.DataFrame] = None
+        self, df: pd.DataFrame, ddf: Optional[pd.DataFrame] = None, direction: Optional[str] = None
     ) -> pd.DataFrame:
-        """Extracts first- and second-order microstructural features for a single symbol."""
-        df = df.sort_values("timestamp_ms").reset_index(drop=True)
-
-        # 1. Price Returns & Multi-Horizon Volatility
-        df["ret_1m_bps"] = df["close"].pct_change() * 10_000.0
-        df["ret_5m_bps"] = df["close"].pct_change(5) * 10_000.0
-        df["ret_15m_bps"] = df["close"].pct_change(15) * 10_000.0
-        df["vol_15m_bps"] = df["ret_1m_bps"].rolling(15).std()
-        df["vol_60m_bps"] = df["ret_1m_bps"].rolling(60).std()
-
-        # 2. Parkinson Volatility (Per 1-minute bar, scaled to basis points)
-        # Formula: sigma_P = sqrt( ln(H/L)^2 / (4 * ln(2)) ) * 10,000 bps
-        hl_ratio = np.log(df["high"] / df["low"].replace(0, 1.0)).replace([np.inf, -np.inf], 0.0)
-        df["parkinson_vol_bps"] = (hl_ratio**2 / (4 * np.log(2))) ** 0.5 * 10_000.0
-
-        # 3. Microstructural Orderflow & Volume
-        vol_mean_60 = df["volume"].rolling(60).mean()
-        vol_std_60 = df["volume"].rolling(60).std().replace(0, 1.0)
-        df["volume_zscore"] = (df["volume"] - vol_mean_60) / vol_std_60
-        df["taker_buy_ratio"] = df["taker_buy_base_volume"] / df["volume"].replace(0, 1.0)
-
-        # 4. Integrate Derivatives State (CVD, Funding, Basis)
-        if ddf is not None and not ddf.empty:
-            ddf = ddf.sort_values("timestamp_ms").reset_index(drop=True)
-            merged = pd.merge_asof(
-                df,
-                ddf,
-                on="timestamp_ms",
-                direction="backward",
-                suffixes=("", "_deriv")
-            )
-            df = merged
-
-            # First and Second Derivatives of CVD (Flow Velocity & Flow Acceleration)
-            cvd_series = df["cvd_1m"] if "cvd_1m" in df.columns else df["ret_1m_bps"]
-            df["cvd_delta_1m"] = cvd_series.diff()
-            df["cvd_acceleration_1m"] = df["cvd_delta_1m"].diff()  # d²CVD / dt²
-
-            # Orderbook Flow Convexity: Standardized Ratio of Price Acceleration to CVD Acceleration (Auditor v2.5)
-            price_accel = df["ret_1m_bps"].diff()
-            cvd_accel_abs = df["cvd_acceleration_1m"].abs()
-            cvd_accel_std = cvd_accel_abs.rolling(60).std().replace(0, 1.0).fillna(1.0)
-            cvd_accel_norm = cvd_accel_abs / cvd_accel_std
-            df["absorption_ratio"] = (price_accel / (cvd_accel_norm + 1.0)).clip(-100.0, 100.0)
-
-            # Basis Velocity & Acceleration
-            if "basis_bps" in df.columns:
-                df["basis_velocity_1m"] = df["basis_bps"].diff()
-                df["basis_acceleration_1m"] = df["basis_velocity_1m"].diff()
-            else:
-                df["basis_velocity_1m"] = 0.0
-                df["basis_acceleration_1m"] = 0.0
-
-            # Funding Divergence
-            if "funding_rate" in df.columns:
-                funding_mean = df["funding_rate"].rolling(240).mean()
-                funding_std = df["funding_rate"].rolling(240).std().replace(0, 1e-6)
-                df["funding_zscore"] = (df["funding_rate"] - funding_mean) / funding_std
-            else:
-                df["funding_zscore"] = 0.0
-        else:
-            df["cvd_acceleration_1m"] = 0.0
-            df["absorption_ratio"] = 0.0
-            df["basis_velocity_1m"] = 0.0
-            df["funding_zscore"] = 0.0
-
-        # Strict lookahead-free forward imputation
-        return df.ffill().fillna(0.0)
+        """Extracts first- and second-order microstructural features via the shared causal contract."""
+        return compute_causal_features_df(df, ddf, direction=direction)
 
     def extract_features(
         self, candles_df: pd.DataFrame, deriv_df: Optional[pd.DataFrame] = None
@@ -342,7 +468,7 @@ def expit(x: Any) -> np.ndarray:
 
 @dataclass
 class MetaLabelModel:
-    """Production deployable meta-labeling model artifact."""
+    """Production deployable meta-labeling model artifact with explicit schema versioning."""
     model_id: str
     feature_cols: List[str]
     weights: List[float]       # w[0] = intercept, w[1:] = feature coefficients
@@ -351,11 +477,15 @@ class MetaLabelModel:
     threshold: float = 0.55
     trained_at_ms: int = 0
     validation_metrics: Dict[str, Any] = field(default_factory=dict)
+    feature_schema_version: str = "v1.0-LEGACY"
 
     def predict_proba(self, X: Union[pd.DataFrame, np.ndarray, Dict[str, float]]) -> np.ndarray:
         if isinstance(X, dict):
-            row = np.array([float(X.get(col, 0.0) or 0.0) for col in self.feature_cols], dtype=float)
-            X_arr = row.reshape(1, -1)
+            row = []
+            for col in self.feature_cols:
+                v = X.get(col)
+                row.append(float(v) if (v is not None and np.isfinite(float(v))) else 0.0)
+            X_arr = np.array(row, dtype=float).reshape(1, -1)
         elif isinstance(X, pd.DataFrame):
             df_copy = X.copy()
             for col in self.feature_cols:
@@ -384,6 +514,7 @@ class MetaLabelModel:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "model_id": self.model_id,
+            "feature_schema_version": self.feature_schema_version,
             "feature_cols": self.feature_cols,
             "weights": [float(x) for x in self.weights],
             "means": [float(x) for x in self.means],
@@ -394,11 +525,14 @@ class MetaLabelModel:
         }
 
     def save(self, filepath: Union[str, Path]) -> None:
+        """Atomically writes model artifact via temp file + POSIX os.replace."""
         p = Path(filepath)
         p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
+        tmp_p = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+        with open(tmp_p, "w", encoding="utf-8") as f:
             json.dump(self.to_dict(), f, indent=2)
-        logger.info("MetaLabelModel successfully saved to %s", p)
+        os.replace(tmp_p, p)
+        logger.info("MetaLabelModel successfully saved atomically to %s", p)
 
     @classmethod
     def load(cls, filepath: Union[str, Path]) -> "MetaLabelModel":
@@ -413,15 +547,30 @@ class MetaLabelModel:
             threshold=float(data.get("threshold", 0.55)),
             trained_at_ms=int(data.get("trained_at_ms", 0)),
             validation_metrics=data.get("validation_metrics", {}),
+            feature_schema_version=data.get("feature_schema_version", "v1.0-LEGACY"),
         )
+
+
+def rollback_active_model(
+    active_path: Optional[Union[str, Path]] = None,
+    backup_path: Optional[Union[str, Path]] = None,
+) -> Optional[MetaLabelModel]:
+    """Restores the previous champion artifact atomically if active model promotion must be rolled back."""
+    base_dir = Path(__file__).resolve().parent.parent / "data" / "models"
+    act_p = Path(active_path) if active_path else (base_dir / "meta_model_active.json")
+    bak_p = Path(backup_path) if backup_path else (base_dir / "meta_model_previous.json")
+    if not bak_p.exists():
+        return None
+    prev = MetaLabelModel.load(bak_p)
+    prev.save(act_p)
+    return prev
 
 
 class PurgedKFold:
     """Purged and Embargoed K-Fold Cross-Validation (AFML Ch. 7).
-    
-    Supports both sample-index counting and event-time interval purging/embargoing.
-    Guarantees no training observation overlaps with test sample prediction horizons
-    or subsequent post-event memory periods.
+
+    Supports both fixed horizon_ms and exact per-event [t0_ms, t1_ms] intervals
+    so overlapping trade spans across gaps are purged without leakage.
     """
 
     def __init__(
@@ -438,13 +587,24 @@ class PurgedKFold:
         self.horizon_ms = horizon_bars * bar_duration_ms
         self.embargo_ms = embargo_bars * bar_duration_ms
 
-    def split(self, n_samples_or_times: Any, timestamps_ms: Optional[Any] = None):
+    def split(
+        self,
+        n_samples_or_times: Any,
+        timestamps_ms: Optional[Any] = None,
+        exit_timestamps_ms: Optional[Any] = None,
+    ):
         if isinstance(n_samples_or_times, (int, np.integer)):
             n_samples = int(n_samples_or_times)
-            times = np.asarray(timestamps_ms) if timestamps_ms is not None else None
+            times = np.asarray(timestamps_ms, dtype=np.int64) if timestamps_ms is not None else None
         else:
-            times = np.asarray(n_samples_or_times)
+            times = np.asarray(n_samples_or_times, dtype=np.int64)
             n_samples = len(times)
+
+        t1 = (
+            np.asarray(exit_timestamps_ms, dtype=np.int64)
+            if exit_timestamps_ms is not None
+            else (times + self.horizon_ms if times is not None else None)
+        )
 
         indices = np.arange(n_samples)
         fold_size = n_samples // self.n_splits
@@ -453,28 +613,80 @@ class PurgedKFold:
             test_start = i * fold_size
             test_end = (i + 1) * fold_size if i < self.n_splits - 1 else n_samples
             test_idx = indices[test_start:test_end]
+            if len(test_idx) == 0:
+                continue
 
             if times is not None and len(times) == n_samples:
-                # Event-time millisecond purging and embargoing
-                test_t0 = times[test_start]
-                test_t1 = times[test_end - 1]
-
-                purge_t0 = test_t0 - self.horizon_ms
+                test_t0 = int(times[test_start])
+                test_t1 = int(np.max(t1[test_start:test_end])) if t1 is not None else int(times[test_end - 1])
                 embargo_t1 = test_t1 + self.embargo_ms
-
-                # Train samples strictly outside [purge_t0, embargo_t1]
-                train_mask = (times < purge_t0) | (times > embargo_t1)
+                # Any training sample [t_i, t1_i] overlapping [test_t0, embargo_t1] is purged
+                # Symmetric horizon buffer when t1 is fixed: also exclude starts in [test_t0 - horizon_ms, embargo_t1]
+                if exit_timestamps_ms is not None:
+                    overlap = (t1 >= test_t0) & (times <= embargo_t1)
+                    train_mask = ~overlap
+                else:
+                    purge_t0 = test_t0 - self.horizon_ms
+                    train_mask = (times < purge_t0) | (times > embargo_t1)
                 train_idx = indices[train_mask]
             else:
-                # Row-count based purging fallback
                 purge_start = max(0, test_start - self.horizon_bars)
                 embargo_end = min(n_samples, test_end + self.embargo_bars)
-
                 train_mask = np.ones(n_samples, dtype=bool)
                 train_mask[purge_start:embargo_end] = False
                 train_idx = indices[train_mask]
 
             yield train_idx, test_idx
+
+
+def _fit_weighted_irls(
+    X_scaled: np.ndarray,
+    y: np.ndarray,
+    sample_weights: np.ndarray,
+    l2_reg: float = 10.0,
+    n_iters: int = 8,
+) -> np.ndarray:
+    """Weighted L2-regularized logistic regression via IRLS."""
+    X_des = np.hstack([np.ones((len(X_scaled), 1)), X_scaled])
+    w = np.zeros(X_des.shape[1], dtype=float)
+    sw = np.asarray(sample_weights, dtype=float)
+    reg_eye = (l2_reg + 1e-3) * np.eye(len(w))
+    reg_eye[0, 0] = 1e-3  # do not shrink intercept
+    with np.errstate(all="ignore"):
+        for _ in range(n_iters):
+            p = expit(X_des @ w)
+            p = np.clip(p, 1e-6, 1.0 - 1e-6)
+            W = sw * p * (1.0 - p)
+            reg_vec = l2_reg * w
+            reg_vec[0] = 0.0
+            grad = X_des.T @ (sw * (p - y)) + reg_vec
+            H = (X_des.T * W) @ X_des + reg_eye
+            try:
+                step = np.linalg.solve(H, grad)
+                step = np.nan_to_num(np.clip(step, -2.0, 2.0))
+                w -= step
+            except np.linalg.LinAlgError:
+                break
+    return w
+
+
+def _compute_calibration_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 5) -> float:
+    """Expected Calibration Error across quantile-binned probability predictions."""
+    if len(y_true) == 0:
+        return 0.0
+    edges = np.unique(np.percentile(y_prob, np.linspace(0, 100, n_bins + 1)))
+    if len(edges) < 2:
+        return float(abs(np.mean(y_prob) - np.mean(y_true)))
+    edges[0] -= 1e-6
+    edges[-1] += 1e-6
+    ece = 0.0
+    n = len(y_true)
+    for k in range(len(edges) - 1):
+        mask = (y_prob > edges[k]) & (y_prob <= edges[k + 1])
+        cnt = int(np.sum(mask))
+        if cnt > 0:
+            ece += (cnt / n) * abs(float(np.mean(y_prob[mask])) - float(np.mean(y_true[mask])))
+    return float(ece)
 
 
 def train_and_validate_meta_model(
@@ -485,32 +697,51 @@ def train_and_validate_meta_model(
     horizon_bars: int = 5,
     embargo_bars: int = DEFAULT_EMBARGO_BARS,
     model_artifact_path: Optional[Union[str, Path]] = None,
+    save_active: bool = False,
+    feature_schema_version: Optional[str] = None,
+    threshold: float = 0.55,
 ) -> Dict[str, Any]:
     """Trains a regularized Logistic meta-labeling model across Purged K-Fold CV,
-    fits a final production model artifact, and persists weights and scalers to disk.
+    computes tie-aware O(N log N) ROC-AUC, calibration, and real cost-stress metrics,
+    and optionally persists the artifact atomically without blindly overwriting active.
     """
     df = feature_df.dropna(subset=feature_cols + [label_col]).reset_index(drop=True)
+    if len(df) == 0:
+        raise ValueError("No valid non-NaN rows available for meta-model training.")
+
     X = np.nan_to_num(df[feature_cols].values.astype(float), nan=0.0, posinf=1e4, neginf=-1e4)
     raw_y = df[label_col].values
     y = (raw_y > 0).astype(float)
 
+    if "sample_weight" in df.columns:
+        sw = np.clip(df["sample_weight"].values.astype(float), 1e-6, None)
+        sw = sw * (len(df) / float(np.sum(sw)))
+    else:
+        sw = np.ones(len(df), dtype=float)
+
     timestamps = df["timestamp_ms"].values if "timestamp_ms" in df.columns else None
+    exit_timestamps = df["t1_ms"].values if "t1_ms" in df.columns else None
     cv = PurgedKFold(n_splits=n_splits, horizon_bars=horizon_bars, embargo_bars=embargo_bars)
 
-    oos_probs = np.zeros(len(df))
-    fold_aucs = []
-    brier_scores = []
+    oos_probs = np.full(len(df), np.nan, dtype=float)
+    fold_aucs: List[float] = []
+    brier_scores: List[float] = []
     l2_reg = 10.0
-    weights_list = []
+    weights_list: List[np.ndarray] = []
 
     with np.errstate(all="ignore"):
-        for fold, (train_idx, test_idx) in enumerate(cv.split(len(df), timestamps_ms=timestamps)):
-            if len(train_idx) == 0 or len(test_idx) == 0:
+        for _, (train_idx, test_idx) in enumerate(
+            cv.split(len(df), timestamps_ms=timestamps, exit_timestamps_ms=exit_timestamps)
+        ):
+            if len(train_idx) < 5 or len(test_idx) == 0:
                 continue
             X_tr_raw = X[train_idx]
             X_te_raw = X[test_idx]
             y_tr = y[train_idx]
             y_te = y[test_idx]
+            sw_tr = sw[train_idx]
+            if len(np.unique(y_tr)) < 2:
+                continue
 
             means_tr = np.mean(X_tr_raw, axis=0)
             stds_tr = np.std(X_tr_raw, axis=0)
@@ -519,106 +750,413 @@ def train_and_validate_meta_model(
             X_tr_scaled = np.nan_to_num(np.clip((X_tr_raw - means_tr) / stds_tr, -10.0, 10.0))
             X_te_scaled = np.nan_to_num(np.clip((X_te_raw - means_tr) / stds_tr, -10.0, 10.0))
 
-            X_tr = np.hstack([np.ones((len(X_tr_scaled), 1)), X_tr_scaled])
-            X_te = np.hstack([np.ones((len(X_te_scaled), 1)), X_te_scaled])
-
-            w = np.zeros(X_tr.shape[1])
-            for _ in range(5):
-                p = expit(X_tr @ w)
-                p = np.clip(p, 1e-6, 1.0 - 1e-6)
-                W = p * (1 - p)
-                grad = X_tr.T @ (p - y_tr) + l2_reg * w
-                H = (X_tr.T * W) @ X_tr + (l2_reg + 1e-3) * np.eye(len(w))
-                try:
-                    step = np.linalg.solve(H, grad)
-                    step = np.nan_to_num(np.clip(step, -2.0, 2.0))
-                    w -= step
-                except np.linalg.LinAlgError:
-                    break
-
+            w = _fit_weighted_irls(X_tr_scaled, y_tr, sw_tr, l2_reg=l2_reg, n_iters=6)
             weights_list.append(w)
+
+            X_te = np.hstack([np.ones((len(X_te_scaled), 1)), X_te_scaled])
             pred_te = expit(X_te @ w)
             oos_probs[test_idx] = pred_te
 
-            pos = pred_te[y_te == 1]
-            neg = pred_te[y_te == 0]
-            if len(pos) > 0 and len(neg) > 0:
-                u_stat = np.sum(pos[:, None] > neg[None, :]) + 0.5 * np.sum(pos[:, None] == neg[None, :])
-                auc = u_stat / (len(pos) * len(neg))
-                fold_aucs.append(float(auc))
-                brier = float(np.mean((pred_te - y_te) ** 2))
-                brier_scores.append(brier)
+            if np.any(y_te == 1) and np.any(y_te == 0):
+                fold_aucs.append(compute_roc_auc_fast(y_te, pred_te))
+                brier_scores.append(float(np.mean((pred_te - y_te) ** 2)))
 
-    mean_auc = float(np.mean(fold_aucs)) if fold_aucs else 0.50
-    mean_brier = float(np.mean(brier_scores)) if brier_scores else 0.25
+    eval_mask = np.isfinite(oos_probs)
+    oos_y = y[eval_mask]
+    oos_p = oos_probs[eval_mask]
+    mean_auc = float(np.mean(fold_aucs)) if fold_aucs else (compute_roc_auc_fast(oos_y, oos_p) if len(oos_y) > 0 else 0.50)
+    mean_brier = float(np.mean(brier_scores)) if brier_scores else (float(np.mean((oos_p - oos_y) ** 2)) if len(oos_y) > 0 else 0.25)
 
-    selected_mask = oos_probs >= 0.55
+    p_base = float(np.mean(oos_y)) if len(oos_y) > 0 else float(np.mean(y))
+    base_rate_brier = float(p_base * (1.0 - p_base))
+    brier_skill = (1.0 - mean_brier / base_rate_brier) if base_rate_brier > 1e-9 else 0.0
+    ece = _compute_calibration_ece(oos_y, oos_p) if len(oos_y) > 0 else 0.0
+
+    selected_mask = eval_mask & (oos_probs >= threshold)
+    acceptance_rate = float(np.sum(selected_mask) / max(1, int(np.sum(eval_mask))))
+
     net_edge_col = "net_edge_bps" if "net_edge_bps" in df.columns else None
-    if net_edge_col:
+    if net_edge_col and int(np.sum(eval_mask)) > 0:
+        baseline_net_exp = float(df.loc[eval_mask, net_edge_col].mean())
         gated_net_edges = df.loc[selected_mask, net_edge_col]
         net_expectancy = float(gated_net_edges.mean()) if len(gated_net_edges) > 0 else 0.0
+        paired_incremental_edge = (net_expectancy - baseline_net_exp) if len(gated_net_edges) > 0 else 0.0
     else:
+        baseline_net_exp = 0.0
         net_expectancy = 0.0
+        paired_incremental_edge = 0.0
 
-    avg_weights = np.mean([np.abs(w[1:]) for w in weights_list], axis=0) if weights_list else np.zeros(len(feature_cols))
-    total_w = np.sum(avg_weights) or 1.0
-    feature_importance = {col: float(round(w / total_w, 4)) for col, w in zip(feature_cols, avg_weights)}
-    sorted_importance = dict(sorted(feature_importance.items(), key=lambda x: x[1], reverse=True))
+    if "net_edge_stress_2x_bps" in df.columns and int(np.sum(selected_mask)) > 0:
+        stress_2x_exp = float(df.loc[selected_mask, "net_edge_stress_2x_bps"].mean())
+    elif int(np.sum(selected_mask)) > 0 and net_edge_col:
+        stress_2x_exp = net_expectancy - ROUNDTRIP_MAKER_TAKER_FRICTION_BPS
+    else:
+        stress_2x_exp = 0.0
 
-    validation_metrics = {
-        "mean_oos_roc_auc": round(mean_auc, 3),
-        "mean_brier_score": round(mean_brier, 3),
-        "net_expectancy_bps": round(net_expectancy, 2),
-        "total_samples": len(df),
-        "effective_samples_neff": int(len(df) / horizon_bars),
-        "gated_candidates_count": int(selected_mask.sum()),
-        "feature_importance": sorted_importance,
-    }
-
-    # Fit final production model artifact across full dataset
+    # Fit full model artifact
     now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
     means_full = np.mean(X, axis=0)
     stds_full = np.std(X, axis=0)
     stds_full = np.where((stds_full < 1e-4) | np.isnan(stds_full), 1.0, stds_full)
-
     X_scaled_full = np.nan_to_num(np.clip((X - means_full) / stds_full, -10.0, 10.0))
-    X_full = np.hstack([np.ones((len(X_scaled_full), 1)), X_scaled_full])
 
-    w_prod = np.zeros(X_full.shape[1])
+    w_prod = _fit_weighted_irls(X_scaled_full, y, sw, l2_reg=l2_reg, n_iters=10)
+
+    # Genuine Walk-Forward Efficiency: OOS net expectancy / IS net expectancy
     with np.errstate(all="ignore"):
-        for _ in range(10):
-            p = expit(X_full @ w_prod)
-            p = np.clip(p, 1e-6, 1.0 - 1e-6)
-            W = p * (1 - p)
-            grad = X_full.T @ (p - y) + l2_reg * w_prod
-            H = (X_full.T * W) @ X_full + (l2_reg + 1e-3) * np.eye(len(w_prod))
-            try:
-                step = np.linalg.solve(H, grad)
-                step = np.nan_to_num(np.clip(step, -2.0, 2.0))
-                w_prod -= step
-            except np.linalg.LinAlgError:
-                break
+        is_probs = expit(np.hstack([np.ones((len(X_scaled_full), 1)), X_scaled_full]) @ w_prod)
+    is_sel = is_probs >= threshold
+    if net_edge_col and int(np.sum(is_sel)) > 0:
+        is_net_exp = float(df.loc[is_sel, net_edge_col].mean())
+        wfe = round(net_expectancy / is_net_exp, 3) if is_net_exp > 0 else 0.0
+    else:
+        wfe = 0.0
+
+    n_eff = float((np.sum(sw) ** 2) / max(1e-9, float(np.sum(sw ** 2)))) if "sample_weight" in df.columns else float(len(df) / max(1, horizon_bars))
+
+    avg_weights = np.mean([np.abs(w[1:]) for w in weights_list], axis=0) if weights_list else np.abs(w_prod[1:])
+    total_w = np.sum(avg_weights) or 1.0
+    feature_importance = {col: float(round(w / total_w, 4)) for col, w in zip(feature_cols, avg_weights)}
+    sorted_importance = dict(sorted(feature_importance.items(), key=lambda x: x[1], reverse=True))
+
+    schema_ver = feature_schema_version or (
+        FEATURE_SCHEMA_VERSION if list(feature_cols) == FEATURE_COLS_V2 else "v1.0-LEGACY"
+    )
+    validation_metrics = {
+        "mean_oos_roc_auc": round(mean_auc, 3),
+        "mean_brier_score": round(mean_brier, 4),
+        "base_rate_brier": round(base_rate_brier, 4),
+        "brier_skill_score": round(brier_skill, 4),
+        "calibration_ece": round(ece, 4),
+        "positive_base_rate": round(p_base, 4),
+        "acceptance_rate": round(acceptance_rate, 4),
+        "baseline_net_expectancy_bps": round(baseline_net_exp, 2),
+        "net_expectancy_bps": round(net_expectancy, 2),
+        "paired_incremental_net_edge_bps": round(paired_incremental_edge, 2),
+        "cost_stress_2x_net_expectancy_bps": round(stress_2x_exp, 2),
+        "cost_stress_2x_passed": bool(stress_2x_exp > 0.0 and int(np.sum(selected_mask)) > 0),
+        "walk_forward_efficiency": round(wfe, 3),
+        "total_samples": int(len(df)),
+        "effective_samples_neff": int(round(n_eff)),
+        "gated_candidates_count": int(np.sum(selected_mask)),
+        "feature_importance": sorted_importance,
+    }
 
     prod_model = MetaLabelModel(
-        model_id=f"meta_model_v1_{now_ts}",
+        model_id=f"meta_model_v2_{now_ts}" if schema_ver == FEATURE_SCHEMA_VERSION else f"meta_model_v1_{now_ts}",
         feature_cols=list(feature_cols),
         weights=[float(x) for x in w_prod],
         means=[float(x) for x in means_full],
         stds=[float(x) for x in stds_full],
-        threshold=0.55,
+        threshold=float(threshold),
         trained_at_ms=now_ts,
         validation_metrics=validation_metrics,
+        feature_schema_version=schema_ver,
     )
 
     if model_artifact_path:
         prod_model.save(model_artifact_path)
-    else:
+    elif save_active:
         default_path = Path(__file__).resolve().parent.parent / "data" / "models" / "meta_model_active.json"
         prod_model.save(default_path)
 
     res = dict(validation_metrics)
     res["model"] = prod_model
+    res["oos_probs"] = oos_probs
     return res
+
+
+def _infer_candidate_direction(strategy_id: str, decision_reason: str) -> Optional[str]:
+    reason = (decision_reason or "").upper()
+    padded = f" {reason} "
+    if " SHORT " in padded or reason.startswith("SHORT") or "SHORT:" in reason or "SHORT " in reason:
+        return "SHORT"
+    if " LONG " in padded or reason.startswith("LONG") or "LONG:" in reason or "LONG " in reason:
+        return "LONG"
+    if "MACRO" in strategy_id.upper():
+        return "SHORT" if ("BEARISH" in reason or "NEGATIVE" in reason or "-" in reason) else "LONG"
+    return None
+
+
+# Strategy-aligned swing profiles matching paper/dispatcher.py & paper/paper_engine.py
+_CHALLENGER_PROFILES = {
+    "STRAT_SWING_MOMENTUM_V1": {"sl_bps": 60.0, "tp_bps": 160.0, "max_hold_ms": 5 * 3600 * 1000, "entry_adverse_bps": 1.0},
+    "STRAT_SUPERHUMAN_SWING_V1": {"sl_bps": 60.0, "tp_bps": 160.0, "max_hold_ms": 5 * 3600 * 1000, "entry_adverse_bps": 1.0},
+    "STRAT_SUPERHUMAN_MACRO_REGIME_V1": {"sl_bps": 75.0, "tp_bps": 200.0, "max_hold_ms": 4 * 3600 * 1000, "entry_adverse_bps": 2.0},
+}
+_RATCHET_TIERS = ((80.0, 35.0), (95.0, 60.0), (140.0, 100.0))
+
+
+def _simulate_ratchet_swing_outcome(
+    ts_arr: np.ndarray,
+    high_arr: np.ndarray,
+    low_arr: np.ndarray,
+    close_arr: np.ndarray,
+    start_idx: int,
+    entry_price: float,
+    direction: str,
+    strategy_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Simulates conservative stop-first path with active ratchets, floating time-stop, and 2x friction stress."""
+    prof = _CHALLENGER_PROFILES.get(strategy_id)
+    if prof is None or entry_price <= 0 or start_idx >= len(ts_arr):
+        return None
+
+    t0_ms = int(ts_arr[start_idx])
+    sl_bps = prof["sl_bps"]
+    tp_bps = prof["tp_bps"]
+    max_hold_ms = prof["max_hold_ms"]
+    ceiling_ms = min(int(max_hold_ms * 2.5), 24 * 3600 * 1000)
+
+    # Maker entry: 2.0 bps fee + modeled adverse selection
+    entry_cost_bps = 2.0 + prof["entry_adverse_bps"]
+    stop_bps = -sl_bps
+    is_long = direction == "LONG"
+
+    def _finalize(gross_bps: float, exit_cost_bps: float, exit_ts: int, exit_reason: str) -> Dict[str, Any]:
+        total_1x = entry_cost_bps + exit_cost_bps
+        total_2x = 2.0 * total_1x
+        net_1x = gross_bps - total_1x
+        net_2x = gross_bps - total_2x
+        return {
+            "t1_ms": int(exit_ts),
+            "gross_bps": float(gross_bps),
+            "net_edge_bps": float(net_1x),
+            "net_edge_stress_2x_bps": float(net_2x),
+            "meta_label": 1 if net_1x > 0.0 else 0,
+            "sim_exit_reason": exit_reason,
+        }
+
+    for k in range(start_idx, len(ts_arr)):
+        ts_k = int(ts_arr[k])
+        elapsed = ts_k - t0_ms
+        h_p, l_p, c_p = float(high_arr[k]), float(low_arr[k]), float(close_arr[k])
+        if is_long:
+            best = (h_p - entry_price) / entry_price * 10_000.0
+            worst = (l_p - entry_price) / entry_price * 10_000.0
+            fl = (c_p - entry_price) / entry_price * 10_000.0
+        else:
+            best = (entry_price - l_p) / entry_price * 10_000.0
+            worst = (entry_price - h_p) / entry_price * 10_000.0
+            fl = (entry_price - c_p) / entry_price * 10_000.0
+
+        # 1. Conservative stop-first ordering (Taker 4.0 bps + 2.0 bps gap/overshoot modeled)
+        if worst <= stop_bps:
+            reason = "RATCHET_PROFIT_LOCK" if stop_bps > 0 else "STOP_LOSS"
+            return _finalize(stop_bps, 6.0, ts_k, reason)
+
+        # 2. Resting Maker Take-Profit (2.0 bps fee, 0 slippage)
+        if best >= tp_bps:
+            return _finalize(tp_bps, 2.0, ts_k, "TAKE_PROFIT")
+
+        # 3. Tier 1/2/3 profit ratchets
+        for trig, lock in _RATCHET_TIERS:
+            if best >= trig and stop_bps < lock:
+                stop_bps = lock
+
+        # 4. Time-stop with Floating Runner exemption
+        if elapsed >= max_hold_ms:
+            armored = (stop_bps >= 20.0) or (fl >= 35.0)
+            if armored:
+                if stop_bps < 20.0:
+                    stop_bps = 20.0
+                if elapsed >= ceiling_ms:
+                    return _finalize(fl, 5.0, ts_k, "RUNNER_MAX_HOLD_CEILING")
+            else:
+                return _finalize(fl, 5.0, ts_k, "TIME_STOP")
+
+    return None  # Horizon incomplete at end of available candle history
+
+
+def _compute_event_uniqueness_weights(t0_arr: np.ndarray, t1_arr: np.ndarray, step_ms: int = CANDLE_STEP_MS) -> Tuple[np.ndarray, float]:
+    """Computes AFML Ch. 4 average event uniqueness weights and Kish effective sample size."""
+    n = len(t0_arr)
+    if n == 0:
+        return np.array([], dtype=float), 0.0
+
+    # Sweep-line concurrency per bar step is O(total_bars) without dense 2D allocations
+    min_t = int(np.min(t0_arr))
+    max_t = int(np.max(t1_arr))
+    n_bins = max(1, int((max_t - min_t) // step_ms) + 2)
+    if n_bins > 200_000:
+        # Cap memory via coarser 5m grid if history spans months
+        step_ms = 5 * CANDLE_STEP_MS
+        n_bins = max(1, int((max_t - min_t) // step_ms) + 2)
+
+    diff = np.zeros(n_bins + 1, dtype=np.int32)
+    s_idx = np.clip(((t0_arr - min_t) // step_ms).astype(np.int64), 0, n_bins - 1)
+    e_idx = np.clip(((t1_arr - min_t) // step_ms).astype(np.int64), 0, n_bins - 1)
+    np.add.at(diff, s_idx, 1)
+    np.add.at(diff, e_idx + 1, -1)
+    concurrency = np.cumsum(diff[:-1]).astype(float)
+    inv_c = np.where(concurrency > 0, 1.0 / np.maximum(concurrency, 1.0), 1.0)
+    prefix_inv_c = np.concatenate(([0.0], np.cumsum(inv_c)))
+
+    weights = np.empty(n, dtype=float)
+    for i in range(n):
+        a, b = int(s_idx[i]), int(e_idx[i])
+        span = max(1, b - a + 1)
+        weights[i] = float((prefix_inv_c[b + 1] - prefix_inv_c[a]) / span)
+
+    # Kish effective sample size + sum of uniqueness
+    sw = np.clip(weights, 1e-6, None)
+    n_eff = float((np.sum(sw) ** 2) / max(1e-9, float(np.sum(sw ** 2))))
+    return sw, n_eff
+
+
+def evaluate_and_train_candidate_challenger(
+    store: MicrostructuralFeatureStore,
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+    min_events: int = 40,
+    embargo_bars: int = DEFAULT_EMBARGO_BARS,
+    threshold: float = 0.55,
+    max_candle_rows_per_symbol: int = DEFAULT_MAX_CANDLE_ROWS_PER_SYMBOL,
+) -> Dict[str, Any]:
+    """Builds a candidate-conditioned, direction- and ratchet-aware challenger dataset
+    over actual eligible S4/SH1/SH4 signals, streaming one symbol at a time to stay
+    safely within VM2's 600 MB systemd memory ceiling.
+    """
+    import gc
+    cands_df = store.load_eligible_candidates(lookback_days=lookback_days)
+
+    if cands_df.empty:
+        return {"status": "INSUFFICIENT_DATA", "reason": "Empty candidate events", "n_raw": 0, "n_eff": 0.0}
+
+    rows_out: List[Dict[str, Any]] = []
+    # Process one symbol at a time and release raw frames immediately (bounds peak RAM)
+    for sym, sym_cands in cands_df.groupby("symbol", sort=False):
+        sym_c, sym_d = store.load_symbol_data(
+            symbol=str(sym),
+            market_type="FUTURES",
+            lookback_days=lookback_days,
+            max_rows=max_candle_rows_per_symbol,
+        )
+        if sym_c.empty:
+            continue
+
+        fdf = compute_causal_features_df(sym_c, sym_d, direction=None)
+        fdf["completed_at_ms"] = fdf["timestamp_ms"].astype("int64") + CANDLE_STEP_MS
+        fdf = fdf.sort_values("completed_at_ms").reset_index(drop=True)
+
+        sc = sym_c.sort_values("timestamp_ms").drop_duplicates(subset=["timestamp_ms"], keep="last").reset_index(drop=True)
+        ts_arr = sc["timestamp_ms"].to_numpy(dtype=np.int64)
+        high_arr = sc["high"].to_numpy(dtype=float)
+        low_arr = sc["low"].to_numpy(dtype=float)
+        close_arr = sc["close"].to_numpy(dtype=float)
+
+        sc_sorted = sym_cands.sort_values("timestamp_ms").reset_index(drop=True)
+        joined = pd.merge_asof(
+            sc_sorted,
+            fdf[["completed_at_ms"] + [c for c in FEATURE_COLS_V2 if c != "direction_sign"]],
+            left_on="timestamp_ms",
+            right_on="completed_at_ms",
+            direction="backward",
+            tolerance=3 * CANDLE_STEP_MS,
+        )
+
+        # Free large per-symbol DataFrames before Python event loop
+        del sym_c, sym_d, fdf, sc
+        gc.collect()
+
+        for _, row in joined.iterrows():
+            direction = _infer_candidate_direction(str(row["strategy_id"]), str(row["decision_reason"]))
+            if direction is None:
+                continue
+            d_sign = direction_to_sign(direction)
+            ts_cand = int(row["timestamp_ms"])
+
+            feat_vals = {c: row.get(c) for c in FEATURE_COLS_V2 if c != "direction_sign"}
+            if any(v is None or not np.isfinite(float(v)) for v in feat_vals.values()):
+                continue
+
+            start_idx = int(np.searchsorted(ts_arr, ts_cand, side="right"))
+            if start_idx >= len(ts_arr):
+                continue
+            pre_idx = max(0, start_idx - 1)
+            entry_p = float(close_arr[pre_idx])
+
+            outcome = _simulate_ratchet_swing_outcome(
+                ts_arr, high_arr, low_arr, close_arr,
+                start_idx=start_idx,
+                entry_price=entry_p,
+                direction=direction,
+                strategy_id=str(row["strategy_id"]),
+            )
+            if outcome is None:
+                continue
+
+            rec = {c: float(feat_vals[c]) for c in FEATURE_COLS_V2 if c != "direction_sign"}
+            rec["direction_sign"] = d_sign
+            rec["timestamp_ms"] = ts_cand
+            rec["t1_ms"] = outcome["t1_ms"]
+            rec["symbol"] = str(sym)
+            rec["strategy_id"] = str(row["strategy_id"])
+            rec["candidate_id"] = str(row["candidate_id"])
+            rec["meta_label"] = outcome["meta_label"]
+            rec["net_edge_bps"] = outcome["net_edge_bps"]
+            rec["net_edge_stress_2x_bps"] = outcome["net_edge_stress_2x_bps"]
+            rec["actual_pnl"] = row.get("pos_realised_pnl") if pd.notna(row.get("pos_realised_pnl")) else row.get("actual_pnl")
+            rows_out.append(rec)
+
+        del ts_arr, high_arr, low_arr, close_arr, joined
+        gc.collect()
+
+    if len(rows_out) < min_events:
+        return {
+            "status": "INSUFFICIENT_DATA",
+            "reason": f"Only {len(rows_out)} valid candidate events (< {min_events} minimum)",
+            "n_raw": len(rows_out),
+            "n_eff": 0.0,
+        }
+
+    cand_dataset = pd.DataFrame(rows_out).sort_values("timestamp_ms").reset_index(drop=True)
+    weights, n_eff = _compute_event_uniqueness_weights(
+        cand_dataset["timestamp_ms"].to_numpy(dtype=np.int64),
+        cand_dataset["t1_ms"].to_numpy(dtype=np.int64),
+    )
+    cand_dataset["sample_weight"] = weights
+
+    cv_res = train_and_validate_meta_model(
+        cand_dataset,
+        feature_cols=FEATURE_COLS_V2,
+        label_col="meta_label",
+        n_splits=5,
+        horizon_bars=300,
+        embargo_bars=embargo_bars,
+        save_active=False,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        threshold=threshold,
+    )
+
+    # Gate 1 checks (strictly shadow-only promotion criteria; never grants blocking permission)
+    gate1_reasons: List[str] = []
+    if n_eff < 150.0:
+        gate1_reasons.append(f"N_eff={n_eff:.1f} < 150")
+    if cv_res["mean_oos_roc_auc"] < 0.55:
+        gate1_reasons.append(f"OOS_AUC={cv_res['mean_oos_roc_auc']:.3f} < 0.55")
+    if cv_res["mean_brier_score"] >= cv_res["base_rate_brier"]:
+        gate1_reasons.append(f"Brier={cv_res['mean_brier_score']:.4f} >= base={cv_res['base_rate_brier']:.4f}")
+    if not cv_res["cost_stress_2x_passed"]:
+        gate1_reasons.append(f"2x_stress={cv_res['cost_stress_2x_net_expectancy_bps']:.2f}bps <= 0")
+    if not (0.15 <= cv_res["acceptance_rate"] <= 0.90):
+        gate1_reasons.append(f"acceptance_rate={cv_res['acceptance_rate']:.2f} outside [0.15, 0.90]")
+
+    return {
+        "status": "OK",
+        "model": cv_res["model"],
+        "validation_metrics": {k: v for k, v in cv_res.items() if k not in ("model", "oos_probs")},
+        "cost_stress_metrics": {
+            "net_expectancy_1x_bps": cv_res["net_expectancy_bps"],
+            "net_expectancy_2x_bps": cv_res["cost_stress_2x_net_expectancy_bps"],
+            "cost_stress_2x_passed": cv_res["cost_stress_2x_passed"],
+            "paired_incremental_net_edge_bps": cv_res["paired_incremental_net_edge_bps"],
+        },
+        "n_raw": int(len(cand_dataset)),
+        "n_eff": round(float(n_eff), 2),
+        "training_cutoff_ms": int(cand_dataset["timestamp_ms"].max()),
+        "gate1_passed": len(gate1_reasons) == 0,
+        "gate1_reasons": gate1_reasons,
+    }
 
 
 def main():

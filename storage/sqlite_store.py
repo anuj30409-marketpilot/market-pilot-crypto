@@ -227,6 +227,62 @@ class SQLiteStore:
                 acquired_at_ms INTEGER NOT NULL,
                 expires_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS crypto_ml_model_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                feature_schema_version TEXT NOT NULL,
+                training_mode TEXT NOT NULL,
+                training_cutoff_ms INTEGER NOT NULL,
+                n_raw INTEGER NOT NULL DEFAULT 0,
+                n_eff REAL NOT NULL DEFAULT 0.0,
+                feature_cols_json TEXT NOT NULL,
+                validation_metrics_json TEXT NOT NULL,
+                cost_stress_metrics_json TEXT NOT NULL,
+                promotion_decision TEXT NOT NULL,
+                promotion_reason TEXT NOT NULL,
+                artifact_path TEXT,
+                created_at_ms INTEGER NOT NULL,
+                created_at_iso TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ml_model_hist_time
+            ON crypto_ml_model_history (created_at_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_ml_model_hist_id
+            ON crypto_ml_model_history (model_id);
+
+            CREATE TABLE IF NOT EXISTS crypto_ml_predictions (
+                candidate_id TEXT PRIMARY KEY,
+                strategy_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                direction TEXT,
+                event_timestamp_ms INTEGER NOT NULL,
+                model_id TEXT,
+                feature_schema_version TEXT,
+                prediction_probability REAL,
+                threshold REAL,
+                ml_recommendation TEXT NOT NULL,
+                feature_quality_status TEXT NOT NULL,
+                missing_features_json TEXT DEFAULT '[]',
+                signal_decision TEXT NOT NULL,
+                dispatch_outcome TEXT NOT NULL DEFAULT 'PENDING',
+                dispatch_reason TEXT,
+                position_id TEXT,
+                trade_outcome_pnl REAL,
+                trade_exit_reason TEXT,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ml_pred_model
+            ON crypto_ml_predictions (model_id, event_timestamp_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_ml_pred_strat
+            ON crypto_ml_predictions (strategy_id, event_timestamp_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_ml_pred_time
+            ON crypto_ml_predictions (event_timestamp_ms DESC);
             """)
 
             # Run migrations for derivatives state
@@ -256,6 +312,9 @@ class SQLiteStore:
             self._add_column_if_missing(conn, "crypto_candidate_ledger", "conversion_rate_applied", "REAL DEFAULT 89.50")
             self._add_column_if_missing(conn, "crypto_candidate_ledger", "research_venue", "TEXT DEFAULT 'BINANCE'")
             self._add_column_if_missing(conn, "crypto_candidate_ledger", "execution_venue", "TEXT DEFAULT 'DELTA_INDIA'")
+            self._add_column_if_missing(conn, "crypto_candidate_ledger", "signal_decision", "TEXT")
+            self._add_column_if_missing(conn, "crypto_candidate_ledger", "dispatch_status", "TEXT")
+            self._add_column_if_missing(conn, "crypto_candidate_ledger", "dispatch_reason", "TEXT")
 
             # Run migrations for paper positions
             self._add_column_if_missing(conn, "crypto_paper_positions", "qty_base", "REAL DEFAULT 0.0")
@@ -418,6 +477,8 @@ class SQLiteStore:
             return [dict(r) for r in reversed(rows)]
 
     def insert_candidate(self, c: CandidateRecord):
+        sig_decision = c.decision
+        disp_status = "PENDING" if c.decision == "ACCEPT" else "NOT_DISPATCHED"
         with self._get_connection() as conn:
             conn.execute("""
             INSERT INTO crypto_candidate_ledger (
@@ -430,8 +491,8 @@ class SQLiteStore:
                 research_venue, execution_venue,
                 hypothetical_entry, hypothetical_exit, hypothetical_pnl,
                 actual_paper_entry, actual_paper_exit, actual_pnl,
-                created_at_iso
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at_iso, signal_decision, dispatch_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(candidate_id) DO UPDATE SET
                 decision = excluded.decision,
                 decision_reason = excluded.decision_reason,
@@ -447,7 +508,9 @@ class SQLiteStore:
                 hypothetical_pnl = excluded.hypothetical_pnl,
                 actual_paper_entry = excluded.actual_paper_entry,
                 actual_paper_exit = excluded.actual_paper_exit,
-                actual_pnl = excluded.actual_pnl
+                actual_pnl = excluded.actual_pnl,
+                signal_decision = COALESCE(crypto_candidate_ledger.signal_decision, excluded.signal_decision),
+                dispatch_status = COALESCE(crypto_candidate_ledger.dispatch_status, excluded.dispatch_status)
             """, (
                 c.candidate_id, c.timestamp_ms, c.symbol, c.origin,
                 c.strategy_id, c.strategy_version, c.feature_version, c.parameter_version,
@@ -458,7 +521,7 @@ class SQLiteStore:
                 c.research_venue, c.execution_venue,
                 c.hypothetical_entry, c.hypothetical_exit, c.hypothetical_pnl,
                 c.actual_paper_entry, c.actual_paper_exit, c.actual_pnl,
-                c.created_at_iso
+                c.created_at_iso, sig_decision, disp_status
             ))
             conn.commit()
 
@@ -536,6 +599,9 @@ class SQLiteStore:
 
             CREATE INDEX IF NOT EXISTS idx_paper_pos_desk
             ON crypto_paper_positions (desk, status, opened_at_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_paper_pos_cand
+            ON crypto_paper_positions (candidate_id);
 
             CREATE TABLE IF NOT EXISTS crypto_shadow_orders (
                 shadow_order_id   TEXT PRIMARY KEY,
@@ -651,19 +717,48 @@ class SQLiteStore:
         entry_price: Optional[float] = None,
         exit_price: Optional[float] = None,
         pnl: Optional[float] = None,
+        position_id: Optional[str] = None,
+        exit_reason: Optional[str] = None,
     ):
         with self._get_connection() as conn:
             cur = conn.cursor()
             if entry_price is not None:
                 cur.execute(
-                    "UPDATE crypto_candidate_ledger SET actual_paper_entry = ? WHERE candidate_id = ?",
+                    "UPDATE crypto_candidate_ledger SET actual_paper_entry = ?, dispatch_status = 'EXECUTED' WHERE candidate_id = ?",
                     (entry_price, candidate_id)
+                )
+                cur.execute(
+                    "UPDATE crypto_ml_predictions SET dispatch_outcome = 'EXECUTED', position_id = COALESCE(?, position_id) WHERE candidate_id = ?",
+                    (position_id, candidate_id)
                 )
             if exit_price is not None:
                 cur.execute(
                     "UPDATE crypto_candidate_ledger SET actual_paper_exit = ?, actual_pnl = ? WHERE candidate_id = ?",
                     (exit_price, pnl, candidate_id)
                 )
+                cur.execute(
+                    "UPDATE crypto_ml_predictions SET trade_outcome_pnl = ?, trade_exit_reason = COALESCE(?, trade_exit_reason) WHERE candidate_id = ?",
+                    (pnl, exit_reason, candidate_id)
+                )
+            conn.commit()
+
+    def update_candidate_dispatch_status(
+        self,
+        candidate_id: str,
+        dispatch_status: str,
+        dispatch_reason: Optional[str] = None,
+    ):
+        """Records non-rejection dispatch status (e.g. SHADOW_RECORDED, RESTING, FAILED) without altering signal_decision."""
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE crypto_candidate_ledger SET dispatch_status = ?, dispatch_reason = COALESCE(?, dispatch_reason) WHERE candidate_id = ?",
+                (dispatch_status, dispatch_reason, candidate_id)
+            )
+            cur.execute(
+                "UPDATE crypto_ml_predictions SET dispatch_outcome = ?, dispatch_reason = COALESCE(?, dispatch_reason) WHERE candidate_id = ?",
+                (dispatch_status, dispatch_reason, candidate_id)
+            )
             conn.commit()
 
     def update_candidate_rejection(
@@ -677,13 +772,101 @@ class SQLiteStore:
             cur.execute(
                 """
                 UPDATE crypto_candidate_ledger 
-                SET decision = 'REJECT', 
-                    decision_reason = decision_reason || ' | DISPATCH_REJECT: ' || ?
+                SET signal_decision = COALESCE(signal_decision, decision),
+                    decision = 'REJECT', 
+                    decision_reason = decision_reason || ' | DISPATCH_REJECT: ' || ?,
+                    dispatch_status = 'REJECTED',
+                    dispatch_reason = ?
                 WHERE candidate_id = ?
                 """,
+                (rejection_reason, rejection_reason, candidate_id)
+            )
+            cur.execute(
+                "UPDATE crypto_ml_predictions SET dispatch_outcome = 'REJECTED', dispatch_reason = ? WHERE candidate_id = ?",
                 (rejection_reason, candidate_id)
             )
             conn.commit()
+
+    def insert_ml_model_history(self, record: dict):
+        """Appends a champion/challenger model history record."""
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO crypto_ml_model_history (
+                    model_id, role, feature_schema_version, training_mode,
+                    training_cutoff_ms, n_raw, n_eff, feature_cols_json,
+                    validation_metrics_json, cost_stress_metrics_json,
+                    promotion_decision, promotion_reason, artifact_path,
+                    created_at_ms, created_at_iso
+                ) VALUES (
+                    :model_id, :role, :feature_schema_version, :training_mode,
+                    :training_cutoff_ms, :n_raw, :n_eff, :feature_cols_json,
+                    :validation_metrics_json, :cost_stress_metrics_json,
+                    :promotion_decision, :promotion_reason, :artifact_path,
+                    :created_at_ms, :created_at_iso
+                )
+                """,
+                record,
+            )
+            conn.commit()
+
+    def get_ml_model_history(self, limit: int = 50) -> List[dict]:
+        with self._get_connection() as conn:
+            cur = conn.execute(
+                "SELECT * FROM crypto_ml_model_history ORDER BY created_at_ms DESC, id DESC LIMIT ?",
+                (limit,),
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+    def upsert_ml_prediction(self, record: dict):
+        """Stores a structured non-blocking ML shadow prediction record."""
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO crypto_ml_predictions (
+                    candidate_id, strategy_id, symbol, direction, event_timestamp_ms,
+                    model_id, feature_schema_version, prediction_probability, threshold,
+                    ml_recommendation, feature_quality_status, missing_features_json,
+                    signal_decision, dispatch_outcome, dispatch_reason,
+                    position_id, trade_outcome_pnl, trade_exit_reason, created_at_ms
+                ) VALUES (
+                    :candidate_id, :strategy_id, :symbol, :direction, :event_timestamp_ms,
+                    :model_id, :feature_schema_version, :prediction_probability, :threshold,
+                    :ml_recommendation, :feature_quality_status, :missing_features_json,
+                    :signal_decision, :dispatch_outcome, :dispatch_reason,
+                    :position_id, :trade_outcome_pnl, :trade_exit_reason, :created_at_ms
+                )
+                ON CONFLICT(candidate_id) DO UPDATE SET
+                    dispatch_outcome = COALESCE(crypto_ml_predictions.dispatch_outcome, excluded.dispatch_outcome),
+                    position_id = COALESCE(crypto_ml_predictions.position_id, excluded.position_id),
+                    trade_outcome_pnl = COALESCE(crypto_ml_predictions.trade_outcome_pnl, excluded.trade_outcome_pnl),
+                    trade_exit_reason = COALESCE(crypto_ml_predictions.trade_exit_reason, excluded.trade_exit_reason)
+                """,
+                record,
+            )
+            conn.commit()
+
+    def get_ml_predictions(
+        self,
+        model_id: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[dict]:
+        with self._get_connection() as conn:
+            clauses, params = [], []
+            if model_id:
+                clauses.append("model_id = ?")
+                params.append(model_id)
+            if strategy_id:
+                clauses.append("strategy_id = ?")
+                params.append(strategy_id)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(limit)
+            cur = conn.execute(
+                f"SELECT * FROM crypto_ml_predictions {where} ORDER BY event_timestamp_ms DESC LIMIT ?",
+                params,
+            )
+            return [dict(r) for r in cur.fetchall()]
 
     def get_paper_positions(
         self,

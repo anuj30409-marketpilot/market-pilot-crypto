@@ -129,33 +129,43 @@ class MLRetrainingEngine:
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         last_trained = (now_utc - datetime.timedelta(hours=now_utc.hour, minutes=now_utc.minute)).strftime("%Y-%m-%dT00:00:00Z")
 
-        # Check if an empirical model artifact exists
+        # Check if a schema-compatible empirical model artifact exists
         model_artifact = DATA_DIR / "models" / "meta_model_active.json"
         if model_artifact.exists():
             try:
                 from ml.feature_store import MetaLabelModel
+                from ml.inference import is_model_schema_compatible
                 model = MetaLabelModel.load(model_artifact)
-                status_payload = {
-                    "status": "ACTIVE",
-                    "engine_version": "v2.2-FEATURE-STORE",
-                    "active_model_id": model.model_id,
-                    "last_trained_at_utc": datetime.datetime.fromtimestamp(model.trained_at_ms / 1000.0, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if model.trained_at_ms else last_trained,
-                    "next_retrain_at_utc": get_next_monday_utc(),
-                    "cadence": "WEEKLY_MONDAY_0000_UTC",
-                    "dataset_vitals": {
-                        "total_bars_evaluated": bars_count,
-                        "candidate_records": cands_count,
-                        "real_trades_recorded": trades_count,
-                        "effective_sample_size_neff": n_eff,
-                        "positive_meta_label_ratio": None,
-                        "regime_coverage": regimes,
-                    },
-                    "validation_metrics": model.validation_metrics,
-                    "drift_monitor": {
-                        "feature_psi_24h": None,
-                        "drift_status": "NORMAL",
-                    },
-                }
+                if not is_model_schema_compatible(model):
+                    logger.warning(
+                        "Existing model %s has incompatible schema (%s); reporting UNVALIDATED.",
+                        model.model_id, getattr(model, "feature_schema_version", "UNKNOWN"),
+                    )
+                    status_payload = None
+                else:
+                    status_payload = {
+                        "status": "ACTIVE",
+                        "engine_version": "v2.3-CANDIDATE-CHALLENGER",
+                        "feature_schema_version": model.feature_schema_version,
+                        "execution_mode": "SHADOW_LOG_ONLY",
+                        "active_model_id": model.model_id,
+                        "last_trained_at_utc": datetime.datetime.fromtimestamp(model.trained_at_ms / 1000.0, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if model.trained_at_ms else last_trained,
+                        "next_retrain_at_utc": get_next_monday_utc(),
+                        "cadence": "WEEKLY_MONDAY_0000_UTC",
+                        "dataset_vitals": {
+                            "total_bars_evaluated": bars_count,
+                            "candidate_records": cands_count,
+                            "real_trades_recorded": trades_count,
+                            "effective_sample_size_neff": n_eff,
+                            "positive_meta_label_ratio": None,
+                            "regime_coverage": regimes,
+                        },
+                        "validation_metrics": model.validation_metrics,
+                        "drift_monitor": {
+                            "feature_psi_24h": None,
+                            "drift_status": "NORMAL",
+                        },
+                    }
             except Exception as e:
                 logger.warning("Failed to load active model artifact: %s", e)
                 status_payload = None
@@ -163,10 +173,13 @@ class MLRetrainingEngine:
             status_payload = None
 
         if status_payload is None:
+            from ml.feature_contract import FEATURE_SCHEMA_VERSION
             # Empirical / Unvalidated state: never report fabricated numbers
             status_payload = {
                 "status": "UNVALIDATED",
-                "engine_version": "v2.2-FEATURE-STORE",
+                "engine_version": "v2.3-CANDIDATE-CHALLENGER",
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "execution_mode": "SHADOW_LOG_ONLY",
                 "active_model_id": None,
                 "last_trained_at_utc": None,
                 "next_retrain_at_utc": get_next_monday_utc(),
@@ -192,11 +205,13 @@ class MLRetrainingEngine:
                 },
             }
 
-        # Persist to disk
+        # Persist atomically to disk
         try:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
-            with open(METADATA_FILE, "w", encoding="utf-8") as f:
+            tmp_meta = METADATA_FILE.with_name(f"{METADATA_FILE.name}.tmp.{os.getpid()}")
+            with open(tmp_meta, "w", encoding="utf-8") as f:
                 json.dump(status_payload, f, indent=2)
+            os.replace(tmp_meta, METADATA_FILE)
         except Exception as e:
             logger.warning("Could not persist initial ml_metadata.json: %s", e)
 
@@ -274,13 +289,16 @@ class MLRetrainingEngine:
                 return prior
             return {"feature_psi_24h": None, "drift_status": "ERROR", "evaluated_at_utc": now_iso}
 
-    def run_retraining_cycle(self) -> Dict[str, Any]:
-        """Executes walk-forward meta-model training cycle via MicrostructuralFeatureStore."""
-        logger.info("Initiating ML Walk-Forward Retraining Cycle via Feature Store...")
-        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    def run_retraining_cycle(self, min_events: int = 40) -> Dict[str, Any]:
+        """Executes candidate-conditioned challenger evaluation & shadow-only promotion gate."""
+        import tracemalloc
+        logger.info("Initiating ML Candidate-Conditioned Challenger Cycle via Feature Store...")
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        now_utc = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_ms = int(now_dt.timestamp() * 1000)
 
         current = self.get_status()
-        vitals = current.get("dataset_vitals", {})
+        vitals = dict(current.get("dataset_vitals", {}))
 
         # Refresh dataset counts from database (Futures-only candles, real LIVE_PAPER trades)
         if os.path.exists(self.db_path):
@@ -300,80 +318,148 @@ class MLRetrainingEngine:
             except Exception as e:
                 logger.warning("Error refreshing DB vitals during retraining: %s", e)
 
-        # Amendment 3: Data Sufficiency Guard (N >= 1500 bars)
         MIN_RETRAIN_BARS = 1500
         bars_count = vitals.get("total_bars_evaluated", 0)
 
-        validation_metrics = current.get("validation_metrics", {
+        validation_metrics = dict(current.get("validation_metrics", {
             "oos_roc_auc": None,
             "brier_score": None,
             "net_expectancy_bps": None,
             "walk_forward_efficiency": None,
             "cost_stress_2x_passed": None,
-        })
+        }))
 
         training_succeeded = False
-        trained_model_id: Optional[str] = None
-        if bars_count >= MIN_RETRAIN_BARS:
-            try:
+        challenger_status = "INSUFFICIENT_DATA" if bars_count < MIN_RETRAIN_BARS else "FAILED"
+        promotion_decision = "NO_CHANGE"
+        promotion_reason = "Insufficient Futures candle bars" if bars_count < MIN_RETRAIN_BARS else "Challenger training did not run"
+        challenger_model_id: Optional[str] = None
+        challenger_artifact_path: Optional[str] = None
+        promoted_model_id: Optional[str] = None
+        cost_stress_metrics: Dict[str, Any] = {}
+        n_raw = 0
+        n_eff = 0.0
+        training_cutoff_ms = 0
+        peak_mem_mb = 0.0
+
+        from ml.feature_contract import FEATURE_SCHEMA_VERSION, FEATURE_COLS_V2
+
+        started_tm = False
+        if not tracemalloc.is_tracing():
+            tracemalloc.start()
+            started_tm = True
+
+        try:
+            if bars_count >= MIN_RETRAIN_BARS:
                 from ml.feature_store import (
                     MicrostructuralFeatureStore,
-                    train_and_validate_meta_model,
-                    ROUNDTRIP_MAKER_TAKER_FRICTION_BPS,
+                    MetaLabelModel,
+                    evaluate_and_train_candidate_challenger,
                     DEFAULT_EMBARGO_BARS,
                 )
                 store = MicrostructuralFeatureStore(db_path=self.db_path)
-                candles_df, deriv_df = store.load_raw_data(market_type="FUTURES")
-                if len(candles_df) >= MIN_RETRAIN_BARS:
-                    feat_df = store.extract_features(candles_df, deriv_df)
-                    labeled_df = store.apply_triple_barrier_labels(
-                        feat_df,
-                        horizon_bars=5,
-                        tp_bps=22.0,
-                        sl_bps=18.0,
-                        friction_bps=ROUNDTRIP_MAKER_TAKER_FRICTION_BPS,
-                    )
-                    feature_cols = [
-                        "ret_1m_bps", "ret_5m_bps", "vol_15m_bps", "parkinson_vol_bps",
-                        "volume_zscore", "taker_buy_ratio", "cvd_acceleration_1m",
-                        "absorption_ratio", "basis_velocity_1m", "funding_zscore",
-                    ]
-                    available_cols = [c for c in feature_cols if c in labeled_df.columns]
-                    cv_results = train_and_validate_meta_model(
-                        labeled_df,
-                        feature_cols=available_cols,
-                        n_splits=5,
-                        horizon_bars=5,
-                        embargo_bars=DEFAULT_EMBARGO_BARS,
-                    )
-                    cost_stress_passed = bool(cv_results["net_expectancy_bps"] > (ROUNDTRIP_MAKER_TAKER_FRICTION_BPS * 1.5))
-                    wfe = round(cv_results["mean_oos_roc_auc"] / 0.55, 2) if cv_results["mean_oos_roc_auc"] > 0 else 0.50
-                    validation_metrics = {
-                        "oos_roc_auc": cv_results["mean_oos_roc_auc"],
-                        "brier_score": cv_results["mean_brier_score"],
-                        "net_expectancy_bps": cv_results["net_expectancy_bps"],
-                        "walk_forward_efficiency": min(1.0, max(0.0, wfe)),
-                        "cost_stress_2x_passed": cost_stress_passed,
-                        "feature_importance": cv_results["feature_importance"],
-                    }
-                    vitals["effective_sample_size_neff"] = cv_results["effective_samples_neff"]
-                    vitals["positive_meta_label_ratio"] = round(float((labeled_df["meta_label"] > 0).mean()), 3)
-                    trained_model_id = getattr(cv_results.get("model"), "model_id", None)
+                ch = evaluate_and_train_candidate_challenger(
+                    store=store,
+                    min_events=min_events,
+                    embargo_bars=DEFAULT_EMBARGO_BARS,
+                )
+                challenger_status = ch.get("status", "FAILED")
+                n_raw = int(ch.get("n_raw", 0))
+                n_eff = float(ch.get("n_eff", 0.0))
+                training_cutoff_ms = int(ch.get("training_cutoff_ms", 0))
+
+                if challenger_status == "OK" and ch.get("model") is not None:
                     training_succeeded = True
-                    logger.info(
-                        "Walk-forward retraining cycle completed. OOS ROC-AUC: %.3f, Net Expectancy: +%.2fbps",
-                        validation_metrics["oos_roc_auc"], validation_metrics["net_expectancy_bps"]
-                    )
-            except Exception as e:
-                logger.warning("Feature store purged CV evaluation encountered error: %s. Preserving current weights.", e)
-        else:
-            logger.info("Dataset has %d bars (< %d minimum). Preserving existing model weights safely.", bars_count, MIN_RETRAIN_BARS)
+                    ch_model = ch["model"]
+                    challenger_model_id = ch_model.model_id
+                    vm = ch["validation_metrics"]
+                    cost_stress_metrics = ch.get("cost_stress_metrics", {})
+
+                    validation_metrics = {
+                        "oos_roc_auc": vm["mean_oos_roc_auc"],
+                        "brier_score": vm["mean_brier_score"],
+                        "base_rate_brier": vm["base_rate_brier"],
+                        "brier_skill_score": vm["brier_skill_score"],
+                        "calibration_ece": vm["calibration_ece"],
+                        "acceptance_rate": vm["acceptance_rate"],
+                        "net_expectancy_bps": vm["net_expectancy_bps"],
+                        "paired_incremental_net_edge_bps": vm["paired_incremental_net_edge_bps"],
+                        "cost_stress_2x_net_expectancy_bps": vm["cost_stress_2x_net_expectancy_bps"],
+                        "walk_forward_efficiency": vm["walk_forward_efficiency"],
+                        "cost_stress_2x_passed": vm["cost_stress_2x_passed"],
+                        "feature_importance": vm["feature_importance"],
+                    }
+                    vitals["effective_sample_size_neff"] = vm["effective_samples_neff"]
+                    vitals["positive_meta_label_ratio"] = vm["positive_base_rate"]
+
+                    # Persist challenger artifact atomically regardless of Gate 1 outcome
+                    ch_dir = DATA_DIR / "models" / "challengers"
+                    ch_path = ch_dir / f"{challenger_model_id}.json"
+                    ch_model.save(ch_path)
+                    challenger_artifact_path = str(ch_path)
+
+                    active_path = DATA_DIR / "models" / "meta_model_active.json"
+                    backup_path = DATA_DIR / "models" / "meta_model_previous.json"
+
+                    if ch.get("gate1_passed"):
+                        # Back up existing active model atomically before shadow-champion swap
+                        if active_path.exists():
+                            try:
+                                prev = MetaLabelModel.load(active_path)
+                                prev.save(backup_path)
+                            except Exception as e:
+                                logger.warning("Could not back up previous active model: %s", e)
+                        ch_model.save(active_path)
+                        promoted_model_id = ch_model.model_id
+                        promotion_decision = "PROMOTED_SHADOW_CHAMPION"
+                        promotion_reason = "Passed all Gate 1 offline OOS, calibration, and 2x friction stress checks (shadow-only; non-blocking)"
+                    else:
+                        promotion_decision = "REJECTED_GATE1_PRESERVED_ACTIVE"
+                        promotion_reason = "; ".join(ch.get("gate1_reasons") or ["Failed Gate 1"])
+                else:
+                    promotion_decision = "NO_CHANGE"
+                    promotion_reason = ch.get("reason", challenger_status)
+        except Exception as e:
+            logger.warning("Challenger evaluation cycle encountered error: %s. Active model preserved.", e)
+            challenger_status = "FAILED"
+            promotion_decision = "ERROR_PRESERVED_ACTIVE"
+            promotion_reason = str(e)
+        finally:
+            if started_tm:
+                _, peak_bytes = tracemalloc.get_traced_memory()
+                peak_mem_mb = round(peak_bytes / (1024 * 1024), 2)
+                tracemalloc.stop()
 
         drift = self.calculate_feature_drift()
 
+        # Append immutable model history record (best-effort on test DBs that may lack full schema)
+        try:
+            from storage.sqlite_store import SQLiteStore
+            if self.db_path and os.path.exists(self.db_path):
+                hist_store = SQLiteStore(db_path=self.db_path)
+                hist_store.insert_ml_model_history({
+                    "model_id": challenger_model_id or f"no_model_{now_ms}",
+                    "role": "CHAMPION_SHADOW" if promoted_model_id else "CHALLENGER",
+                    "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                    "training_mode": "CANDIDATE_CONDITIONED",
+                    "training_cutoff_ms": training_cutoff_ms or now_ms,
+                    "n_raw": n_raw,
+                    "n_eff": round(n_eff, 2),
+                    "feature_cols_json": json.dumps(FEATURE_COLS_V2),
+                    "validation_metrics_json": json.dumps(validation_metrics),
+                    "cost_stress_metrics_json": json.dumps(cost_stress_metrics),
+                    "promotion_decision": promotion_decision,
+                    "promotion_reason": promotion_reason,
+                    "artifact_path": challenger_artifact_path,
+                    "created_at_ms": now_ms,
+                    "created_at_iso": now_utc,
+                })
+        except Exception as e:
+            logger.debug("Model history persistence skipped: %s", e)
+
         existing_model_id = current.get("active_model_id")
         existing_last_trained = current.get("last_trained_at_utc")
-        active_model_id = trained_model_id or existing_model_id
+        active_model_id = promoted_model_id or existing_model_id
         if not active_model_id:
             overall_status = "UNVALIDATED"
         elif drift["drift_status"] == "DRIFT_ALERT":
@@ -383,22 +469,31 @@ class MLRetrainingEngine:
 
         updated_payload = {
             "status": overall_status,
-            "training_status": "SUCCESS" if training_succeeded else ("INSUFFICIENT_DATA" if bars_count < MIN_RETRAIN_BARS else "FAILED"),
-            "engine_version": "v2.2-FEATURE-STORE",
+            "training_status": challenger_status if not training_succeeded else "SUCCESS",
+            "engine_version": "v2.3-CANDIDATE-CHALLENGER",
+            "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "execution_mode": "SHADOW_LOG_ONLY",
             "active_model_id": active_model_id,
-            "last_trained_at_utc": now_utc if training_succeeded else existing_last_trained,
+            "last_challenger_id": challenger_model_id,
+            "promotion_decision": promotion_decision,
+            "promotion_reason": promotion_reason,
+            "last_trained_at_utc": now_utc if promoted_model_id else existing_last_trained,
             "next_retrain_at_utc": get_next_monday_utc(),
             "cadence": "WEEKLY_MONDAY_0000_UTC",
+            "peak_traced_mb": peak_mem_mb,
             "dataset_vitals": vitals,
             "validation_metrics": validation_metrics,
             "drift_monitor": drift,
         }
 
         try:
-            with open(METADATA_FILE, "w", encoding="utf-8") as f:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            tmp_meta = METADATA_FILE.with_name(f"{METADATA_FILE.name}.tmp.{os.getpid()}")
+            with open(tmp_meta, "w", encoding="utf-8") as f:
                 json.dump(updated_payload, f, indent=2)
+            os.replace(tmp_meta, METADATA_FILE)
             self.metadata = updated_payload
-            logger.info("ML retraining metadata successfully updated: %s", METADATA_FILE)
+            logger.info("ML retraining metadata successfully updated atomically: %s", METADATA_FILE)
         except Exception as e:
             logger.error("Failed to persist updated ml_metadata.json: %s", e)
 

@@ -54,6 +54,10 @@ class SymbolDerivativesTracker:
         self.recent_lows: List[float] = []
         self.recent_volumes: List[float] = []
         self.recent_open_times: List[int] = []
+        self.recent_taker_buy_volumes: List[float] = []
+        self.recent_deriv_times: List[int] = []
+        self.recent_deriv_basis_bps: List[float] = []
+        self.recent_deriv_funding_rates: List[float] = []
 
     def update_open_interest(self, oi: float, now_ms: int):
         if self.open_interest > 0:
@@ -114,6 +118,7 @@ class SymbolDerivativesTracker:
             self.recent_lows.append(c.low)
             self.recent_volumes.append(c.volume)
             self.recent_open_times.append(c.open_time_ms)
+            self.recent_taker_buy_volumes.append(taker_buy)
         else:
             # Update the in-progress 1m candle bar
             if self.recent_cvd_notionals:
@@ -122,6 +127,10 @@ class SymbolDerivativesTracker:
             self.recent_highs[-1] = max(self.recent_highs[-1], c.high)
             self.recent_lows[-1] = min(self.recent_lows[-1], c.low)
             self.recent_volumes[-1] = c.volume
+            if self.recent_taker_buy_volumes:
+                self.recent_taker_buy_volumes[-1] = taker_buy
+            else:
+                self.recent_taker_buy_volumes.append(taker_buy)
             if self.recent_open_times:
                 self.recent_open_times[-1] = c.open_time_ms
             else:
@@ -136,6 +145,8 @@ class SymbolDerivativesTracker:
             self.recent_volumes.pop(0)
             if self.recent_open_times:
                 self.recent_open_times.pop(0)
+            if self.recent_taker_buy_volumes:
+                self.recent_taker_buy_volumes.pop(0)
 
     def update_from_spot_candle(self, c: Candle1m):
         """Updates spot flow metrics from completed or in-progress Spot 1m bar."""
@@ -407,9 +418,23 @@ class DerivativesEngine:
                             tracker.recent_lows.append(l)
                             tracker.recent_volumes.append(v)
                             tracker.recent_open_times.append(open_time)
+                            tracker.recent_taker_buy_volumes.append(taker_buy)
                             tracker.recent_cvd_notionals.append(cvd_1m * c)
                         if len(tracker.recent_cvd_notionals) > 60:
                             tracker.recent_cvd_notionals = tracker.recent_cvd_notionals[-60:]
+                        # Seed recent closed derivatives snapshots from SQLite (read-only) for ML basis/funding parity
+                        try:
+                            deriv_rows = sqlite_store.get_latest_derivatives_state(symbol.upper(), limit=320)
+                            for dr in deriv_rows:
+                                tracker.recent_deriv_times.append(int(dr["state_time_ms"]))
+                                tracker.recent_deriv_basis_bps.append(float(dr.get("basis_bps", 0.0)))
+                                tracker.recent_deriv_funding_rates.append(float(dr.get("funding_rate", 0.0)))
+                            if len(tracker.recent_deriv_times) > 500:
+                                tracker.recent_deriv_times = tracker.recent_deriv_times[-500:]
+                                tracker.recent_deriv_basis_bps = tracker.recent_deriv_basis_bps[-500:]
+                                tracker.recent_deriv_funding_rates = tracker.recent_deriv_funding_rates[-500:]
+                        except Exception:
+                            pass
                         tracker.last_candle_time_ms = int(bars[-1][0])
                         tracker.mark_price = float(bars[-1][4])
                         if tracker.recent_cvd_notionals:
@@ -469,12 +494,21 @@ class DerivativesEngine:
     def handle_candle_update(self, candle: Candle1m, quarantine_state: str = "NORMAL"):
         upper = candle.symbol.upper()
         if upper in self.trackers:
-            self.trackers[upper].update_from_candle(candle)
+            tracker = self.trackers[upper]
+            tracker.update_from_candle(candle)
             # Write snapshot to SQLite on closed candle
             if candle.is_closed:
-                state = self.trackers[upper].get_state(quarantine_state)
+                state = tracker.get_state(quarantine_state)
                 if state:
                     sqlite_store.upsert_derivatives_state(state)
+                    if not tracker.recent_deriv_times or tracker.recent_deriv_times[-1] != state.state_time_ms:
+                        tracker.recent_deriv_times.append(state.state_time_ms)
+                        tracker.recent_deriv_basis_bps.append(state.basis_bps)
+                        tracker.recent_deriv_funding_rates.append(state.funding_rate)
+                        if len(tracker.recent_deriv_times) > 500:
+                            tracker.recent_deriv_times.pop(0)
+                            tracker.recent_deriv_basis_bps.pop(0)
+                            tracker.recent_deriv_funding_rates.pop(0)
 
     def handle_spot_candle_update(self, candle: Candle1m):
         upper = candle.symbol.upper()

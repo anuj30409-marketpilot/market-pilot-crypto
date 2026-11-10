@@ -435,6 +435,20 @@ class PaperDispatcher:
 
         return "LONG"
 
+    @staticmethod
+    def _record_dispatch_rejection(candidate_id: str, reason: str) -> None:
+        try:
+            sqlite_store.update_candidate_rejection(candidate_id=candidate_id, rejection_reason=reason)
+        except Exception as e:
+            logger.debug("Candidate rejection telemetry update skipped for %s: %s", candidate_id, e)
+
+    @staticmethod
+    def _record_dispatch_status(candidate_id: str, status: str, reason: Optional[str] = None) -> None:
+        try:
+            sqlite_store.update_candidate_dispatch_status(candidate_id=candidate_id, dispatch_status=status, dispatch_reason=reason)
+        except Exception as e:
+            logger.debug("Candidate dispatch status telemetry update skipped for %s: %s", candidate_id, e)
+
     async def dispatch_candidate(
         self,
         candidate: CandidateRecord,
@@ -453,13 +467,16 @@ class PaperDispatcher:
                 "Paper dispatcher rejected %s (%s): net edge %.2f bps < minimum %.2f bps hurdle",
                 candidate.candidate_id, candidate.strategy_id, cand_net_edge, min_net_edge_bps
             )
-            return {"status": "REJECTED", "reason": f"INSUFFICIENT_NET_EDGE_{cand_net_edge:.1f}BPS_LT_10BPS"}
+            reason = f"INSUFFICIENT_NET_EDGE_{cand_net_edge:.1f}BPS_LT_10BPS"
+            self._record_dispatch_rejection(candidate.candidate_id, reason)
+            return {"status": "REJECTED", "reason": reason}
 
         # Gate: Auditor Amendment 1 — Strategies SH2 & SH3 operate in Shadow Forward-Walk Discovery Mode
         # Logs accepted/rejected candidates to SQLite candidate ledger without consuming Epoch 2 capital
         if candidate.strategy_id in ("STRAT_SUPERHUMAN_CROSS_VENUE_V1", "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1") and not candidate.candidate_id.startswith("TEST-DISPATCH"):
             logger.info("Paper dispatcher: %s evaluated in Shadow Forward-Walk mode (capital locked per FM-5 / Amendment 1)", candidate.candidate_id)
             shadow_reason = "SH2_SHADOW_DISCOVERY_ACTIVE_PER_FM5" if candidate.strategy_id == "STRAT_SUPERHUMAN_CROSS_VENUE_V1" else "SH3_SHADOW_DISCOVERY_ACTIVE_PER_FM5"
+            self._record_dispatch_status(candidate.candidate_id, "SHADOW_RECORDED", shadow_reason)
             return {"status": "SHADOW_RECORDED", "reason": shadow_reason}
 
         # Gate: Parked Strategies Quarantine (Institutional Restructuring & Auditor Amendment 4)
@@ -471,7 +488,9 @@ class PaperDispatcher:
         }
         if candidate.strategy_id in PARKED_STRATEGIES and not candidate.candidate_id.startswith("TEST-DISPATCH"):
             logger.info("Paper dispatcher rejected %s: strategy %s is PARKED", candidate.candidate_id, candidate.strategy_id)
-            return {"status": "REJECTED", "reason": f"STRATEGY_PARKED_{candidate.strategy_id}"}
+            reason = f"STRATEGY_PARKED_{candidate.strategy_id}"
+            self._record_dispatch_rejection(candidate.candidate_id, reason)
+            return {"status": "REJECTED", "reason": reason}
 
         # Gate: Macro Calendar Volatility Guard (Auditor Approved)
         # Lock out new swing entries +/- 30m around high-kurtosis macro events (FOMC, CPI, NFP)
@@ -479,13 +498,16 @@ class PaperDispatcher:
         in_macro_window, macro_event = is_macro_volatility_window(candidate.timestamp_ms)
         if in_macro_window and not candidate.candidate_id.startswith("TEST-DISPATCH"):
             logger.info("Paper dispatcher rejected %s: Macro volatility window active (%s)", candidate.candidate_id, macro_event)
-            return {"status": "REJECTED", "reason": f"REJECT_MACRO_VOLATILITY_WINDOW_{macro_event}"}
+            reason = f"REJECT_MACRO_VOLATILITY_WINDOW_{macro_event}"
+            self._record_dispatch_rejection(candidate.candidate_id, reason)
+            return {"status": "REJECTED", "reason": reason}
 
         # Gate: Spot Telemetry Freshness & Leverage Trap Shield Guard (Auditor Approved)
         from collectors.derivatives import derivatives_engine
         tracker = derivatives_engine.trackers.get(candidate.symbol.upper())
         if tracker and tracker.is_spot_telemetry_stale(candidate.timestamp_ms) and not candidate.candidate_id.startswith("TEST-DISPATCH"):
             logger.warning("Paper dispatcher rejected %s: Spot telemetry stale (>120s) on %s", candidate.candidate_id, candidate.symbol)
+            self._record_dispatch_rejection(candidate.candidate_id, "REJECT_SPOT_TELEMETRY_STALE")
             return {"status": "REJECTED", "reason": "REJECT_SPOT_TELEMETRY_STALE"}
 
         now_ms = now_utc_ms()
@@ -504,13 +526,17 @@ class PaperDispatcher:
 
         # 2. Get live orderbook
         if symbol not in orderbooks:
-            return {"status": "REJECTED", "reason": f"Orderbook unavailable for {symbol}"}
+            reason = f"Orderbook unavailable for {symbol}"
+            self._record_dispatch_rejection(candidate.candidate_id, reason)
+            return {"status": "REJECTED", "reason": reason}
         
         try:
             ob = orderbooks[symbol].get_snapshot()
             mid_price = ob.mid_price
         except Exception as e:
-            return {"status": "REJECTED", "reason": f"Orderbook snapshot error: {e}"}
+            reason = f"Orderbook snapshot error: {e}"
+            self._record_dispatch_rejection(candidate.candidate_id, reason)
+            return {"status": "REJECTED", "reason": reason}
 
         # 3. Calculate Risk-as-Loss Position Sizing
         notional_usdt, sl_pct, tp_pct, max_hold_ms = self.calculate_position_size(
@@ -580,9 +606,11 @@ class PaperDispatcher:
                     "Paper dispatcher rejected %s: Cross-desk symbol concurrency on %s already held by %s desk",
                     candidate.candidate_id, symbol, pos_desk
                 )
+                reason = f"REJECT_CROSS_DESK_SYMBOL_MUTEX ({symbol} already held by {pos_desk} desk)"
+                self._record_dispatch_rejection(candidate.candidate_id, reason)
                 return {
                     "status": "REJECTED",
-                    "reason": f"REJECT_CROSS_DESK_SYMBOL_MUTEX ({symbol} already held by {pos_desk} desk)"
+                    "reason": reason
                 }
 
         # 4b. Live Exchange Exposure Check: verify exchange does not already hold this symbol
@@ -592,9 +620,11 @@ class PaperDispatcher:
                 matching_live = [p for p in live_positions if p.symbol.upper() == symbol.upper() and p.qty_base > 0.0]
                 if matching_live:
                     logger.warning("Paper dispatcher rejected %s: Live exchange position already exists on %s (qty=%.4f)", candidate.candidate_id, symbol, matching_live[0].qty_base)
+                    reason = f"RISK_REJECT_EXCHANGE_POSITION_ALREADY_EXISTS (Exchange already holds {matching_live[0].qty_base:.4f} contracts of {symbol})"
+                    self._record_dispatch_rejection(candidate.candidate_id, reason)
                     return {
                         "status": "REJECTED",
-                        "reason": f"RISK_REJECT_EXCHANGE_POSITION_ALREADY_EXISTS (Exchange already holds {matching_live[0].qty_base:.4f} contracts of {symbol})"
+                        "reason": reason
                     }
             except Exception as e:
                 logger.warning("Could not verify live exchange positions during dispatch: %s", e)
@@ -608,9 +638,11 @@ class PaperDispatcher:
         )
         if not acquired:
             logger.warning("Paper dispatcher rejected %s: Distributed symbol reservation blocked: %s", candidate.candidate_id, res_msg)
+            reason = f"RISK_REJECT_SYMBOL_RESERVED ({res_msg})"
+            self._record_dispatch_rejection(candidate.candidate_id, reason)
             return {
                 "status": "REJECTED",
-                "reason": f"RISK_REJECT_SYMBOL_RESERVED ({res_msg})"
+                "reason": reason
             }
 
         try:
@@ -628,6 +660,7 @@ class PaperDispatcher:
 
             if not allowed:
                 logger.warning("Paper dispatcher risk check failed for %s (%s): %s", candidate.candidate_id, strat_id, risk_reason)
+                self._record_dispatch_rejection(candidate.candidate_id, risk_reason)
                 return {"status": "REJECTED", "reason": risk_reason}
 
             # 5. Calculate SL and TP prices
@@ -692,6 +725,7 @@ class PaperDispatcher:
                         "Order %s submitted and RESTING on orderbook (unfilled). Awaiting execution fill before hydration.",
                         client_order_id
                     )
+                    self._record_dispatch_status(candidate.candidate_id, "RESTING", client_order_id)
                     return {
                         "status": "RESTING",
                         "order_id": res.exchange_order_id,
@@ -702,6 +736,7 @@ class PaperDispatcher:
                     }
                 err_msg = res.error or f"Order status {res.status}"
                 logger.error("Broker execution error for %s: %s", candidate.candidate_id, err_msg)
+                self._record_dispatch_status(candidate.candidate_id, "FAILED", err_msg)
                 return {"status": "FAILED", "reason": err_msg}
 
             # Guaranteed: res.is_success == True and res.executed_qty_base > 0
@@ -752,7 +787,8 @@ class PaperDispatcher:
             candidate.actual_paper_entry = exec_result.get("entry_price")
             sqlite_store.update_candidate_paper_execution(
                 candidate_id=candidate.candidate_id,
-                entry_price=exec_result.get("entry_price")
+                entry_price=exec_result.get("entry_price"),
+                position_id=exec_result.get("position_id"),
             )
 
             # Trigger asynchronous, non-blocking shadow dispatch to Delta Testnet (Phase 2)

@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Comprehensive Verification Suite for Targeted ML Reliability Implementation (Sections B-G).
+
+Tests:
+1. Train-serve causal feature parity (completed bars only, gap checks, ddof=1, explicit missingness).
+2. Incompatible schema version refusal (never silently load v1 weights onto v2 features).
+3. LONG/SHORT direction handling & ratchet-aware swing outcome labeling + 2x cost stress.
+4. Tie-aware O(N log N) ROC-AUC exactness vs O(N^2) reference + PurgedKFold [t0, t1] interval purging.
+5. Bounded DB reads + peak retraining memory profiling under tracemalloc.
+6. Gate 1 failure preserves active model + atomic persistence + backup/rollback + model history.
+7. Non-blocking shadow predictions across S4, SH1, SH4 (even with missing model/features).
+8. Ledger integrity: all dispatcher rejections + liquidation PnL attribution + signal vs dispatch separation.
+"""
+import asyncio
+import json
+import math
+import os
+import sqlite3
+import sys
+import tempfile
+import tracemalloc
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from core.clock import now_utc_ms, ms_to_iso
+from core.contracts import DerivativesState, OrderbookSnapshot, CandidateRecord
+from collectors.derivatives import SymbolDerivativesTracker
+from collectors.orderbook import BoundedOrderbook
+from ml.feature_contract import (
+    FEATURE_SCHEMA_VERSION,
+    FEATURE_COLS_V2,
+    CANDLE_STEP_MS,
+    compute_causal_features_df,
+    compute_inference_feature_vector,
+    compute_roc_auc_fast,
+)
+from ml.feature_store import (
+    MicrostructuralFeatureStore,
+    MetaLabelModel,
+    PurgedKFold,
+    rollback_active_model,
+    _simulate_ratchet_swing_outcome,
+    evaluate_and_train_candidate_challenger,
+)
+import ml.inference as inf_mod
+import ml.retraining_engine as re_mod
+from paper.dispatcher import paper_dispatcher
+from paper.paper_engine import paper_engine, PaperPosition
+from storage.sqlite_store import SQLiteStore
+
+
+def _build_synthetic_market(n_bars: int = 360, t0: int = 1_793_500_000_000, gap_idx: int = None):
+    candles = []
+    derivs = []
+    px = 80_000.0
+    for i in range(n_bars):
+        ts = t0 + i * CANDLE_STEP_MS
+        if gap_idx is not None and i >= gap_idx:
+            ts += 5 * CANDLE_STEP_MS  # 5m outage gap
+        px = px * (1.0 + 0.0005 * math.sin(i * 0.21) + 0.0002 * math.cos(i * 0.07))
+        h = px * (1.0 + 0.0006 + 0.0002 * abs(math.sin(i)))
+        l = px * (1.0 - 0.0005 - 0.0002 * abs(math.cos(i)))
+        vol = 120.0 + 30.0 * math.sin(i * 0.3)
+        tb = vol * (0.45 + 0.15 * math.sin(i * 0.19))
+        candles.append({
+            "timestamp_ms": ts,
+            "symbol": "BTCUSDT",
+            "market_type": "FUTURES",
+            "open": px * 0.9999,
+            "high": h,
+            "low": l,
+            "close": px,
+            "volume": vol,
+            "taker_buy_base_volume": tb,
+        })
+        derivs.append({
+            "timestamp_ms": ts,
+            "symbol": "BTCUSDT",
+            "mark_price": px,
+            "index_price": px * (1.0 - 0.0001 * math.sin(i * 0.13)),
+            "basis_bps": 1.0 * math.sin(i * 0.13),
+            "funding_rate": 0.0001 + 0.00005 * math.cos(i * 0.05),
+            "cvd_1m": tb - (vol - tb),
+            "taker_buy_ratio_1m": tb / vol,
+        })
+    return pd.DataFrame(candles), pd.DataFrame(derivs)
+
+
+class TestMLReliabilityV2(unittest.TestCase):
+
+    def test_01_exact_train_serve_feature_parity_and_incomplete_bar_exclusion(self):
+        """Training batch DF and online tracker inference must match to <=1e-10 and exclude in-progress bar."""
+        c_df, d_df = _build_synthetic_market(n_bars=320, gap_idx=120)
+        # Eval timestamp sits 25s INSIDE the final bar (bar 319 is incomplete; bar 318 is last completed)
+        last_completed_open = int(c_df.iloc[-2]["timestamp_ms"])
+        in_progress_open = int(c_df.iloc[-1]["timestamp_ms"])
+        eval_ts_ms = in_progress_open + 25_000  # 25s into bar 319
+
+        # 1) Training side on historical completed bars strictly <= last_completed_open
+        train_df = compute_causal_features_df(c_df[c_df["timestamp_ms"] <= last_completed_open], d_df, direction="LONG")
+        train_row = train_df.iloc[-1]
+
+        # 2) Online inference side via SymbolDerivativesTracker (including the in-progress bar 319!)
+        tracker = SymbolDerivativesTracker("BTCUSDT")
+        tracker.recent_open_times = [int(x) for x in c_df["timestamp_ms"]]
+        tracker.recent_closes = [float(x) for x in c_df["close"]]
+        tracker.recent_highs = [float(x) for x in c_df["high"]]
+        tracker.recent_lows = [float(x) for x in c_df["low"]]
+        tracker.recent_volumes = [float(x) for x in c_df["volume"]]
+        tracker.recent_taker_buy_volumes = [float(x) for x in c_df["taker_buy_base_volume"]]
+        # Corrupt the in-progress bar massively to prove it is strictly ignored at inference
+        tracker.recent_closes[-1] = 999_999.0
+        tracker.recent_highs[-1] = 1_500_000.0
+        tracker.recent_volumes[-1] = 1.0
+
+        tracker.recent_deriv_times = [int(x) for x in d_df["timestamp_ms"]]
+        tracker.recent_deriv_basis_bps = [float(x) for x in d_df["basis_bps"]]
+        tracker.recent_deriv_funding_rates = [float(x) for x in d_df["funding_rate"]]
+
+        inf_feats, missing, quality = inf_mod.extract_inference_features_with_quality(
+            cand_data={"symbol": "BTCUSDT", "direction": "LONG", "timestamp_ms": eval_ts_ms},
+            tracker=tracker,
+            eval_ts_ms=eval_ts_ms,
+        )
+        self.assertEqual(quality, "COMPLETE")
+        self.assertEqual(missing, [])
+        for col in FEATURE_COLS_V2:
+            self.assertAlmostEqual(
+                float(inf_feats[col]),
+                float(train_row[col]),
+                places=10,
+                msg=f"Train-serve parity mismatch on {col}",
+            )
+
+        # 3) Explicit missingness check: remove derivatives -> must report DEGRADED with explicit missing columns
+        tracker.recent_deriv_times = []
+        tracker.recent_deriv_basis_bps = []
+        tracker.recent_deriv_funding_rates = []
+        inf_deg, missing_deg, quality_deg = inf_mod.extract_inference_features_with_quality(
+            cand_data={"symbol": "BTCUSDT", "direction": "SHORT", "timestamp_ms": eval_ts_ms},
+            tracker=tracker,
+            eval_ts_ms=eval_ts_ms,
+        )
+        self.assertEqual(quality_deg, "DEGRADED")
+        self.assertIn("basis_velocity_1m", missing_deg)
+        self.assertIn("funding_zscore", missing_deg)
+        self.assertEqual(inf_deg["direction_sign"], -1.0)
+        self.assertTrue(math.isnan(inf_deg["basis_velocity_1m"]))
+
+        # 4) Gap check: right at gap_idx in batch DF, ret_1m_bps must be NaN (never synthetic jump)
+        self.assertTrue(pd.isna(train_df.loc[120, "ret_1m_bps"]))
+
+    def test_02_refuses_incompatible_v1_schema_model(self):
+        """Must refuse loading v1.0-LEGACY model weights onto v2.0-CAUSAL-DIR features."""
+        legacy_path = REPO_ROOT / "data" / "models" / "meta_model_active.json"
+        if legacy_path.exists():
+            raw = MetaLabelModel.load(legacy_path)
+            self.assertEqual(raw.feature_schema_version, "v1.0-LEGACY")
+            loaded = inf_mod.load_active_model(force_reload=True, model_path=legacy_path, require_schema_match=True)
+            self.assertIsNone(loaded, "Incompatible v1 schema artifact must never be silently loaded")
+
+    def test_03_roc_auc_fast_matches_quadratic_with_ties_and_purging(self):
+        """O(N log N) ROC-AUC matches quadratic Mann-Whitney on ties and PurgedKFold purges [t0, t1] overlaps."""
+        rng = np.random.default_rng(7)
+        for _ in range(10):
+            y = rng.integers(0, 2, size=80)
+            scores = np.round(rng.uniform(0.0, 1.0, size=80), 1)  # force many ties
+            pos = scores[y == 1]
+            neg = scores[y == 0]
+            if len(pos) == 0 or len(neg) == 0:
+                continue
+            ref = float((np.sum(pos[:, None] > neg[None, :]) + 0.5 * np.sum(pos[:, None] == neg[None, :])) / (len(pos) * len(neg)))
+            fast = compute_roc_auc_fast(y, scores)
+            self.assertAlmostEqual(fast, ref, places=12)
+
+        # Interval purging across [t0, t1]
+        t0 = np.array([i * 60_000 for i in range(20)], dtype=np.int64)
+        t1 = t0 + np.array([600_000 if i == 2 else 60_000 for i in range(20)], dtype=np.int64)
+        cv = PurgedKFold(n_splits=4, horizon_bars=1, embargo_bars=1)
+        splits = list(cv.split(len(t0), timestamps_ms=t0, exit_timestamps_ms=t1))
+        # Fold 1 has test indices 5..9 (test_t0 = 300_000). Index 2 ends at 120_000+600_000=720_000 >= 300_000 -> MUST BE PURGED!
+        train_1, test_1 = splits[1]
+        self.assertNotIn(2, train_1)
+
+    def test_04_direction_conditioned_ratchet_labeling(self):
+        """Verifies symmetric LONG vs SHORT outcomes with ratchets and 2x friction stress."""
+        ts = np.array([i * 60_000 for i in range(50)], dtype=np.int64)
+        # Monotonic +200 bps rally
+        close = np.array([80_000.0 * (1.0 + 0.0005 * i) for i in range(50)], dtype=float)
+        high = close * 1.0002
+        low = close * 0.9998
+
+        long_out = _simulate_ratchet_swing_outcome(ts, high, low, close, 0, 80_000.0, "LONG", "STRAT_SWING_MOMENTUM_V1")
+        short_out = _simulate_ratchet_swing_outcome(ts, high, low, close, 0, 80_000.0, "SHORT", "STRAT_SWING_MOMENTUM_V1")
+        self.assertEqual(long_out["sim_exit_reason"], "TAKE_PROFIT")
+        self.assertGreater(long_out["net_edge_bps"], 140.0)
+        self.assertLess(long_out["net_edge_stress_2x_bps"], long_out["net_edge_bps"])
+        self.assertEqual(short_out["sim_exit_reason"], "STOP_LOSS")
+        self.assertLess(short_out["net_edge_bps"], -60.0)
+
+    def test_05_gate1_failure_preserves_active_model_rollback_and_bounded_memory(self):
+        """Failed Gate 1 must not overwrite active model; rollback restores previous; tracemalloc stays bounded."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_p = td_p / "retrain.db"
+            store = SQLiteStore(db_path=str(db_p))
+            store.init_paper_tables()
+
+            # Seed 2500 Futures bars + derivs + 50 candidate events (N_eff < 150 -> Gate 1 fails)
+            c_df, d_df = _build_synthetic_market(n_bars=2500, t0=now_utc_ms() - 2600 * 60_000)
+            with store._get_connection() as conn:
+                conn.executemany(
+                    "INSERT INTO crypto_candles_1m VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        (r["symbol"], "FUTURES", int(r["timestamp_ms"]), int(r["timestamp_ms"] + 59999),
+                         float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]),
+                         float(r["volume"]), float(r["volume"] * r["close"]), 100, float(r["taker_buy_base_volume"]),
+                         float(r["taker_buy_base_volume"] * r["close"]), int(r["timestamp_ms"] + 59999), int(r["timestamp_ms"] + 60000))
+                        for _, r in c_df.iterrows()
+                    ],
+                )
+                conn.executemany(
+                    "INSERT INTO crypto_derivatives_state (symbol, mark_price, index_price, basis_bps, open_interest, funding_rate, cvd_1m, taker_buy_ratio_1m, quarantine_state, state_time_ms, created_at_iso) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        ("BTCUSDT", float(r["mark_price"]), float(r["index_price"]), float(r["basis_bps"]), 1000.0,
+                         float(r["funding_rate"]), float(r["cvd_1m"]), float(r["taker_buy_ratio_1m"]), "NORMAL",
+                         int(r["timestamp_ms"]), "2026-11-10T00:00:00Z")
+                        for _, r in d_df.iterrows()
+                    ],
+                )
+                for idx in range(300, 1800, 30):
+                    ts = int(c_df.iloc[idx]["timestamp_ms"]) + 60_000
+                    direction = "LONG" if (idx // 30) % 2 == 0 else "SHORT"
+                    conn.execute(
+                        "INSERT INTO crypto_candidate_ledger (candidate_id, timestamp_ms, symbol, origin, strategy_id, engine_version, model_version, signal_version, decision, decision_reason, created_at_iso, signal_decision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (f"CAND-CH-{idx}", ts, "BTCUSDT", "QUANT", "STRAT_SWING_MOMENTUM_V1", "v2", "m", "v2",
+                         "ACCEPT", f"S4 15m {direction} EMA-pullback", "2026-11-10T00:00:00Z", "ACCEPT"),
+                    )
+                conn.commit()
+
+            models_dir = td_p / "models"
+            models_dir.mkdir(parents=True, exist_ok=True)
+            active_p = models_dir / "meta_model_active.json"
+            prev_p = models_dir / "meta_model_previous.json"
+            meta_p = td_p / "ml_metadata.json"
+
+            sentinel = MetaLabelModel(
+                model_id="SENTINEL_CHAMPION",
+                feature_cols=FEATURE_COLS_V2,
+                weights=[0.0] * (len(FEATURE_COLS_V2) + 1),
+                means=[0.0] * len(FEATURE_COLS_V2),
+                stds=[1.0] * len(FEATURE_COLS_V2),
+                feature_schema_version=FEATURE_SCHEMA_VERSION,
+            )
+            sentinel.save(active_p)
+            sentinel.save(prev_p)
+
+            with patch.object(re_mod, "DATA_DIR", td_p), patch.object(re_mod, "METADATA_FILE", meta_p):
+                eng = re_mod.MLRetrainingEngine(db_path=str(db_p))
+                res = eng.run_retraining_cycle(min_events=20)
+                self.assertEqual(res["training_status"], "SUCCESS")
+                self.assertEqual(res["promotion_decision"], "REJECTED_GATE1_PRESERVED_ACTIVE")
+                self.assertLess(res["peak_traced_mb"], 80.0)
+                # Active model must remain untouched SENTINEL_CHAMPION
+                still_active = MetaLabelModel.load(active_p)
+                self.assertEqual(still_active.model_id, "SENTINEL_CHAMPION")
+
+                # History record appended
+                hist = store.get_ml_model_history(limit=5)
+                self.assertEqual(len(hist), 1)
+                self.assertEqual(hist[0]["promotion_decision"], "REJECTED_GATE1_PRESERVED_ACTIVE")
+
+            # Rollback test
+            corrupted = MetaLabelModel(
+                model_id="BAD_PROMOTED",
+                feature_cols=FEATURE_COLS_V2,
+                weights=[0.1] * (len(FEATURE_COLS_V2) + 1),
+                means=[0.0] * len(FEATURE_COLS_V2),
+                stds=[1.0] * len(FEATURE_COLS_V2),
+                feature_schema_version=FEATURE_SCHEMA_VERSION,
+            )
+            corrupted.save(active_p)
+            restored = rollback_active_model(active_path=active_p, backup_path=prev_p)
+            self.assertEqual(restored.model_id, "SENTINEL_CHAMPION")
+            self.assertEqual(MetaLabelModel.load(active_p).model_id, "SENTINEL_CHAMPION")
+
+    def test_06_non_blocking_shadow_across_s4_sh1_sh4_and_ledger_liquidation_integrity(self):
+        """S4, SH1, SH4 all emit non-blocking ML_SHADOW + structured records; dispatcher reject & liquidation update both tables."""
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "shadow.db"
+            t_store = SQLiteStore(db_path=str(db_p))
+            t_store.init_paper_tables()
+
+            now_ms = now_utc_ms()
+            c_df, d_df = _build_synthetic_market(n_bars=320, t0=now_ms - 330 * 60_000)
+            tracker = SymbolDerivativesTracker("BTCUSDT")
+            tracker.recent_open_times = [int(x) for x in c_df["timestamp_ms"]]
+            tracker.recent_closes = [float(x) for x in c_df["close"]]
+            tracker.recent_highs = [float(x) for x in c_df["high"]]
+            tracker.recent_lows = [float(x) for x in c_df["low"]]
+            tracker.recent_volumes = [float(x) for x in c_df["volume"]]
+            tracker.recent_taker_buy_volumes = [float(x) for x in c_df["taker_buy_base_volume"]]
+            tracker.recent_deriv_times = [int(x) for x in d_df["timestamp_ms"]]
+            tracker.recent_deriv_basis_bps = [float(x) for x in d_df["basis_bps"]]
+            tracker.recent_deriv_funding_rates = [float(x) for x in d_df["funding_rate"]]
+            tracker.last_spot_candle_time_ms = now_ms
+
+            deriv = DerivativesState(
+                symbol="BTCUSDT", mark_price=80000.0, index_price=80000.0, basis_bps=0.0,
+                open_interest=5000.0, oi_change_pct_1h=0.5, funding_rate=0.0001,
+                cvd_notional_usd_zscore=1.8, regime="TRENDING_UP", quarantine_state="NORMAL",
+                state_time_ms=now_ms, created_at_iso=ms_to_iso(now_ms),
+            )
+            ob = OrderbookSnapshot(
+                symbol="BTCUSDT", market_type="FUTURES", best_bid=79999.0, best_ask=80001.0,
+                mid_price=80000.0, microprice=80000.0, spread=2.0, spread_bps=0.25,
+                bid_depth_5=10.0, ask_depth_5=10.0, imbalance_5=0.2, update_id=1,
+                event_time_ms=now_ms, received_at_ms=now_ms,
+            )
+
+            import storage.sqlite_store as ss_mod
+            import paper.dispatcher as disp_mod
+            import paper.paper_engine as eng_mod
+            import collectors.derivatives as deriv_mod
+            orig_ss = ss_mod.sqlite_store
+            orig_ds = disp_mod.sqlite_store
+            orig_es = eng_mod.sqlite_store
+            orig_tr = dict(deriv_mod.derivatives_engine.trackers)
+
+            try:
+                ss_mod.sqlite_store = t_store
+                disp_mod.sqlite_store = t_store
+                eng_mod.sqlite_store = t_store
+                deriv_mod.derivatives_engine.trackers["BTCUSDT"] = tracker
+
+                # 1) SH1, S4, SH4 all emit ML_SHADOW and crypto_ml_predictions rows even if active model rejects!
+                from strategies.swing_momentum import evaluate_swing_momentum
+                from strategies.superhuman_evaluator import evaluate_superhuman_macro_regime, evaluate_superhuman_swing
+
+                with patch.object(inf_mod, "evaluate_meta_filter", return_value=(False, 0.111, "REJECT_META_MODEL_EDGE_LT_55PCT")):
+                    # SH1
+                    with patch("strategies.swing_momentum._ema", return_value=80000.0):
+                        c_sh1 = evaluate_superhuman_macro_regime(deriv, ob, tracker=tracker)
+                    self.assertEqual(c_sh1.decision, "ACCEPT")
+                    self.assertIn("ML_SHADOW", c_sh1.decision_reason)
+
+                    # S4 & SH4 with clean mocked 15m trend alignment
+                    bars = [79800.0 + i * 5.0 for i in range(35)]
+                    with patch("strategies.swing_momentum.resample_1m_to_15m", return_value=(bars, [b + 20 for b in bars], [b - 20 for b in bars], [100.0] * 35)), \
+                         patch("strategies.swing_momentum._adx", return_value=30.0), \
+                         patch("strategies.swing_momentum._atr_bps", return_value=25.0), \
+                         patch("strategies.swing_momentum._ema", side_effect=lambda c, p: 80000.0 if p == 6 else 79500.0):
+                        # align tracker tail with 80000 pullback
+                        tracker.recent_closes[-2:] = [79990.0, 80005.0]
+                        tracker.recent_lows[-30:] = [79990.0] * 30
+                        c_s4 = evaluate_swing_momentum(deriv, ob, tracker)
+                        c_sh4 = evaluate_superhuman_swing(deriv, ob, tracker)
+                        self.assertEqual(c_s4.decision, "ACCEPT")
+                        self.assertEqual(c_sh4.decision, "ACCEPT")
+                        self.assertIn("ML_SHADOW", c_s4.decision_reason)
+                        self.assertIn("ML_SHADOW", c_sh4.decision_reason)
+
+                preds = t_store.get_ml_predictions(limit=20)
+                strats_logged = {p["strategy_id"] for p in preds}
+                self.assertEqual(
+                    strats_logged,
+                    {"STRAT_SUPERHUMAN_MACRO_REGIME_V1", "STRAT_SWING_MOMENTUM_V1", "STRAT_SUPERHUMAN_SWING_V1"},
+                )
+
+                # 2) Dispatcher rejection attribution preserves signal_decision='ACCEPT' and sets dispatch_outcome='REJECTED'
+                t_store.insert_candidate(c_s4)
+                ob_book = BoundedOrderbook("BTCUSDT", market_type="FUTURES")
+                ob_book.apply_snapshot([[79999.0, 5.0]], [[80001.0, 5.0]], 1)
+                # Hold BTCUSDT open on OVERMIND to force REJECT_CROSS_DESK_SYMBOL_MUTEX
+                t_store.upsert_paper_position(PaperPosition(
+                    position_id="POS-HOLD", symbol="BTCUSDT", direction="LONG", notional_usdt=2000.0,
+                    leverage=5, entry_price=80000.0, margin_usdt=400.0, desk="OVERMIND",
+                    execution_mode="LIVE_PAPER", status="OPEN", opened_at_ms=now_ms, last_funding_at_ms=now_ms,
+                ).to_dict())
+
+                res_rej = asyncio.run(paper_dispatcher.dispatch_candidate(c_s4, {"BTCUSDT": ob_book}))
+                self.assertEqual(res_rej["status"], "REJECTED")
+                cand_row = t_store.get_candidate_by_id(c_s4.candidate_id)
+                self.assertEqual(cand_row["signal_decision"], "ACCEPT")
+                self.assertEqual(cand_row["decision"], "REJECT")
+                self.assertEqual(cand_row["dispatch_status"], "REJECTED")
+                pred_row = next(p for p in t_store.get_ml_predictions(limit=20) if p["candidate_id"] == c_s4.candidate_id)
+                self.assertEqual(pred_row["dispatch_outcome"], "REJECTED")
+                self.assertEqual(pred_row["signal_decision"], "ACCEPT")
+
+                # 3) Liquidation attribution updates both candidate ledger and crypto_ml_predictions
+                t_store.insert_candidate(c_sh4)
+                liq_pos = PaperPosition(
+                    position_id="POS-LIQ-TEST", symbol="BTCUSDT", direction="LONG", notional_usdt=4000.0,
+                    leverage=5, entry_price=80000.0, margin_usdt=800.0, desk="OVERMIND",
+                    candidate_id=c_sh4.candidate_id, execution_mode="LIVE_PAPER", status="OPEN",
+                    opened_at_ms=now_ms, last_funding_at_ms=now_ms,
+                )
+                liq_pos.update_mark(60000.0)
+                self.assertTrue(liq_pos.is_liquidated())
+                liq_pos.status = "LIQUIDATED"
+                liq_pos.exit_price = 60000.0
+                liq_pos.realised_pnl = -liq_pos.margin_usdt
+                liq_pos.exit_reason = "LIQUIDATION"
+                t_store.upsert_paper_position(liq_pos.to_dict())
+                t_store.update_candidate_paper_execution(
+                    candidate_id=c_sh4.candidate_id,
+                    exit_price=60000.0,
+                    pnl=-800.0,
+                    position_id="POS-LIQ-TEST",
+                    exit_reason="LIQUIDATION",
+                )
+                c_liq = t_store.get_candidate_by_id(c_sh4.candidate_id)
+                self.assertAlmostEqual(c_liq["actual_pnl"], -800.0)
+                p_liq = next(p for p in t_store.get_ml_predictions(limit=20) if p["candidate_id"] == c_sh4.candidate_id)
+                self.assertAlmostEqual(p_liq["trade_outcome_pnl"], -800.0)
+                self.assertEqual(p_liq["trade_exit_reason"], "LIQUIDATION")
+            finally:
+                ss_mod.sqlite_store = orig_ss
+                disp_mod.sqlite_store = orig_ds
+                eng_mod.sqlite_store = orig_es
+                deriv_mod.derivatives_engine.trackers = orig_tr
+
+
+if __name__ == "__main__":
+    unittest.main()
