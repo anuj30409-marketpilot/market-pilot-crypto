@@ -13,14 +13,67 @@ import sqlite3
 import logging
 import asyncio
 import datetime
+import threading
+import resource
+import sys
+import uuid
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List, Tuple
 
 logger = logging.getLogger("crypto_ml_engine")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 METADATA_FILE = DATA_DIR / "ml_metadata.json"
+DEFAULT_MEMORY_LIMIT_MB = 600.0
+MIN_MEMORY_HEADROOM_MB = 180.0
+
+
+def _get_process_rss_mb() -> float:
+    """Returns current process Resident Set Size (RSS) in MiB across Linux and macOS."""
+    status_path = Path("/proc/self/status")
+    if status_path.exists():
+        try:
+            with open(status_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        kb = float(line.split()[1])
+                        return round(kb / 1024.0, 2)
+        except Exception:
+            pass
+    try:
+        rss_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # macOS reports bytes; Linux reports kilobytes
+        divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+        return round(float(rss_raw) / divisor, 2)
+    except Exception:
+        return 0.0
+
+
+def _get_memory_limit_mb() -> float:
+    """Reads systemd/cgroup memory limit if available, falling back to VM2 600 MiB unit cap."""
+    for p in (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")):
+        if p.exists():
+            try:
+                raw = p.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    mb = int(raw) / (1024.0 * 1024.0)
+                    if 64.0 <= mb <= 65536.0:
+                        return round(mb, 1)
+            except Exception:
+                pass
+    return DEFAULT_MEMORY_LIMIT_MB
+
+
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    if isinstance(raw, type(default)):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
 
 
 def get_next_monday_utc() -> str:
@@ -54,6 +107,23 @@ class MLRetrainingEngine:
             if db_path is None:
                 db_path = str(DATA_DIR / "crypto_research.db")
         self.db_path = db_path
+        self._retrain_lock = threading.Lock()
+        self._job_lock = threading.Lock()
+        self._job_state: Dict[str, Any] = {
+            "job_id": None,
+            "status": "IDLE",
+            "progress_stage": "IDLE",
+            "triggered_by": None,
+            "started_at_utc": None,
+            "finished_at_utc": None,
+            "allow_promotion": False,
+            "rss_mb_before": None,
+            "rss_mb_after": None,
+            "memory_limit_mb": _get_memory_limit_mb(),
+            "error": None,
+            "promotion_decision": None,
+            "last_challenger_id": None,
+        }
         self.metadata = self.get_status()
 
     def _connect_ro(self) -> sqlite3.Connection:
@@ -78,21 +148,296 @@ class MLRetrainingEngine:
             ).fetchone()[0]
         return c.execute("SELECT count(*) FROM crypto_paper_positions WHERE status='CLOSED'").fetchone()[0]
 
+    def get_retrain_job_status(self) -> Dict[str, Any]:
+        """Returns a thread-safe snapshot of the current/last background retraining job."""
+        with self._job_lock:
+            snap = dict(self._job_state)
+        snap["current_rss_mb"] = _get_process_rss_mb()
+        snap["memory_limit_mb"] = _get_memory_limit_mb()
+        snap["min_headroom_mb"] = MIN_MEMORY_HEADROOM_MB
+        snap["is_running"] = snap.get("status") == "RUNNING" or self._retrain_lock.locked()
+        return snap
+
+    def _update_job_state(self, **kwargs: Any) -> None:
+        with self._job_lock:
+            self._job_state.update(kwargs)
+
+    @staticmethod
+    def _inspect_models_and_rollback() -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], bool, Optional[str]]:
+        """Inspects active and previous champion artifacts without loading incompatible weights."""
+        from ml.feature_contract import FEATURE_SCHEMA_VERSION
+        from ml.feature_store import MetaLabelModel
+        from ml.inference import is_model_schema_compatible
+
+        active_path = DATA_DIR / "models" / "meta_model_active.json"
+        backup_path = DATA_DIR / "models" / "meta_model_previous.json"
+
+        champion_snapshot: Optional[Dict[str, Any]] = None
+        incompatible_detected: Optional[Dict[str, Any]] = None
+        rollback_available = False
+        previous_model_id: Optional[str] = None
+
+        if active_path.exists():
+            try:
+                model = MetaLabelModel.load(active_path)
+                if is_model_schema_compatible(model):
+                    trained_iso = (
+                        datetime.datetime.fromtimestamp(model.trained_at_ms / 1000.0, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        if model.trained_at_ms
+                        else None
+                    )
+                    vm = dict(model.validation_metrics or {})
+                    champion_snapshot = {
+                        "model_id": model.model_id,
+                        "role": "CHAMPION_SHADOW",
+                        "feature_schema_version": model.feature_schema_version,
+                        "compatible": True,
+                        "trained_at_utc": trained_iso,
+                        "threshold": model.threshold,
+                        "n_raw": vm.get("total_samples"),
+                        "n_eff": vm.get("effective_samples_neff"),
+                        "validation_metrics": vm,
+                    }
+                else:
+                    found_ver = getattr(model, "feature_schema_version", "UNKNOWN")
+                    incompatible_detected = {
+                        "model_id": model.model_id,
+                        "feature_schema_version": found_ver,
+                        "expected_schema_version": FEATURE_SCHEMA_VERSION,
+                        "reason": f"Incompatible schema '{found_ver}' (expected '{FEATURE_SCHEMA_VERSION}'); safe shadow bypass active.",
+                    }
+            except Exception as e:
+                incompatible_detected = {
+                    "model_id": None,
+                    "feature_schema_version": "CORRUPT",
+                    "expected_schema_version": FEATURE_SCHEMA_VERSION,
+                    "reason": f"Could not inspect active model artifact: {e}",
+                }
+
+        if backup_path.exists():
+            try:
+                prev = MetaLabelModel.load(backup_path)
+                previous_model_id = prev.model_id
+                rollback_available = is_model_schema_compatible(prev)
+            except Exception:
+                rollback_available = False
+
+        return champion_snapshot, incompatible_detected, rollback_available, previous_model_id
+
+    @staticmethod
+    def _parse_gate1_reasons(promotion_decision: str, promotion_reason: str, vm: Dict[str, Any]) -> Tuple[Optional[bool], List[str]]:
+        if promotion_decision in ("PROMOTED_SHADOW_CHAMPION", "EVALUATED_NO_AUTO_PROMOTE"):
+            if promotion_reason.startswith("Passed all Gate 1"):
+                return True, []
+        if promotion_decision == "REJECTED_GATE1_PRESERVED_ACTIVE":
+            reasons = [r.strip() for r in (promotion_reason or "").split(";") if r.strip()]
+            return False, reasons
+        if "cost_stress_2x_passed" in vm:
+            reasons = [r.strip() for r in (promotion_reason or "").split(";") if r.strip()] if promotion_reason else []
+            return None, reasons
+        return None, []
+
+    def _query_runtime_telemetry(self) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        """Reads indexed shadow prediction feature health and latest challenger run from SQLite."""
+        feature_health: Dict[str, Any] = {
+            "status": "NO_DATA",
+            "total_recent": 0,
+            "complete_count": 0,
+            "degraded_count": 0,
+            "no_model_count": 0,
+            "invalid_count": 0,
+            "last_event_timestamp_ms": None,
+            "top_missing_features": [],
+        }
+        latest_challenger: Optional[Dict[str, Any]] = None
+
+        if not self.db_path or not os.path.exists(self.db_path):
+            return feature_health, latest_challenger
+
+        try:
+            conn = self._connect_ro()
+            try:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "crypto_ml_predictions" in tables:
+                    rows = conn.execute(
+                        "SELECT feature_quality_status, missing_features_json, event_timestamp_ms "
+                        "FROM crypto_ml_predictions ORDER BY event_timestamp_ms DESC LIMIT 200"
+                    ).fetchall()
+                    if rows:
+                        missing_counts: Dict[str, int] = {}
+                        complete = degraded = no_model = invalid = 0
+                        last_ts = int(rows[0][2]) if rows[0][2] is not None else None
+                        for q_raw, miss_raw, _ in rows:
+                            q = str(q_raw or "").upper()
+                            if q == "COMPLETE":
+                                complete += 1
+                            elif q == "DEGRADED":
+                                degraded += 1
+                            elif q == "NO_MODEL":
+                                no_model += 1
+                            else:
+                                invalid += 1
+                            for feat in _safe_json_loads(miss_raw, []):
+                                fname = str(feat)
+                                missing_counts[fname] = missing_counts.get(fname, 0) + 1
+
+                        if degraded > 0 or invalid > 0:
+                            f_status = "DEGRADED"
+                        elif no_model == len(rows):
+                            f_status = "NO_MODEL"
+                        else:
+                            f_status = "HEALTHY"
+
+                        top_missing = [
+                            k for k, _ in sorted(missing_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+                        ]
+                        feature_health = {
+                            "status": f_status,
+                            "total_recent": len(rows),
+                            "complete_count": complete,
+                            "degraded_count": degraded,
+                            "no_model_count": no_model,
+                            "invalid_count": invalid,
+                            "last_event_timestamp_ms": last_ts,
+                            "top_missing_features": top_missing,
+                        }
+
+                if "crypto_ml_model_history" in tables:
+                    row = conn.execute(
+                        "SELECT model_id, role, feature_schema_version, training_mode, training_cutoff_ms, "
+                        "n_raw, n_eff, validation_metrics_json, cost_stress_metrics_json, "
+                        "promotion_decision, promotion_reason, created_at_iso "
+                        "FROM crypto_ml_model_history ORDER BY created_at_ms DESC, id DESC LIMIT 1"
+                    ).fetchone()
+                    if row:
+                        vm = _safe_json_loads(row[7], {})
+                        csm = _safe_json_loads(row[8], {})
+                        decision = str(row[9] or "NO_CHANGE")
+                        reason = str(row[10] or "")
+                        g1_ok, g1_reasons = self._parse_gate1_reasons(decision, reason, vm)
+                        latest_challenger = {
+                            "model_id": row[0],
+                            "role": row[1],
+                            "feature_schema_version": row[2],
+                            "training_mode": row[3],
+                            "training_cutoff_ms": row[4],
+                            "n_raw": int(row[5] or 0),
+                            "n_eff": float(row[6] or 0.0),
+                            "validation_metrics": vm,
+                            "cost_stress_metrics": csm,
+                            "promotion_decision": decision,
+                            "promotion_reason": reason,
+                            "gate1_passed": g1_ok,
+                            "gate1_reasons": g1_reasons,
+                            "created_at_utc": row[11],
+                        }
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.debug("Error querying ML runtime telemetry: %s", e)
+
+        return feature_health, latest_challenger
+
+    def _enrich_status_payload(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Enriches status dict with live champion/challenger separation, feature health, and governance guards."""
+        from ml.feature_contract import FEATURE_SCHEMA_VERSION
+
+        payload = dict(data)
+        if not payload.get("next_retrain_at_utc"):
+            payload["next_retrain_at_utc"] = get_next_monday_utc()
+        payload.setdefault("feature_schema_version", FEATURE_SCHEMA_VERSION)
+        payload.setdefault("execution_mode", "SHADOW_LOG_ONLY")
+
+        champion_snap, incompatible_info, rollback_avail, prev_model_id = self._inspect_models_and_rollback()
+        feature_health, latest_challenger = self._query_runtime_telemetry()
+
+        # Keep active_model_id grounded against actual schema-compatible model artifact
+        if champion_snap is not None:
+            payload["active_model_id"] = champion_snap["model_id"]
+            if payload.get("status") == "UNVALIDATED":
+                drift_st = (payload.get("drift_monitor") or {}).get("drift_status")
+                payload["status"] = "DRIFT_ALERT" if drift_st == "DRIFT_ALERT" else "ACTIVE"
+        elif incompatible_info is not None and (
+            not payload.get("active_model_id")
+            or payload.get("active_model_id") == incompatible_info.get("model_id")
+        ):
+            payload["active_model_id"] = None
+            payload["status"] = "UNVALIDATED"
+            payload["validation_metrics"] = {
+                "oos_roc_auc": None,
+                "brier_score": None,
+                "net_expectancy_bps": None,
+                "walk_forward_efficiency": None,
+                "cost_stress_2x_passed": None,
+            }
+        elif not payload.get("active_model_id"):
+            payload["status"] = "UNVALIDATED"
+
+        if latest_challenger is None and payload.get("last_challenger_id"):
+            vm = dict(payload.get("validation_metrics") or {})
+            dec = str(payload.get("promotion_decision") or "NO_CHANGE")
+            rsn = str(payload.get("promotion_reason") or "")
+            g1_ok, g1_reasons = self._parse_gate1_reasons(dec, rsn, vm)
+            latest_challenger = {
+                "model_id": payload.get("last_challenger_id"),
+                "role": "CHALLENGER",
+                "feature_schema_version": payload.get("feature_schema_version"),
+                "training_mode": "CANDIDATE_CONDITIONED",
+                "n_raw": vm.get("total_samples"),
+                "n_eff": payload.get("dataset_vitals", {}).get("effective_sample_size_neff"),
+                "validation_metrics": vm,
+                "cost_stress_metrics": {
+                    "net_expectancy_1x_bps": vm.get("net_expectancy_bps"),
+                    "net_expectancy_2x_bps": vm.get("cost_stress_2x_net_expectancy_bps"),
+                    "cost_stress_2x_passed": vm.get("cost_stress_2x_passed"),
+                    "paired_incremental_net_edge_bps": vm.get("paired_incremental_net_edge_bps"),
+                },
+                "promotion_decision": dec,
+                "promotion_reason": rsn,
+                "gate1_passed": g1_ok,
+                "gate1_reasons": g1_reasons,
+                "created_at_utc": payload.get("last_trained_at_utc"),
+            }
+
+        auth_token_set = bool(os.getenv("ML_RETRAIN_ADMIN_TOKEN") or os.getenv("CRYPTO_ADMIN_TOKEN"))
+        rss_mb = _get_process_rss_mb()
+        mem_limit_mb = _get_memory_limit_mb()
+
+        payload["active_model_compatible"] = incompatible_info is None
+        payload["incompatible_model_detected"] = incompatible_info
+        payload["champion"] = champion_snap
+        payload["latest_challenger"] = latest_challenger
+        payload["feature_health"] = feature_health
+        payload["governance"] = {
+            "shadow_only": True,
+            "live_trade_blocking": False,
+            "auto_promote_on_manual_trigger": False,
+            "auth_token_required": auth_token_set,
+            "confirmation_phrase_required": "TRAIN_CHALLENGER_SHADOW",
+            "memory_limit_mb": mem_limit_mb,
+            "current_rss_mb": rss_mb,
+            "min_headroom_mb": MIN_MEMORY_HEADROOM_MB,
+            "headroom_ok": (mem_limit_mb - rss_mb) >= MIN_MEMORY_HEADROOM_MB if rss_mb > 0 else True,
+            "peak_traced_mb": payload.get("peak_traced_mb"),
+            "rollback_available": rollback_avail,
+            "previous_model_id": prev_model_id,
+            "isolated_desks": ["FAST_SCALP", "OPTIONS_SELLING", "EQUITY_INTRADAY"],
+            "retrain_job": self.get_retrain_job_status(),
+        }
+        return payload
+
     def get_status(self) -> Dict[str, Any]:
         """Returns the current ML model state, validation metrics, and retraining schedule."""
         if METADATA_FILE.exists():
             try:
                 with open(METADATA_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                # Preserve existing scheduled Monday 00:00 UTC boundary so the scheduler can cross it
-                if not data.get("next_retrain_at_utc"):
-                    data["next_retrain_at_utc"] = get_next_monday_utc()
-                return data
+                return self._enrich_status_payload(data)
             except Exception as e:
                 logger.warning("Failed to load ml_metadata.json: %s. Re-synthesizing.", e)
 
         # Generate initial status from database
-        return self._synthesize_initial_status()
+        return self._enrich_status_payload(self._synthesize_initial_status())
 
     def _synthesize_initial_status(self) -> Dict[str, Any]:
         """Synthesizes baseline status from current database vitals."""
@@ -289,13 +634,153 @@ class MLRetrainingEngine:
                 return prior
             return {"feature_psi_24h": None, "drift_status": "ERROR", "evaluated_at_utc": now_iso}
 
-    def run_retraining_cycle(self, min_events: int = 40) -> Dict[str, Any]:
+    def start_background_retrain(
+        self,
+        min_events: int = 40,
+        allow_promotion: bool = False,
+        triggered_by: str = "UI_OPERATOR",
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Starts a non-blocking challenger retraining job with duplicate-job and memory guards."""
+        rss_mb = _get_process_rss_mb()
+        limit_mb = _get_memory_limit_mb()
+        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        with self._job_lock:
+            if self._job_state.get("status") == "RUNNING" or self._retrain_lock.locked():
+                snap = dict(self._job_state)
+                snap["current_rss_mb"] = rss_mb
+                snap["memory_limit_mb"] = limit_mb
+                snap["is_running"] = True
+                return False, "ALREADY_RUNNING", snap
+
+            if rss_mb > 0 and (limit_mb - rss_mb) < MIN_MEMORY_HEADROOM_MB:
+                err_msg = (
+                    f"Insufficient memory headroom for retraining: RSS={rss_mb:.1f} MiB, "
+                    f"limit={limit_mb:.1f} MiB (requires >= {MIN_MEMORY_HEADROOM_MB:.0f} MiB headroom)."
+                )
+                self._job_state.update({
+                    "job_id": f"retrain_guard_{uuid.uuid4().hex[:8]}",
+                    "status": "REJECTED_RESOURCE_GUARD",
+                    "progress_stage": "MEMORY_GUARD_BLOCKED",
+                    "triggered_by": triggered_by,
+                    "started_at_utc": now_utc,
+                    "finished_at_utc": now_utc,
+                    "allow_promotion": bool(allow_promotion),
+                    "rss_mb_before": rss_mb,
+                    "rss_mb_after": rss_mb,
+                    "memory_limit_mb": limit_mb,
+                    "error": err_msg,
+                })
+                snap = dict(self._job_state)
+                snap["current_rss_mb"] = rss_mb
+                snap["is_running"] = False
+                return False, "RESOURCE_LIMIT", snap
+
+            job_id = f"retrain_{uuid.uuid4().hex[:10]}"
+            self._job_state.update({
+                "job_id": job_id,
+                "status": "RUNNING",
+                "progress_stage": "QUEUED",
+                "triggered_by": triggered_by,
+                "started_at_utc": now_utc,
+                "finished_at_utc": None,
+                "allow_promotion": bool(allow_promotion),
+                "rss_mb_before": rss_mb,
+                "rss_mb_after": None,
+                "memory_limit_mb": limit_mb,
+                "error": None,
+                "promotion_decision": None,
+                "last_challenger_id": None,
+            })
+            snap = dict(self._job_state)
+            snap["current_rss_mb"] = rss_mb
+            snap["is_running"] = True
+
+        def _worker() -> None:
+            try:
+                res = self.run_retraining_cycle(
+                    min_events=min_events,
+                    allow_promotion=allow_promotion,
+                    trigger_source=triggered_by,
+                    _job_id=job_id,
+                )
+                done_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                failed_cycle = str(res.get("training_status", "")).upper() in ("FAILED", "REJECTED_RESOURCE_GUARD")
+                self._update_job_state(
+                    status="FAILED" if failed_cycle else "COMPLETED",
+                    progress_stage="COMPLETED" if not failed_cycle else str(res.get("training_status")),
+                    finished_at_utc=done_utc,
+                    rss_mb_after=_get_process_rss_mb(),
+                    error=res.get("promotion_reason") if failed_cycle else None,
+                    promotion_decision=res.get("promotion_decision"),
+                    last_challenger_id=res.get("last_challenger_id"),
+                )
+            except Exception as exc:
+                done_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                self._update_job_state(
+                    status="FAILED",
+                    progress_stage="FAILED",
+                    finished_at_utc=done_utc,
+                    rss_mb_after=_get_process_rss_mb(),
+                    error=str(exc),
+                )
+
+        t = threading.Thread(target=_worker, name=f"ml-{job_id}", daemon=True)
+        t.start()
+        return True, "STARTED", snap
+
+    def run_retraining_cycle(
+        self,
+        min_events: int = 40,
+        allow_promotion: bool = True,
+        trigger_source: str = "SCHEDULED",
+        _job_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Executes candidate-conditioned challenger evaluation & shadow-only promotion gate."""
+        acquired = self._retrain_lock.acquire(blocking=False)
+        if not acquired:
+            raise RuntimeError("Challenger retraining already in progress")
+
+        try:
+            return self._run_retraining_cycle_locked(
+                min_events=min_events,
+                allow_promotion=allow_promotion,
+                trigger_source=trigger_source,
+                _job_id=_job_id,
+            )
+        finally:
+            self._retrain_lock.release()
+
+    def _run_retraining_cycle_locked(
+        self,
+        min_events: int = 40,
+        allow_promotion: bool = True,
+        trigger_source: str = "SCHEDULED",
+        _job_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         import tracemalloc
-        logger.info("Initiating ML Candidate-Conditioned Challenger Cycle via Feature Store...")
+        logger.info("Initiating ML Candidate-Conditioned Challenger Cycle via Feature Store (source=%s, allow_promotion=%s)...", trigger_source, allow_promotion)
         now_dt = datetime.datetime.now(datetime.timezone.utc)
         now_utc = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         now_ms = int(now_dt.timestamp() * 1000)
+
+        rss_before = _get_process_rss_mb()
+        limit_mb = _get_memory_limit_mb()
+        if not _job_id:
+            self._update_job_state(
+                job_id=f"retrain_sync_{now_ms}",
+                status="RUNNING",
+                progress_stage="REFRESHING_VITALS",
+                triggered_by=trigger_source,
+                started_at_utc=now_utc,
+                finished_at_utc=None,
+                allow_promotion=bool(allow_promotion),
+                rss_mb_before=rss_before,
+                memory_limit_mb=limit_mb,
+                error=None,
+            )
+        else:
+            self._update_job_state(progress_stage="REFRESHING_VITALS")
 
         current = self.get_status()
         vitals = dict(current.get("dataset_vitals", {}))
@@ -344,95 +829,114 @@ class MLRetrainingEngine:
 
         from ml.feature_contract import FEATURE_SCHEMA_VERSION, FEATURE_COLS_V2
 
-        started_tm = False
-        if not tracemalloc.is_tracing():
-            tracemalloc.start()
-            started_tm = True
+        if rss_before > 0 and (limit_mb - rss_before) < MIN_MEMORY_HEADROOM_MB:
+            challenger_status = "REJECTED_RESOURCE_GUARD"
+            promotion_decision = "ABORTED_LOW_MEMORY_PRESERVED_ACTIVE"
+            promotion_reason = (
+                f"Process RSS {rss_before:.1f} MiB leaves < {MIN_MEMORY_HEADROOM_MB:.0f} MiB headroom "
+                f"under {limit_mb:.1f} MiB cap; active model preserved."
+            )
+            logger.warning(promotion_reason)
+        else:
+            started_tm = False
+            if not tracemalloc.is_tracing():
+                tracemalloc.start()
+                started_tm = True
 
-        try:
-            if bars_count >= MIN_RETRAIN_BARS:
-                from ml.feature_store import (
-                    MicrostructuralFeatureStore,
-                    MetaLabelModel,
-                    evaluate_and_train_candidate_challenger,
-                    DEFAULT_EMBARGO_BARS,
-                )
-                store = MicrostructuralFeatureStore(db_path=self.db_path)
-                ch = evaluate_and_train_candidate_challenger(
-                    store=store,
-                    min_events=min_events,
-                    embargo_bars=DEFAULT_EMBARGO_BARS,
-                )
-                challenger_status = ch.get("status", "FAILED")
-                n_raw = int(ch.get("n_raw", 0))
-                n_eff = float(ch.get("n_eff", 0.0))
-                training_cutoff_ms = int(ch.get("training_cutoff_ms", 0))
+            try:
+                if bars_count >= MIN_RETRAIN_BARS:
+                    self._update_job_state(progress_stage="TRAINING_CHALLENGER")
+                    from ml.feature_store import (
+                        MicrostructuralFeatureStore,
+                        MetaLabelModel,
+                        evaluate_and_train_candidate_challenger,
+                        DEFAULT_EMBARGO_BARS,
+                    )
+                    store = MicrostructuralFeatureStore(db_path=self.db_path)
+                    ch = evaluate_and_train_candidate_challenger(
+                        store=store,
+                        min_events=min_events,
+                        embargo_bars=DEFAULT_EMBARGO_BARS,
+                    )
+                    challenger_status = ch.get("status", "FAILED")
+                    n_raw = int(ch.get("n_raw", 0))
+                    n_eff = float(ch.get("n_eff", 0.0))
+                    training_cutoff_ms = int(ch.get("training_cutoff_ms", 0))
 
-                if challenger_status == "OK" and ch.get("model") is not None:
-                    training_succeeded = True
-                    ch_model = ch["model"]
-                    challenger_model_id = ch_model.model_id
-                    vm = ch["validation_metrics"]
-                    cost_stress_metrics = ch.get("cost_stress_metrics", {})
+                    if challenger_status == "OK" and ch.get("model") is not None:
+                        training_succeeded = True
+                        ch_model = ch["model"]
+                        challenger_model_id = ch_model.model_id
+                        vm = ch["validation_metrics"]
+                        cost_stress_metrics = ch.get("cost_stress_metrics", {})
 
-                    validation_metrics = {
-                        "oos_roc_auc": vm["mean_oos_roc_auc"],
-                        "brier_score": vm["mean_brier_score"],
-                        "base_rate_brier": vm["base_rate_brier"],
-                        "brier_skill_score": vm["brier_skill_score"],
-                        "calibration_ece": vm["calibration_ece"],
-                        "acceptance_rate": vm["acceptance_rate"],
-                        "net_expectancy_bps": vm["net_expectancy_bps"],
-                        "paired_incremental_net_edge_bps": vm["paired_incremental_net_edge_bps"],
-                        "cost_stress_2x_net_expectancy_bps": vm["cost_stress_2x_net_expectancy_bps"],
-                        "walk_forward_efficiency": vm["walk_forward_efficiency"],
-                        "cost_stress_2x_passed": vm["cost_stress_2x_passed"],
-                        "feature_importance": vm["feature_importance"],
-                    }
-                    vitals["effective_sample_size_neff"] = vm["effective_samples_neff"]
-                    vitals["positive_meta_label_ratio"] = vm["positive_base_rate"]
+                        validation_metrics = {
+                            "oos_roc_auc": vm["mean_oos_roc_auc"],
+                            "brier_score": vm["mean_brier_score"],
+                            "base_rate_brier": vm["base_rate_brier"],
+                            "brier_skill_score": vm["brier_skill_score"],
+                            "calibration_ece": vm["calibration_ece"],
+                            "acceptance_rate": vm["acceptance_rate"],
+                            "net_expectancy_bps": vm["net_expectancy_bps"],
+                            "paired_incremental_net_edge_bps": vm["paired_incremental_net_edge_bps"],
+                            "cost_stress_2x_net_expectancy_bps": vm["cost_stress_2x_net_expectancy_bps"],
+                            "walk_forward_efficiency": vm["walk_forward_efficiency"],
+                            "cost_stress_2x_passed": vm["cost_stress_2x_passed"],
+                            "feature_importance": vm["feature_importance"],
+                        }
+                        vitals["effective_sample_size_neff"] = vm["effective_samples_neff"]
+                        vitals["positive_meta_label_ratio"] = vm["positive_base_rate"]
 
-                    # Persist challenger artifact atomically regardless of Gate 1 outcome
-                    ch_dir = DATA_DIR / "models" / "challengers"
-                    ch_path = ch_dir / f"{challenger_model_id}.json"
-                    ch_model.save(ch_path)
-                    challenger_artifact_path = str(ch_path)
+                        # Persist challenger artifact atomically regardless of Gate 1 outcome
+                        ch_dir = DATA_DIR / "models" / "challengers"
+                        ch_path = ch_dir / f"{challenger_model_id}.json"
+                        ch_model.save(ch_path)
+                        challenger_artifact_path = str(ch_path)
 
-                    active_path = DATA_DIR / "models" / "meta_model_active.json"
-                    backup_path = DATA_DIR / "models" / "meta_model_previous.json"
+                        active_path = DATA_DIR / "models" / "meta_model_active.json"
+                        backup_path = DATA_DIR / "models" / "meta_model_previous.json"
 
-                    if ch.get("gate1_passed"):
-                        # Back up existing active model atomically before shadow-champion swap
-                        if active_path.exists():
-                            try:
-                                prev = MetaLabelModel.load(active_path)
-                                prev.save(backup_path)
-                            except Exception as e:
-                                logger.warning("Could not back up previous active model: %s", e)
-                        ch_model.save(active_path)
-                        promoted_model_id = ch_model.model_id
-                        promotion_decision = "PROMOTED_SHADOW_CHAMPION"
-                        promotion_reason = "Passed all Gate 1 offline OOS, calibration, and 2x friction stress checks (shadow-only; non-blocking)"
+                        if ch.get("gate1_passed"):
+                            if allow_promotion:
+                                # Back up existing active model atomically before shadow-champion swap
+                                if active_path.exists():
+                                    try:
+                                        prev = MetaLabelModel.load(active_path)
+                                        prev.save(backup_path)
+                                    except Exception as e:
+                                        logger.warning("Could not back up previous active model: %s", e)
+                                ch_model.save(active_path)
+                                promoted_model_id = ch_model.model_id
+                                promotion_decision = "PROMOTED_SHADOW_CHAMPION"
+                                promotion_reason = "Passed all Gate 1 offline OOS, calibration, and 2x friction stress checks (shadow-only; non-blocking)"
+                            else:
+                                promotion_decision = "EVALUATED_NO_AUTO_PROMOTE"
+                                promotion_reason = (
+                                    "Passed all Gate 1 offline checks, but manual challenger trigger does not "
+                                    "auto-promote active champion (shadow-only; active model preserved)"
+                                )
+                        else:
+                            promotion_decision = "REJECTED_GATE1_PRESERVED_ACTIVE"
+                            promotion_reason = "; ".join(ch.get("gate1_reasons") or ["Failed Gate 1"])
                     else:
-                        promotion_decision = "REJECTED_GATE1_PRESERVED_ACTIVE"
-                        promotion_reason = "; ".join(ch.get("gate1_reasons") or ["Failed Gate 1"])
-                else:
-                    promotion_decision = "NO_CHANGE"
-                    promotion_reason = ch.get("reason", challenger_status)
-        except Exception as e:
-            logger.warning("Challenger evaluation cycle encountered error: %s. Active model preserved.", e)
-            challenger_status = "FAILED"
-            promotion_decision = "ERROR_PRESERVED_ACTIVE"
-            promotion_reason = str(e)
-        finally:
-            if started_tm:
-                _, peak_bytes = tracemalloc.get_traced_memory()
-                peak_mem_mb = round(peak_bytes / (1024 * 1024), 2)
-                tracemalloc.stop()
+                        promotion_decision = "NO_CHANGE"
+                        promotion_reason = ch.get("reason", challenger_status)
+            except Exception as e:
+                logger.warning("Challenger evaluation cycle encountered error: %s. Active model preserved.", e)
+                challenger_status = "FAILED"
+                promotion_decision = "ERROR_PRESERVED_ACTIVE"
+                promotion_reason = str(e)
+            finally:
+                if started_tm:
+                    _, peak_bytes = tracemalloc.get_traced_memory()
+                    peak_mem_mb = round(peak_bytes / (1024 * 1024), 2)
+                    tracemalloc.stop()
 
+        self._update_job_state(progress_stage="DRIFT_AUDIT")
         drift = self.calculate_feature_drift()
 
         # Append immutable model history record (best-effort on test DBs that may lack full schema)
+        self._update_job_state(progress_stage="PERSISTING")
         try:
             from storage.sqlite_store import SQLiteStore
             if self.db_path and os.path.exists(self.db_path):
@@ -441,7 +945,7 @@ class MLRetrainingEngine:
                     "model_id": challenger_model_id or f"no_model_{now_ms}",
                     "role": "CHAMPION_SHADOW" if promoted_model_id else "CHALLENGER",
                     "feature_schema_version": FEATURE_SCHEMA_VERSION,
-                    "training_mode": "CANDIDATE_CONDITIONED",
+                    "training_mode": f"CANDIDATE_CONDITIONED_{trigger_source}",
                     "training_cutoff_ms": training_cutoff_ms or now_ms,
                     "n_raw": n_raw,
                     "n_eff": round(n_eff, 2),
@@ -497,7 +1001,21 @@ class MLRetrainingEngine:
         except Exception as e:
             logger.error("Failed to persist updated ml_metadata.json: %s", e)
 
-        return updated_payload
+        enriched = self._enrich_status_payload(updated_payload)
+        if not _job_id:
+            done_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            failed_cycle = challenger_status in ("FAILED", "REJECTED_RESOURCE_GUARD")
+            self._update_job_state(
+                status="FAILED" if failed_cycle else "COMPLETED",
+                progress_stage="COMPLETED" if not failed_cycle else challenger_status,
+                finished_at_utc=done_utc,
+                rss_mb_after=_get_process_rss_mb(),
+                error=promotion_reason if failed_cycle else None,
+                promotion_decision=promotion_decision,
+                last_challenger_id=challenger_model_id,
+            )
+            enriched["governance"]["retrain_job"] = self.get_retrain_job_status()
+        return enriched
 
     async def run_scheduler_loop(self, check_interval_seconds: int = 300):
         """Autonomous background worker that evaluates the weekly Monday 00:00 UTC schedule.
@@ -521,17 +1039,20 @@ class MLRetrainingEngine:
                     clean_iso = next_retrain_iso.replace("Z", "+00:00")
                     next_dt = datetime.datetime.fromisoformat(clean_iso)
                     if now_utc >= next_dt and last_executed_date_str != today_str:
-                        logger.info(
-                            "Autonomous ML Retraining: scheduled boundary %s reached at %s. Running walk-forward cycle...",
-                            next_retrain_iso, now_utc.isoformat()
-                        )
-                        # Amendment 1: Offload to worker thread (zero asyncio event-loop starvation)
-                        await asyncio.to_thread(self.run_retraining_cycle)
-                        last_executed_date_str = today_str
-                        logger.info(
-                            "Autonomous ML Retraining cycle complete. Next cycle scheduled for %s.",
-                            self.get_status().get("next_retrain_at_utc")
-                        )
+                        if self._retrain_lock.locked():
+                            logger.info("Autonomous ML Retraining deferred: manual/previous cycle still active.")
+                        else:
+                            logger.info(
+                                "Autonomous ML Retraining: scheduled boundary %s reached at %s. Running walk-forward cycle...",
+                                next_retrain_iso, now_utc.isoformat()
+                            )
+                            # Amendment 1: Offload to worker thread (zero asyncio event-loop starvation)
+                            await asyncio.to_thread(self.run_retraining_cycle)
+                            last_executed_date_str = today_str
+                            logger.info(
+                                "Autonomous ML Retraining cycle complete. Next cycle scheduled for %s.",
+                                self.get_status().get("next_retrain_at_utc")
+                            )
             except Exception as e:
                 logger.error("Unexpected error in ML retraining scheduler loop: %s", e)
 

@@ -3,7 +3,11 @@
 Listens on port 8800.
 Exposes endpoints for Market Pilot React UI and external monitoring.
 """
-from fastapi import FastAPI, HTTPException, Query
+import hmac
+import json
+import os
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional, Literal
 from pydantic import BaseModel, Field
@@ -351,6 +355,67 @@ def get_macro_calendar():
 
 # ── ML Meta-Model Governance & Retraining Endpoints ─────────────────────────
 
+ML_RETRAIN_CONFIRM_PHRASE = "TRAIN_CHALLENGER_SHADOW"
+
+
+class MLRetrainRequest(BaseModel):
+    confirm: bool = True
+    confirm_phrase: str = ""
+    min_events: int = Field(40, ge=10, le=500)
+
+
+def _safe_parse_json(raw: object, default: object) -> object:
+    if isinstance(raw, type(default)):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return default
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, type(default)) else default
+    except Exception:
+        return default
+
+
+def _authorize_ml_operator(
+    request: Request,
+    confirm_phrase: str,
+    confirm_flag: bool,
+    x_ml_operator_confirm: Optional[str],
+    x_ml_admin_token: Optional[str],
+    authorization: Optional[str],
+) -> None:
+    """Enforces operator permission, origin check, and explicit confirmation phrase."""
+    expected_token = (
+        os.getenv("ML_RETRAIN_ADMIN_TOKEN") or os.getenv("CRYPTO_ADMIN_TOKEN") or ""
+    ).strip()
+    if expected_token:
+        provided = (x_ml_admin_token or "").strip()
+        if not provided and authorization and authorization.lower().startswith("bearer "):
+            provided = authorization[7:].strip()
+        if not provided or not hmac.compare_digest(provided, expected_token):
+            raise HTTPException(
+                status_code=403,
+                detail="Invalid or missing ML operator admin token.",
+            )
+    else:
+        client_host = request.client.host if request.client else ""
+        proxied_via_nginx = bool(
+            request.headers.get("x-real-ip") or request.headers.get("x-forwarded-for")
+        )
+        if client_host not in ("127.0.0.1", "::1", "localhost", "testclient") and not proxied_via_nginx:
+            raise HTTPException(
+                status_code=403,
+                detail="Direct non-proxied access to manual ML retraining is denied.",
+            )
+
+    phrase = (confirm_phrase or x_ml_operator_confirm or "").strip()
+    if not confirm_flag or phrase != ML_RETRAIN_CONFIRM_PHRASE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Explicit operator confirmation required ({ML_RETRAIN_CONFIRM_PHRASE}).",
+        )
+
+
 @app.get("/ml/status")
 def get_ml_status():
     """Returns ML meta-labeling model status, dataset vitals, OOS validation metrics, and weekly retraining schedule."""
@@ -358,18 +423,81 @@ def get_ml_status():
     return retraining_engine.get_status()
 
 
-@app.post("/ml/retrain")
-def trigger_ml_retraining():
-    """Triggers an off-cycle or scheduled walk-forward retraining run."""
+@app.post("/ml/retrain", status_code=202)
+def trigger_ml_retraining(
+    request: Request,
+    payload: Optional[MLRetrainRequest] = Body(default=None),
+    x_ml_operator_confirm: Optional[str] = Header(default=None),
+    x_ml_admin_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    """Triggers a non-blocking challenger evaluation run without automatic promotion."""
+    req = payload or MLRetrainRequest()
+    _authorize_ml_operator(
+        request=request,
+        confirm_phrase=req.confirm_phrase,
+        confirm_flag=req.confirm,
+        x_ml_operator_confirm=x_ml_operator_confirm,
+        x_ml_admin_token=x_ml_admin_token,
+        authorization=authorization,
+    )
+
     from ml.retraining_engine import retraining_engine
-    result = retraining_engine.run_retraining_cycle()
-    return {"status": "SUCCESS", "result": result}
+    started, code, job_snap = retraining_engine.start_background_retrain(
+        min_events=req.min_events,
+        allow_promotion=False,
+        triggered_by="UI_OPERATOR",
+    )
+    if not started:
+        if code == "ALREADY_RUNNING":
+            raise HTTPException(
+                status_code=409,
+                detail="A challenger retraining job is already running. Wait for completion.",
+            )
+        if code == "RESOURCE_LIMIT":
+            raise HTTPException(
+                status_code=503,
+                detail=job_snap.get("error") or "Insufficient VM memory headroom for retraining.",
+            )
+        raise HTTPException(status_code=409, detail=f"Retraining rejected: {code}")
+
+    return JSONResponse(
+        status_code=202,
+        content={
+            "status": "STARTED",
+            "allow_promotion": False,
+            "job": job_snap,
+        },
+    )
+
+
+@app.get("/ml/retrain/status")
+def get_ml_retrain_status():
+    """Returns live background retraining job progress, memory telemetry, and outcome."""
+    from ml.retraining_engine import retraining_engine
+    return retraining_engine.get_retrain_job_status()
 
 
 @app.get("/ml/history")
 def get_ml_model_history(limit: int = Query(50, ge=1, le=200)):
-    """Returns append-only champion/challenger model retraining history."""
-    return {"history": sqlite_store.get_ml_model_history(limit=limit)}
+    """Returns append-only champion/challenger model retraining and rollback history."""
+    rows = sqlite_store.get_ml_model_history(limit=limit)
+    enriched = []
+    for row in rows:
+        item = dict(row)
+        vm = _safe_parse_json(item.get("validation_metrics_json"), {})
+        csm = _safe_parse_json(item.get("cost_stress_metrics_json"), {})
+        fcols = _safe_parse_json(item.get("feature_cols_json"), [])
+        dec = str(item.get("promotion_decision") or "")
+        role = str(item.get("role") or "")
+        rsn = str(item.get("promotion_reason") or "")
+        item["validation_metrics"] = vm
+        item["cost_stress_metrics"] = csm
+        item["feature_cols"] = fcols
+        item["gate1_reasons"] = [r.strip() for r in rsn.split(";") if r.strip()] if dec == "REJECTED_GATE1_PRESERVED_ACTIVE" else []
+        item["is_rollback"] = ("ROLLBACK" in role.upper()) or ("ROLLBACK" in dec.upper())
+        enriched.append(item)
+    return {"history": enriched}
 
 
 @app.get("/ml/predictions")
@@ -379,7 +507,39 @@ def get_ml_shadow_predictions(
     limit: int = Query(200, ge=1, le=1000),
 ):
     """Returns structured non-blocking ML shadow predictions and trade outcome attribution."""
-    return {"predictions": sqlite_store.get_ml_predictions(model_id=model_id, strategy_id=strategy_id, limit=limit)}
+    rows = sqlite_store.get_ml_predictions(model_id=model_id, strategy_id=strategy_id, limit=limit)
+    by_strategy: dict[str, int] = {}
+    executed = 0
+    rejected = 0
+    not_dispatched = 0
+    resolved_trades = 0
+    enriched = []
+    for row in rows:
+        item = dict(row)
+        item["missing_features"] = _safe_parse_json(item.get("missing_features_json"), [])
+        sid = str(item.get("strategy_id") or "UNKNOWN")
+        by_strategy[sid] = by_strategy.get(sid, 0) + 1
+        out = str(item.get("dispatch_outcome") or "").upper()
+        if out == "EXECUTED":
+            executed += 1
+        elif out == "REJECTED":
+            rejected += 1
+        elif out == "NOT_DISPATCHED":
+            not_dispatched += 1
+        if item.get("trade_outcome_pnl") is not None:
+            resolved_trades += 1
+        enriched.append(item)
+    return {
+        "predictions": enriched,
+        "summary": {
+            "total": len(enriched),
+            "executed": executed,
+            "rejected": rejected,
+            "not_dispatched": not_dispatched,
+            "resolved_trades": resolved_trades,
+            "by_strategy": by_strategy,
+        },
+    }
 
 
 # ── Copilot Governance & Policy Endpoints ──────────────────────────────────

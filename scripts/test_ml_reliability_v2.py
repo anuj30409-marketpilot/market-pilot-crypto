@@ -427,6 +427,163 @@ class TestMLReliabilityV2(unittest.TestCase):
                 disp_mod.sqlite_store = orig_ds
                 eng_mod.sqlite_store = orig_es
                 deriv_mod.derivatives_engine.trackers = orig_tr
+                asyncio.set_event_loop(asyncio.new_event_loop())
+
+    def test_07_ml_api_contract_auth_and_resource_guards(self):
+        """Verifies /ml/status, /ml/retrain auth+confirmation, duplicate lock, memory guard, non-auto-promote, /ml/history, /ml/predictions."""
+        from fastapi.testclient import TestClient
+        import api.server as srv_mod
+        import ml.retraining_engine as re_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_p = td_p / "api_ml.db"
+            t_store = SQLiteStore(db_path=str(db_p))
+            t_store.init_paper_tables()
+            t_store.insert_ml_model_history({
+                "model_id": "meta_model_v2_test_hist",
+                "role": "CHALLENGER",
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "training_mode": "CANDIDATE_CONDITIONED",
+                "training_cutoff_ms": 1700000000000,
+                "n_raw": 60,
+                "n_eff": 42.5,
+                "feature_cols_json": json.dumps(FEATURE_COLS_V2),
+                "validation_metrics_json": json.dumps({
+                    "oos_roc_auc": 0.487,
+                    "brier_score": 0.2528,
+                    "base_rate_brier": 0.2357,
+                    "brier_skill_score": -0.0725,
+                    "cost_stress_2x_net_expectancy_bps": -35.54,
+                    "cost_stress_2x_passed": False,
+                }),
+                "cost_stress_metrics_json": json.dumps({"net_expectancy_2x_bps": -35.54}),
+                "promotion_decision": "REJECTED_GATE1_PRESERVED_ACTIVE",
+                "promotion_reason": "OOS_AUC=0.487 < 0.55; 2x_stress=-35.54bps <= 0",
+                "artifact_path": None,
+                "created_at_ms": 1700000001000,
+                "created_at_iso": "2026-11-10T00:00:00Z",
+            })
+            t_store.upsert_ml_prediction({
+                "candidate_id": "CAND-SH1-1",
+                "strategy_id": "STRAT_SUPERHUMAN_SWING_V1",
+                "symbol": "BTCUSDT",
+                "direction": "SHORT",
+                "event_timestamp_ms": 1700000002000,
+                "model_id": None,
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "prediction_probability": None,
+                "threshold": None,
+                "ml_recommendation": "BYPASS",
+                "feature_quality_status": "NO_MODEL",
+                "missing_features_json": json.dumps([]),
+                "signal_decision": "ACCEPT",
+                "dispatch_outcome": "EXECUTED",
+                "dispatch_reason": None,
+                "position_id": "POS-1",
+                "trade_outcome_pnl": 18.5,
+                "trade_exit_reason": "TAKE_PROFIT",
+                "created_at_ms": 1700000002000,
+            })
+
+            orig_srv_store = srv_mod.sqlite_store
+            srv_mod.sqlite_store = t_store
+            try:
+                eng = re_mod.MLRetrainingEngine(db_path=str(db_p))
+                with patch.object(re_mod, "DATA_DIR", td_p), patch.object(
+                    re_mod, "METADATA_FILE", td_p / "ml_metadata.json"
+                ), patch.object(re_mod, "retraining_engine", eng):
+                    client = TestClient(srv_mod.app)
+
+                    # 1. Enriched /ml/status contract
+                    with patch.dict(os.environ, {"ML_RETRAIN_ADMIN_TOKEN": "op-secret-123"}):
+                        st = client.get("/ml/status")
+                        self.assertEqual(st.status_code, 200)
+                        body = st.json()
+                        self.assertEqual(body["execution_mode"], "SHADOW_LOG_ONLY")
+                        self.assertEqual(body["feature_health"]["no_model_count"], 1)
+                        self.assertEqual(body["latest_challenger"]["model_id"], "meta_model_v2_test_hist")
+                        self.assertEqual(body["governance"]["auth_token_required"], True)
+                        self.assertFalse(body["governance"]["live_trade_blocking"])
+
+                        # 2. Auth token & confirmation enforcement on POST /ml/retrain
+                        bad_tok = client.post("/ml/retrain", json={"confirm": True, "confirm_phrase": "TRAIN_CHALLENGER_SHADOW"})
+                        self.assertEqual(bad_tok.status_code, 403)
+
+                        bad_phrase = client.post(
+                            "/ml/retrain",
+                            headers={"X-ML-Admin-Token": "op-secret-123"},
+                            json={"confirm": True, "confirm_phrase": "WRONG"},
+                        )
+                        self.assertEqual(bad_phrase.status_code, 400)
+
+                        # 3. Resource guard: reject cleanly (503) if RSS leaves < 180 MiB headroom
+                        with patch.object(re_mod, "_get_process_rss_mb", return_value=500.0), patch.object(
+                            re_mod, "_get_memory_limit_mb", return_value=600.0
+                        ):
+                            oom_guard = client.post(
+                                "/ml/retrain",
+                                headers={"X-ML-Admin-Token": "op-secret-123"},
+                                json={"confirm": True, "confirm_phrase": "TRAIN_CHALLENGER_SHADOW"},
+                            )
+                            self.assertEqual(oom_guard.status_code, 503)
+
+                        # 4. Duplicate job prevention (409) when lock held
+                        eng._retrain_lock.acquire()
+                        try:
+                            dup = client.post(
+                                "/ml/retrain",
+                                headers={"X-ML-Admin-Token": "op-secret-123"},
+                                json={"confirm": True, "confirm_phrase": "TRAIN_CHALLENGER_SHADOW"},
+                            )
+                            self.assertEqual(dup.status_code, 409)
+                        finally:
+                            eng._retrain_lock.release()
+
+                        # 5. Valid authorized trigger returns 202 non-blockingly and forbids auto-promotion
+                        with patch.object(re_mod, "_get_process_rss_mb", return_value=150.0), patch.object(
+                            re_mod, "_get_memory_limit_mb", return_value=600.0
+                        ):
+                            ok = client.post(
+                                "/ml/retrain",
+                                headers={"X-ML-Admin-Token": "op-secret-123"},
+                                json={"confirm": True, "confirm_phrase": "TRAIN_CHALLENGER_SHADOW"},
+                            )
+                            self.assertEqual(ok.status_code, 202)
+                            ok_json = ok.json()
+                            self.assertEqual(ok_json["status"], "STARTED")
+                            self.assertFalse(ok_json["allow_promotion"])
+                            self.assertFalse(ok_json["job"]["allow_promotion"])
+
+                            # Wait briefly for worker thread to finish cleanly before temp dir cleanup
+                            import time as _t
+                            for _ in range(40):
+                                js = client.get("/ml/retrain/status").json()
+                                if not js.get("is_running"):
+                                    break
+                                _t.sleep(0.05)
+
+                    # 6. Enriched /ml/history and /ml/predictions
+                    hist_r = client.get("/ml/history?limit=10")
+                    self.assertEqual(hist_r.status_code, 200)
+                    h_rows = hist_r.json()["history"]
+                    self.assertGreaterEqual(len(h_rows), 1)
+                    hist_match = next(r for r in h_rows if r["model_id"] == "meta_model_v2_test_hist")
+                    self.assertEqual(hist_match["validation_metrics"]["oos_roc_auc"], 0.487)
+                    self.assertFalse(hist_match["is_rollback"])
+
+                    pred_r = client.get("/ml/predictions?strategy_id=STRAT_SUPERHUMAN_SWING_V1")
+                    self.assertEqual(pred_r.status_code, 200)
+                    pred_body = pred_r.json()
+                    self.assertEqual(pred_body["summary"]["executed"], 1)
+                    self.assertEqual(pred_body["summary"]["resolved_trades"], 1)
+                    self.assertEqual(pred_body["predictions"][0]["missing_features"], [])
+            finally:
+                srv_mod.sqlite_store = orig_srv_store
+                try:
+                    asyncio.get_event_loop()
+                except RuntimeError:
+                    asyncio.set_event_loop(asyncio.new_event_loop())
 
 
 if __name__ == "__main__":
