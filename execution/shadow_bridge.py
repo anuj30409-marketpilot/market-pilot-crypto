@@ -24,6 +24,11 @@ from storage.sqlite_store import sqlite_store
 
 logger = logging.getLogger("execution.shadow_bridge")
 
+# Consecutive authentication rejections before the shadow bridge latches itself off (avoids per-order ERROR noise
+# and pointless testnet traffic when the Delta testnet key is missing/expired). Paper execution is never affected.
+AUTH_FAILURE_LATCH_THRESHOLD = 3
+_AUTH_ERROR_MARKERS = ("invalid_api_key", "unauthorized", "invalid_signature", "expired_signature")
+
 
 class DeltaShadowBridge:
     """Non-blocking shadow execution bridge to Delta Exchange India Testnet."""
@@ -33,10 +38,36 @@ class DeltaShadowBridge:
         self.broker = broker or DeltaIndiaBroker(testnet=True)
         self.enabled = os.getenv("CRYPTO_SHADOW_EXECUTION_ENABLED", "true").strip().lower() in ("1", "true", "yes")
         self._active_tasks: List[asyncio.Task] = []
+        self.disabled_reason: Optional[str] = None
+        self._consecutive_auth_failures = 0
+        if self.enabled and not self._has_credentials():
+            self.enabled = False
+            self.disabled_reason = "NO_CREDENTIALS"
+            logger.warning("DeltaShadowBridge disabled: no Delta testnet credentials configured (paper execution unaffected)")
         # Auditor Amendment 2: In-memory ring buffer cache (< 0.05ms SLA, zero SQLite read overhead on UI polling)
         self._recent_orders: deque = deque(maxlen=200)
         self._hydrate_cache()
         logger.info("DeltaShadowBridge initialized (enabled=%s, testnet=%s, cached=%d)", self.enabled, self.broker.testnet, len(self._recent_orders))
+
+    def _has_credentials(self) -> bool:
+        """True when the broker carries a non-empty API key and secret."""
+        return bool(getattr(self.broker, "api_key", None) and getattr(self.broker, "api_secret", None))
+
+    def _note_result_for_auth_latch(self, error: Optional[str]) -> None:
+        """Latches the bridge off after repeated authentication rejections; resets the counter on any other outcome."""
+        err = (str(error) if error else "").lower()
+        if any(m in err for m in _AUTH_ERROR_MARKERS):
+            self._consecutive_auth_failures += 1
+            if self._consecutive_auth_failures >= AUTH_FAILURE_LATCH_THRESHOLD and self.enabled:
+                self.enabled = False
+                self.disabled_reason = "AUTH_FAILURE_LATCHED"
+                logger.warning(
+                    "DeltaShadowBridge latched OFF after %d consecutive auth rejections (%s). "
+                    "Refresh DELTA_API_KEY/DELTA_API_SECRET and restart to re-enable. Paper execution unaffected.",
+                    self._consecutive_auth_failures, err[:80],
+                )
+        else:
+            self._consecutive_auth_failures = 0
 
     def _hydrate_cache(self):
         """Pre-seeds the ring buffer cache from SQLite on startup."""
@@ -86,6 +117,7 @@ class DeltaShadowBridge:
             rtt_latency_ms = (t1 - t0) * 1000.0
 
             status_str = res.status.value if hasattr(res.status, "value") else str(res.status)
+            self._note_result_for_auth_latch(res.error)
             fill_price = res.avg_fill_price if res.avg_fill_price > 0 else ref_price
 
             shadow_record = {
@@ -166,6 +198,7 @@ class DeltaShadowBridge:
             return {
                 "status": "ACTIVE" if self.enabled else "DISABLED",
                 "enabled": self.enabled,
+                "disabled_reason": self.disabled_reason,
                 "venue": "Delta Exchange India Testnet",
                 "total_shadow_orders": 0,
                 "avg_ack_latency_ms": 0.0,
@@ -190,6 +223,7 @@ class DeltaShadowBridge:
         return {
             "status": "ACTIVE" if self.enabled else "DISABLED",
             "enabled": self.enabled,
+            "disabled_reason": self.disabled_reason,
             "venue": "Delta Exchange India Testnet",
             "total_shadow_orders": total,
             "avg_ack_latency_ms": round(avg_lat, 2),

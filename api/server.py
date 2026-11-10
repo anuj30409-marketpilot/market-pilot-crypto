@@ -194,7 +194,7 @@ async def open_paper_position(req: OpenPositionRequest):
 
 @app.get("/capital-readiness")
 def get_capital_readiness(
-    epoch: str = Query("EPOCH_3", description="EPOCH_3 | EPOCH_2 | ALL_TIME | ROLLING_100")
+    epoch: str = Query("EPOCH_3", description="EPOCH_4 | EPOCH_3 | EPOCH_2 | ALL_TIME | ROLLING_100")
 ):
     """Returns real capital readiness flags for Strong Quant and Superhuman AI desks across horizons."""
     from core.readiness import capital_readiness_service

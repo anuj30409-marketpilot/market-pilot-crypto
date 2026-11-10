@@ -15,7 +15,7 @@ Auditor Amendments Implemented:
    for frontend-v3 CryptoCapitalReadinessBanner while exposing multi-horizon payloads.
 """
 from typing import Dict, Any, List, Optional
-from storage.sqlite_store import sqlite_store, EPOCH_2_START_MS, EPOCH_3_START_MS
+from storage.sqlite_store import sqlite_store, EPOCH_2_START_MS, EPOCH_3_START_MS, EPOCH_4_START_MS
 
 
 class CapitalReadinessService:
@@ -25,7 +25,7 @@ class CapitalReadinessService:
         norm_epoch = (epoch or "EPOCH_3").strip().upper()
         if norm_epoch in ("ALL", "ALL_TIME", "ROLLING_100"):
             store_epoch = None
-        elif norm_epoch in ("EPOCH_3", "EPOCH_2", "EPOCH_1"):
+        elif norm_epoch in ("EPOCH_4", "EPOCH_3", "EPOCH_2", "EPOCH_1"):
             store_epoch = norm_epoch
         else:
             store_epoch = "EPOCH_3"
@@ -289,6 +289,33 @@ class CapitalReadinessService:
             },
         }
 
+    @staticmethod
+    def _epoch_metadata(norm_epoch: str) -> Dict[str, Any]:
+        """Describes the evaluated epoch (EPOCH_4 restarts the FM-5 N>=100 sample at the Nov 6 deploy)."""
+        if norm_epoch == "EPOCH_4":
+            return {
+                "epoch_id": "EPOCH_4_COMPLETED_BAR_TREND_FILTER",
+                "epoch_start_ms": EPOCH_4_START_MS,
+                "epoch_start_iso": "2026-11-06T05:47:10Z",
+                "trades_required": 120,
+                "description": "Completed-15m-bar trend filters + Track 1-3 hardening (commit bd6f78c); FM-5 N>=100 sample restarts here",
+            }
+        if norm_epoch == "EPOCH_3":
+            return {
+                "epoch_id": "EPOCH_3_RISK_QUANTIZED",
+                "epoch_start_ms": EPOCH_3_START_MS,
+                "epoch_start_iso": "2026-10-29T05:30:00Z",
+                "trades_required": 120,
+                "description": "Floor-quantized sizing, unfloored theoretical risk, binary horizon ratchets, and immutable runner ceiling",
+            }
+        return {
+            "epoch_id": "EPOCH_2_MAKER_POST_ONLY",
+            "epoch_start_ms": EPOCH_2_START_MS,
+            "epoch_start_iso": "2026-10-27T09:56:40Z",
+            "trades_required": 120,
+            "description": "Floor-quantized sizing, unfloored theoretical risk, binary horizon ratchets, and immutable runner ceiling",
+        }
+
     def get_readiness_report(self, epoch: str = "EPOCH_3") -> Dict[str, Any]:
         """Returns readiness report enforcing the 4 auditor amendments (Amendment 4)."""
         norm_epoch = (epoch or "EPOCH_3").strip().upper()
@@ -302,13 +329,7 @@ class CapitalReadinessService:
             "overall_mode": "RESTRICTED_PILOT" if any_ready else "PAPER_SIMULATION_ONLY",
             "promotion_policy": "INV-CRYPTO-001 (Human Managing Partner signoff + 16 Gates required on active Epoch)",
             "active_epoch": norm_epoch,
-            "epoch_metadata": {
-                "epoch_id": "EPOCH_3_RISK_QUANTIZED" if norm_epoch == "EPOCH_3" else "EPOCH_2_MAKER_POST_ONLY",
-                "epoch_start_ms": EPOCH_3_START_MS if norm_epoch == "EPOCH_3" else EPOCH_2_START_MS,
-                "epoch_start_iso": "2026-10-29T05:30:00Z" if norm_epoch == "EPOCH_3" else "2026-10-27T09:56:40Z",
-                "trades_required": 120,
-                "description": "Floor-quantized sizing, unfloored theoretical risk, binary horizon ratchets, and immutable runner ceiling",
-            },
+            "epoch_metadata": self._epoch_metadata(norm_epoch),
             "quant": quant_eval,
             "superhuman": superhuman_eval,
         }
@@ -317,6 +338,10 @@ class CapitalReadinessService:
         report["rolling_100"] = {
             "quant": self.evaluate_desk("QUANT", epoch="ROLLING_100"),
             "superhuman": self.evaluate_desk("SUPERHUMAN", epoch="ROLLING_100"),
+        }
+        report["epoch_4"] = {
+            "quant": self.evaluate_desk("QUANT", epoch="EPOCH_4"),
+            "superhuman": self.evaluate_desk("SUPERHUMAN", epoch="EPOCH_4"),
         }
         report["epoch_2"] = {
             "quant": self.evaluate_desk("QUANT", epoch="EPOCH_2"),

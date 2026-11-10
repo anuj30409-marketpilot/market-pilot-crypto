@@ -30,6 +30,10 @@ if hasattr(sys.stdout, "reconfigure"):
 
 # Epoch 2 Start: Tue 2026-10-27 09:56:40 UTC (Commit 6c62475)
 EPOCH_2_START_MS = 1793095000000
+# Epoch 3 Start: Thu 2026-10-29 05:30:00 UTC (Audited v2.5 risk quantization)
+EPOCH_3_START_MS = 1793233000000
+# Epoch 4 Start: Fri 2026-11-06 05:47:10 UTC (Commit bd6f78c deploy; FM-5 N>=100 sample restarts here)
+EPOCH_4_START_MS = 1793944030000
 # Epoch 1 Deploy: Mon 2026-10-12 13:50:00 UTC
 EPOCH_1_START_MS = 1791813000000
 
@@ -203,6 +207,49 @@ def analyze_soak_telemetry(trades: List[Dict[str, Any]], since_ms: int, readines
         r = t.get("exit_reason") or "UNKNOWN"
         s2_exit_reasons[r] = s2_exit_reasons.get(r, 0) + 1
 
+    # Edge-structure diagnostics: payoff, direction/strategy attribution, stop overshoot
+    def _bucket_stats(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        pnls = [float(t.get("realised_pnl") or 0.0) for t in items]
+        w = [x for x in pnls if x > 0]
+        l = [x for x in pnls if x <= 0]
+        gross = sum(float(t.get("realised_pnl") or 0.0) + float(t.get("total_fees_usdt") or 0.0) for t in items)
+        return {
+            "n": len(items),
+            "net": sum(pnls),
+            "gross": gross,
+            "win_rate_pct": (len(w) / len(items) * 100.0) if items else 0.0,
+            "avg_win": (sum(w) / len(w)) if w else 0.0,
+            "avg_loss": (sum(l) / len(l)) if l else 0.0,
+        }
+
+    by_direction: Dict[str, List[Dict[str, Any]]] = {}
+    by_strategy: Dict[str, List[Dict[str, Any]]] = {}
+    for t in closed_trades:
+        by_direction.setdefault(f"{t.get('symbol', '?')} {t.get('direction', '?')}", []).append(t)
+        by_strategy.setdefault(t.get("strategy_id") or "UNKNOWN", []).append(t)
+
+    all_stats = _bucket_stats(closed_trades)
+    payoff_ratio = (all_stats["avg_win"] / abs(all_stats["avg_loss"])) if all_stats["avg_loss"] else 0.0
+    breakeven_wr_pct = (100.0 / (1.0 + payoff_ratio)) if payoff_ratio > 0 else 0.0
+
+    stop_over = [
+        float(t["exit_overshoot_bps"]) for t in closed_trades
+        if t.get("exit_reason") in ("STOP_LOSS", "RATCHET_PROFIT_LOCK") and t.get("exit_overshoot_bps") is not None
+    ]
+    edge_structure = {
+        "overall": all_stats,
+        "payoff_ratio": payoff_ratio,
+        "breakeven_win_rate_pct": breakeven_wr_pct,
+        "fees_to_gross_pct": (sum(float(t.get("total_fees_usdt") or 0.0) for t in closed_trades) / all_stats["gross"] * 100.0) if all_stats["gross"] > 0 else None,
+        "by_direction": {k: _bucket_stats(v) for k, v in sorted(by_direction.items())},
+        "by_strategy": {k: _bucket_stats(v) for k, v in sorted(by_strategy.items())},
+        "stop_overshoot": {
+            "samples": len(stop_over),
+            "avg_bps": (sum(stop_over) / len(stop_over)) if stop_over else None,
+            "max_bps": max(stop_over) if stop_over else None,
+        },
+    }
+
     desk_stats = {}
     for desk_name, d_trades in desks.items():
         wins = [t for t in d_trades if (t.get("realised_pnl") or 0.0) >= 0.005]
@@ -254,6 +301,7 @@ def analyze_soak_telemetry(trades: List[Dict[str, Any]], since_ms: int, readines
             "stagnation_exits": exit_counts.get("STAGNATION_EXIT", 0),
             "sti_exits": exit_counts.get("STRUCTURAL_THESIS_INVALIDATION", 0),
         },
+        "edge_structure": edge_structure,
         "s2_scalper": {
             "trade_count": len(s2_trades),
             "avg_hold_sec": sum(s2_hold_times_sec) / len(s2_hold_times_sec) if s2_hold_times_sec else 0.0,
@@ -313,6 +361,27 @@ def print_report(res: Dict[str, Any]):
         print("    * No closed trades yet in active horizon.")
     print()
 
+    # 3b. Edge structure (payoff, direction skew, stop overshoot)
+    es = res.get("edge_structure")
+    if es and es["overall"]["n"]:
+        o = es["overall"]
+        print("3b. EDGE STRUCTURE (PAYOFF, DIRECTION SKEW, STOP OVERSHOOT):")
+        print(f"  Avg Win / Avg Loss:   ${o['avg_win']:+.2f} / ${o['avg_loss']:+.2f}  (payoff {es['payoff_ratio']:.2f}:1, break-even WR {es['breakeven_win_rate_pct']:.1f}% vs actual {o['win_rate_pct']:.1f}%)")
+        if es["fees_to_gross_pct"] is not None:
+            print(f"  Fees / Gross Edge:    {es['fees_to_gross_pct']:.0f}%")
+        print("  By Symbol/Direction:")
+        for k, b in es["by_direction"].items():
+            print(f"    * {k:<14} n={b['n']:<4} WR={b['win_rate_pct']:5.1f}% Net=${b['net']:+.2f}")
+        print("  By Strategy:")
+        for k, b in es["by_strategy"].items():
+            print(f"    * {k:<40} n={b['n']:<4} WR={b['win_rate_pct']:5.1f}% Net=${b['net']:+.2f}")
+        so = es["stop_overshoot"]
+        if so["samples"]:
+            print(f"  Stop Overshoot:       avg {so['avg_bps']:.2f} bps / max {so['max_bps']:.2f} bps over {so['samples']} stop exits")
+        else:
+            print("  Stop Overshoot:       no samples yet (column populated for exits after this release)")
+        print()
+
     # 4. 16 Capital Readiness Gates (if present)
     rr = res.get("readiness_report")
     if rr:
@@ -337,7 +406,7 @@ def main():
     parser.add_argument("--remote", action="store_true", help="Query Oracle VM 2 directly via SSH")
     parser.add_argument("--ip", default=DEFAULT_VM2_IP, help="VM 2 IP address")
     parser.add_argument("--db-path", default=None, help="Local path to crypto_research.db")
-    parser.add_argument("--epoch", choices=["1", "2", "all"], default="2", help="Epoch horizon: 2 (Maker Post-Only, default), 1 (Legacy), or all")
+    parser.add_argument("--epoch", choices=["1", "2", "3", "4", "all"], default="2", help="Epoch horizon: 2 (Maker Post-Only, default), 3 (Risk Quantized), 4 (Completed-bar filters, since 2026-11-06), 1 (Legacy), or all")
     parser.add_argument("--since-ms", type=int, default=None, help="Explicit epoch ms override")
     parser.add_argument("--since-hours", type=float, default=None, help="Look back N hours instead of epoch default")
     parser.add_argument("--gates", action="store_true", help="Include live Capital Readiness Gates evaluation")
@@ -350,6 +419,10 @@ def main():
         since_ms = args.since_ms
     elif args.since_hours is not None:
         since_ms = int((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=args.since_hours)).timestamp() * 1000)
+    elif args.epoch == "4":
+        since_ms = EPOCH_4_START_MS
+    elif args.epoch == "3":
+        since_ms = EPOCH_3_START_MS
     elif args.epoch == "2":
         since_ms = EPOCH_2_START_MS
     elif args.epoch == "1":
@@ -363,7 +436,7 @@ def main():
     if args.remote:
         trades = load_trades_remote(args.ip, DEFAULT_REMOTE_DB, since_ms)
         if args.gates:
-            readiness_report = load_readiness_remote(args.ip, epoch=f"EPOCH_{args.epoch.upper()}" if args.epoch in ("1", "2") else "ALL_TIME")
+            readiness_report = load_readiness_remote(args.ip, epoch=f"EPOCH_{args.epoch.upper()}" if args.epoch in ("1", "2", "3", "4") else "ALL_TIME")
     else:
         db_path = args.db_path
         if not db_path:
@@ -380,13 +453,13 @@ def main():
             print(f"Local database not found. Defaulting to remote Oracle VM 2 query ({args.ip})...", file=sys.stderr)
             trades = load_trades_remote(args.ip, DEFAULT_REMOTE_DB, since_ms)
             if args.gates:
-                readiness_report = load_readiness_remote(args.ip, epoch=f"EPOCH_{args.epoch.upper()}" if args.epoch in ("1", "2") else "ALL_TIME")
+                readiness_report = load_readiness_remote(args.ip, epoch=f"EPOCH_{args.epoch.upper()}" if args.epoch in ("1", "2", "3", "4") else "ALL_TIME")
         else:
             trades = load_trades_from_db(db_path, since_ms)
             if args.gates:
                 try:
                     from core.readiness import capital_readiness_service
-                    readiness_report = capital_readiness_service.get_readiness_report(epoch=f"EPOCH_{args.epoch.upper()}" if args.epoch in ("1", "2") else "ALL_TIME")
+                    readiness_report = capital_readiness_service.get_readiness_report(epoch=f"EPOCH_{args.epoch.upper()}" if args.epoch in ("1", "2", "3", "4") else "ALL_TIME")
                 except Exception:
                     readiness_report = None
 

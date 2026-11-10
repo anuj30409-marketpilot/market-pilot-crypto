@@ -14,6 +14,7 @@ from core.clock import now_utc_ms
 
 EPOCH_2_START_MS = 1793095000000  # 2026-10-27 09:56:40 UTC (Commit 6c62475: Maker Post-Only & Alpha Pruning)
 EPOCH_3_START_MS = 1793233000000  # 2026-10-29 05:30:00 UTC (Audited v2.5: Risk Quantization & Stationary Ratchets)
+EPOCH_4_START_MS = 1793944030000  # 2026-11-06 05:47:10 UTC (Commit bd6f78c deploy: completed-15m-bar trend filters, Track 1-3 hardening; FM-5 sample restart)
 
 
 class SQLiteStore:
@@ -258,6 +259,7 @@ class SQLiteStore:
 
             # Run migrations for paper positions
             self._add_column_if_missing(conn, "crypto_paper_positions", "qty_base", "REAL DEFAULT 0.0")
+            self._add_column_if_missing(conn, "crypto_paper_positions", "exit_overshoot_bps", "REAL")
             self._add_column_if_missing(conn, "crypto_paper_positions", "strategy_id", "TEXT DEFAULT 'STRAT_UNKNOWN'")
             self._add_column_if_missing(conn, "crypto_paper_positions", "candidate_id", "TEXT DEFAULT ''")
             self._add_column_if_missing(conn, "crypto_paper_positions", "signal_score", "REAL DEFAULT 0.0")
@@ -525,7 +527,8 @@ class SQLiteStore:
                 defense_stress_streak_s INTEGER DEFAULT 0,
                 defense_tier1_applied INTEGER DEFAULT 0,
                 execution_mode    TEXT NOT NULL DEFAULT 'LIVE_PAPER',
-                qty_base          REAL DEFAULT 0.0
+                qty_base          REAL DEFAULT 0.0,
+                exit_overshoot_bps REAL
             );
 
             CREATE INDEX IF NOT EXISTS idx_paper_pos_symbol_status
@@ -587,6 +590,7 @@ class SQLiteStore:
         payload.setdefault("defense_stress_streak_s", 0)
         payload.setdefault("defense_tier1_applied", 0)
         payload.setdefault("execution_mode", "LIVE_PAPER")
+        payload.setdefault("exit_overshoot_bps", None)
         if "qty_base" not in payload or payload["qty_base"] is None:
             ep = float(payload.get("entry_price") or 0.0)
             n_usd = float(payload.get("notional_usdt") or 0.0)
@@ -604,7 +608,7 @@ class SQLiteStore:
                 strategy_id, candidate_id, signal_score, expected_edge_bps,
                 regime, max_hold_ms, risk_loss_usd, stop_loss_distance_usd,
                 desk, defense_stress_streak_s, defense_tier1_applied,
-                execution_mode, qty_base
+                execution_mode, qty_base, exit_overshoot_bps
             ) VALUES (
                 :position_id, :symbol, :direction, :notional_usdt, :leverage,
                 :entry_price, :entry_slippage_bps, :entry_fee_usdt, :margin_usdt,
@@ -615,7 +619,7 @@ class SQLiteStore:
                 :strategy_id, :candidate_id, :signal_score, :expected_edge_bps,
                 :regime, :max_hold_ms, :risk_loss_usd, :stop_loss_distance_usd,
                 :desk, :defense_stress_streak_s, :defense_tier1_applied,
-                :execution_mode, :qty_base
+                :execution_mode, :qty_base, :exit_overshoot_bps
             )
             ON CONFLICT(position_id) DO UPDATE SET
                 mark_price         = excluded.mark_price,
@@ -636,7 +640,8 @@ class SQLiteStore:
                 defense_stress_streak_s = excluded.defense_stress_streak_s,
                 defense_tier1_applied   = excluded.defense_tier1_applied,
                 execution_mode     = excluded.execution_mode,
-                qty_base           = excluded.qty_base
+                qty_base           = excluded.qty_base,
+                exit_overshoot_bps = excluded.exit_overshoot_bps
             """, payload)
             conn.commit()
 
@@ -720,7 +725,9 @@ class SQLiteStore:
                 clauses.append("opened_at_ms >= 1791268500000")
             elif version and version.upper() == "V1":
                 clauses.append("opened_at_ms < 1791268500000")
-            if epoch and epoch.upper() == "EPOCH_3":
+            if epoch and epoch.upper() == "EPOCH_4":
+                clauses.append(f"opened_at_ms >= {EPOCH_4_START_MS}")
+            elif epoch and epoch.upper() == "EPOCH_3":
                 clauses.append(f"opened_at_ms >= {EPOCH_3_START_MS}")
             elif epoch and epoch.upper() == "EPOCH_2":
                 clauses.append(f"opened_at_ms >= {EPOCH_2_START_MS} AND opened_at_ms < {EPOCH_3_START_MS}")

@@ -113,6 +113,10 @@ class PaperPosition:
     defense_tier1_applied: bool = False
     sti_stress_streak_s: int = 0
 
+    # Adverse distance (bps of entry) between the simulated exit fill and the stop/ratchet trigger level.
+    # Distinct from exit_slippage_bps (book-walk only): captures mark-price move between trigger and fill.
+    exit_overshoot_bps: Optional[float] = None
+
     def update_mark(self, mark: float):
         self.mark_price = mark
         if self.direction == "LONG":
@@ -174,6 +178,7 @@ class PaperPosition:
             "defense_stress_streak_s": self.defense_stress_streak_s,
             "defense_tier1_applied": self.defense_tier1_applied,
             "sti_stress_streak_s": self.sti_stress_streak_s,
+            "exit_overshoot_bps": self.exit_overshoot_bps,
         }
 
 
@@ -234,6 +239,7 @@ class PaperEngine:
                         execution_mode=r.get("execution_mode", "LIVE_PAPER"),
                         defense_stress_streak_s=int(r.get("defense_stress_streak_s") or 0),
                         defense_tier1_applied=bool(r.get("defense_tier1_applied") or False),
+                        exit_overshoot_bps=float(r["exit_overshoot_bps"]) if r.get("exit_overshoot_bps") is not None else None,
                     )
                     self._positions[pos.position_id] = pos
             logger.info("Hydrated %d positions from SQLite into memory.", len(self._positions))
@@ -910,6 +916,12 @@ class PaperEngine:
             total_fees = pos.entry_fee_usdt + exit_fee + pos.funding_paid_usdt
             pos.exit_price = exit_price
             pos.exit_slippage_bps = exit_slippage
+            # Truthful stop accounting: how far past the stop/ratchet level the simulated fill landed.
+            if reason in ("STOP_LOSS", "RATCHET_PROFIT_LOCK") and pos.stop_loss_price and pos.entry_price > 0:
+                adverse = (pos.stop_loss_price - exit_price) if pos.direction == "LONG" else (exit_price - pos.stop_loss_price)
+                pos.exit_overshoot_bps = round(adverse / pos.entry_price * 10_000.0, 2)
+            else:
+                pos.exit_overshoot_bps = None
             pos.exit_fee_usdt = exit_fee
             pos.total_fees_usdt = total_fees
             pos.realised_pnl = gross - total_fees
