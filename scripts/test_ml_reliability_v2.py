@@ -490,16 +490,41 @@ class TestMLReliabilityV2(unittest.TestCase):
             srv_mod.sqlite_store = t_store
             try:
                 eng = re_mod.MLRetrainingEngine(db_path=str(db_p))
+                # Seed legacy v1 artifact + mismatched ghost ml_metadata.json to verify split-brain elimination
+                legacy_v1 = MetaLabelModel(
+                    model_id="meta_model_v1_legacy_disk",
+                    feature_cols=FEATURE_COLS_V2[:-1],
+                    weights=[0.0] * len(FEATURE_COLS_V2),
+                    means=[0.0] * (len(FEATURE_COLS_V2) - 1),
+                    stds=[1.0] * (len(FEATURE_COLS_V2) - 1),
+                    feature_schema_version="v1.0-LEGACY",
+                    validation_metrics={"oos_roc_auc": 0.614},
+                )
+                legacy_v1.save(td_p / "models" / "meta_model_active.json")
+                (td_p / "ml_metadata.json").write_text(
+                    json.dumps({
+                        "status": "ACTIVE",
+                        "active_model_id": "meta_lgb_crypto_20261106_0321",
+                        "validation_metrics": {"oos_roc_auc": 0.614},
+                    }),
+                    encoding="utf-8",
+                )
                 with patch.object(re_mod, "DATA_DIR", td_p), patch.object(
                     re_mod, "METADATA_FILE", td_p / "ml_metadata.json"
                 ), patch.object(re_mod, "retraining_engine", eng):
                     client = TestClient(srv_mod.app)
 
-                    # 1. Enriched /ml/status contract
+                    # 1. Enriched /ml/status contract & split-brain reconciliation
                     with patch.dict(os.environ, {"ML_RETRAIN_ADMIN_TOKEN": "op-secret-123"}):
                         st = client.get("/ml/status")
                         self.assertEqual(st.status_code, 200)
                         body = st.json()
+                        self.assertEqual(body["status"], "UNVALIDATED")
+                        self.assertIsNone(body["active_model_id"])
+                        self.assertIsNone(body["champion"])
+                        self.assertFalse(body["active_model_compatible"])
+                        self.assertEqual(body["incompatible_model_detected"]["model_id"], "meta_model_v1_legacy_disk")
+                        self.assertIsNone(body["validation_metrics"]["oos_roc_auc"])
                         self.assertEqual(body["execution_mode"], "SHADOW_LOG_ONLY")
                         self.assertEqual(body["feature_health"]["no_model_count"], 1)
                         self.assertEqual(body["latest_challenger"]["model_id"], "meta_model_v2_test_hist")

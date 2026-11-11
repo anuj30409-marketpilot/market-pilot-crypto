@@ -351,16 +351,13 @@ class MLRetrainingEngine:
         champion_snap, incompatible_info, rollback_avail, prev_model_id = self._inspect_models_and_rollback()
         feature_health, latest_challenger = self._query_runtime_telemetry()
 
-        # Keep active_model_id grounded against actual schema-compatible model artifact
+        # Keep active_model_id and top-level champion metrics strictly grounded in disk compatibility
         if champion_snap is not None:
             payload["active_model_id"] = champion_snap["model_id"]
             if payload.get("status") == "UNVALIDATED":
                 drift_st = (payload.get("drift_monitor") or {}).get("drift_status")
                 payload["status"] = "DRIFT_ALERT" if drift_st == "DRIFT_ALERT" else "ACTIVE"
-        elif incompatible_info is not None and (
-            not payload.get("active_model_id")
-            or payload.get("active_model_id") == incompatible_info.get("model_id")
-        ):
+        else:
             payload["active_model_id"] = None
             payload["status"] = "UNVALIDATED"
             payload["validation_metrics"] = {
@@ -370,8 +367,6 @@ class MLRetrainingEngine:
                 "walk_forward_efficiency": None,
                 "cost_stress_2x_passed": None,
             }
-        elif not payload.get("active_model_id"):
-            payload["status"] = "UNVALIDATED"
 
         if latest_challenger is None and payload.get("last_challenger_id"):
             vm = dict(payload.get("validation_metrics") or {})
@@ -961,15 +956,31 @@ class MLRetrainingEngine:
         except Exception as e:
             logger.debug("Model history persistence skipped: %s", e)
 
-        existing_model_id = current.get("active_model_id")
+        champion_after, _, _, _ = self._inspect_models_and_rollback()
+        active_model_id = promoted_model_id or (champion_after["model_id"] if champion_after else None)
         existing_last_trained = current.get("last_trained_at_utc")
-        active_model_id = promoted_model_id or existing_model_id
         if not active_model_id:
             overall_status = "UNVALIDATED"
         elif drift["drift_status"] == "DRIFT_ALERT":
             overall_status = "DRIFT_ALERT"
         else:
             overall_status = "ACTIVE"
+
+        champion_validation_metrics = (
+            validation_metrics
+            if promoted_model_id
+            else (
+                champion_after["validation_metrics"]
+                if champion_after and champion_after.get("validation_metrics")
+                else {
+                    "oos_roc_auc": None,
+                    "brier_score": None,
+                    "net_expectancy_bps": None,
+                    "walk_forward_efficiency": None,
+                    "cost_stress_2x_passed": None,
+                }
+            )
+        )
 
         updated_payload = {
             "status": overall_status,
@@ -981,12 +992,12 @@ class MLRetrainingEngine:
             "last_challenger_id": challenger_model_id,
             "promotion_decision": promotion_decision,
             "promotion_reason": promotion_reason,
-            "last_trained_at_utc": now_utc if promoted_model_id else existing_last_trained,
+            "last_trained_at_utc": now_utc if promoted_model_id else (champion_after.get("trained_at_utc") if champion_after else None),
             "next_retrain_at_utc": get_next_monday_utc(),
             "cadence": "WEEKLY_MONDAY_0000_UTC",
             "peak_traced_mb": peak_mem_mb,
             "dataset_vitals": vitals,
-            "validation_metrics": validation_metrics,
+            "validation_metrics": champion_validation_metrics,
             "drift_monitor": drift,
         }
 

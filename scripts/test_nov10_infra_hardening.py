@@ -216,12 +216,25 @@ class TestMLDriftAndMetadata(unittest.TestCase):
         import json, tempfile
         from unittest.mock import patch
         import ml.retraining_engine as re_mod
+        from ml.feature_contract import FEATURE_SCHEMA_VERSION, FEATURE_COLS_V2
+        from ml.feature_store import MetaLabelModel
 
         with tempfile.TemporaryDirectory() as td:
-            db_p = Path(td) / "candles.db"
-            meta_p = Path(td) / "ml_metadata.json"
+            td_p = Path(td)
+            db_p = td_p / "candles.db"
+            meta_p = td_p / "ml_metadata.json"
             self._make_candle_db(db_p, n_futures=1200, add_spot_after=700)
-            with patch.object(re_mod, "METADATA_FILE", meta_p):
+            champ = MetaLabelModel(
+                model_id="m1",
+                feature_cols=FEATURE_COLS_V2,
+                weights=[0.0] * (len(FEATURE_COLS_V2) + 1),
+                means=[0.0] * len(FEATURE_COLS_V2),
+                stds=[1.0] * len(FEATURE_COLS_V2),
+                feature_schema_version=FEATURE_SCHEMA_VERSION,
+                validation_metrics={"oos_roc_auc": 0.56},
+            )
+            champ.save(td_p / "models" / "meta_model_active.json")
+            with patch.object(re_mod, "DATA_DIR", td_p), patch.object(re_mod, "METADATA_FILE", meta_p):
                 meta_p.write_text(json.dumps({"status": "DRIFT_ALERT", "active_model_id": "m1"}))
                 eng = re_mod.MLRetrainingEngine(db_path=str(db_p))
                 drift = eng.calculate_feature_drift()
