@@ -54,6 +54,29 @@ class CrossVenueParityEngine:
         # symbol -> VenuePriceState
         self.binance_prices: Dict[str, VenuePriceState] = {}
         self.delta_prices: Dict[str, VenuePriceState] = {}
+        self._http_client = None
+        self._http_client_loop = None
+
+    def _get_http_client(self):
+        import httpx
+        loop = asyncio.get_running_loop()
+        if (
+            self._http_client is None
+            or self._http_client.is_closed
+            or self._http_client_loop is not loop
+        ):
+            self._http_client = httpx.AsyncClient(
+                timeout=4.0,
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            )
+            self._http_client_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
+        self._http_client_loop = None
 
     def update_binance_price(self, symbol: str, mark: float, bid: float, ask: float, timestamp_ms: int):
         upper = symbol.upper()
@@ -70,22 +93,21 @@ class CrossVenueParityEngine:
     async def poll_delta_prices(self):
         """Fetches live mark price and top-of-book quotes from Delta Exchange India."""
         try:
-            import httpx
-            async with httpx.AsyncClient(timeout=4.0) as client:
-                resp = await client.get(DELTA_INDIA_TICKERS_URL)
-                if resp.status_code == 200:
-                    now_ms = now_utc_ms()
-                    data = resp.json().get("result", [])
-                    for item in data:
-                        sym = item.get("symbol", "")
-                        target_sym = DELTA_SYMBOL_MAP.get(sym)
-                        if target_sym:
-                            mark = float(item.get("mark_price", 0.0) or 0.0)
-                            quotes = item.get("quotes", {}) or {}
-                            bid = float(quotes.get("best_bid", 0.0) or mark)
-                            ask = float(quotes.get("best_ask", 0.0) or mark)
-                            if mark > 0:
-                                self.update_delta_price(target_sym, mark, bid, ask, now_ms)
+            client = self._get_http_client()
+            resp = await client.get(DELTA_INDIA_TICKERS_URL)
+            if resp.status_code == 200:
+                now_ms = now_utc_ms()
+                data = resp.json().get("result", [])
+                for item in data:
+                    sym = item.get("symbol", "")
+                    target_sym = DELTA_SYMBOL_MAP.get(sym)
+                    if target_sym:
+                        mark = float(item.get("mark_price", 0.0) or 0.0)
+                        quotes = item.get("quotes", {}) or {}
+                        bid = float(quotes.get("best_bid", 0.0) or mark)
+                        ask = float(quotes.get("best_ask", 0.0) or mark)
+                        if mark > 0:
+                            self.update_delta_price(target_sym, mark, bid, ask, now_ms)
         except Exception as e:
             logger.debug("Failed to poll Delta India tickers: %s", e)
 

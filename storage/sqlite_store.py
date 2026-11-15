@@ -26,8 +26,12 @@ class SQLiteStore:
         is_test_runtime = (
             os.getenv("MARKET_PILOT_ENV") == "test"
             or "PYTEST_CURRENT_TEST" in os.environ
+            or "pytest" in sys.modules
             or any("test_" in arg or "scripts/test" in arg for arg in sys.argv[:2])
         )
+
+        self._wal_configured_paths: set = set()
+        self._paper_tables_paths: set = set()
 
         if is_test_runtime and (db_path is None or db_path == settings.DB_FILE):
             self.is_test_mode = True
@@ -56,17 +60,28 @@ class SQLiteStore:
         is_test_runtime = (
             os.getenv("MARKET_PILOT_ENV") == "test"
             or "PYTEST_CURRENT_TEST" in os.environ
+            or "pytest" in sys.modules
             or any("test_" in arg or "scripts/test" in arg for arg in sys.argv[:2])
         )
+        switched_to_sandbox = False
         if is_test_runtime and self.db_path == settings.DB_FILE:
+            self.is_test_mode = True
             sandbox_dir = settings.DATA_DIR / "test_sandboxes"
             sandbox_dir.mkdir(parents=True, exist_ok=True)
             self.db_path = sandbox_dir / f"test_sandbox_{os.getpid()}.db"
+            switched_to_sandbox = True
+
+        if switched_to_sandbox:
             self._init_db()
+            self.init_paper_tables()
 
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL;")
+        db_key = str(self.db_path)
+        if db_key not in self._wal_configured_paths:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA wal_autocheckpoint = 2000;")
+            self._wal_configured_paths.add(db_key)
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA busy_timeout = 30000;")
         return conn
@@ -177,6 +192,9 @@ class SQLiteStore:
 
             CREATE INDEX IF NOT EXISTS idx_crypto_candidates_time 
             ON crypto_candidate_ledger (symbol, timestamp_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_crypto_candidates_ts
+            ON crypto_candidate_ledger (timestamp_ms DESC);
 
             CREATE TABLE IF NOT EXISTS crypto_currency_rates (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -343,6 +361,10 @@ class SQLiteStore:
             cand_check = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='crypto_candidate_ledger'").fetchone()
             if cand_check:
                 conn.execute("UPDATE crypto_candidate_ledger SET origin = 'OVERMIND' WHERE origin = 'SUPERHUMAN'")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_crypto_candidates_strat_ts "
+                    "ON crypto_candidate_ledger (strategy_id, timestamp_ms DESC)"
+                )
 
             conn.commit()
 
@@ -392,6 +414,34 @@ class SQLiteStore:
                 status.last_event_time_ms, status.last_received_time_ms,
                 status.gap_count, status.quarantine_reason, status.updated_at_iso
             ))
+            conn.commit()
+
+    def update_feed_statuses_batch(self, statuses: List[FeedStatus]):
+        """Batch-persist dirty feed statuses in a single SQLite commit."""
+        if not statuses:
+            return
+        rows = [
+            (
+                s.feed_name, s.symbol, s.state.value,
+                s.last_event_time_ms, s.last_received_time_ms,
+                s.gap_count, s.quarantine_reason, s.updated_at_iso,
+            )
+            for s in statuses
+        ]
+        with self._get_connection() as conn:
+            conn.executemany("""
+            INSERT INTO crypto_feed_status (
+                feed_name, symbol, state, last_event_time_ms,
+                last_received_time_ms, gap_count, quarantine_reason, updated_at_iso
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(feed_name, symbol) DO UPDATE SET
+                state = excluded.state,
+                last_event_time_ms = excluded.last_event_time_ms,
+                last_received_time_ms = excluded.last_received_time_ms,
+                gap_count = excluded.gap_count,
+                quarantine_reason = excluded.quarantine_reason,
+                updated_at_iso = excluded.updated_at_iso
+            """, rows)
             conn.commit()
 
     def get_latest_candles(self, symbol: str, market_type: str = "SPOT", limit: int = 100) -> List[dict]:
@@ -525,6 +575,61 @@ class SQLiteStore:
             ))
             conn.commit()
 
+    def insert_candidates_batch(self, candidates: List[CandidateRecord]):
+        """Persist multiple candidate records in a single SQLite transaction."""
+        if not candidates:
+            return
+        rows = [
+            (
+                c.candidate_id, c.timestamp_ms, c.symbol, c.origin,
+                c.strategy_id, c.strategy_version, c.feature_version, c.parameter_version,
+                c.engine_version, c.model_version, c.signal_version,
+                c.decision, c.decision_reason, c.signal_score,
+                c.expected_edge_bps, c.estimated_cost_bps, c.expected_net_edge_bps,
+                c.regime, json.dumps(c.rejection_codes), c.conversion_rate_applied,
+                c.research_venue, c.execution_venue,
+                c.hypothetical_entry, c.hypothetical_exit, c.hypothetical_pnl,
+                c.actual_paper_entry, c.actual_paper_exit, c.actual_pnl,
+                c.created_at_iso, c.decision,
+                "PENDING" if c.decision == "ACCEPT" else "NOT_DISPATCHED",
+            )
+            for c in candidates
+        ]
+        with self._get_connection() as conn:
+            conn.executemany("""
+            INSERT INTO crypto_candidate_ledger (
+                candidate_id, timestamp_ms, symbol, origin,
+                strategy_id, strategy_version, feature_version, parameter_version,
+                engine_version, model_version, signal_version,
+                decision, decision_reason, signal_score,
+                expected_edge_bps, estimated_cost_bps, expected_net_edge_bps,
+                regime, rejection_codes, conversion_rate_applied,
+                research_venue, execution_venue,
+                hypothetical_entry, hypothetical_exit, hypothetical_pnl,
+                actual_paper_entry, actual_paper_exit, actual_pnl,
+                created_at_iso, signal_decision, dispatch_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(candidate_id) DO UPDATE SET
+                decision = excluded.decision,
+                decision_reason = excluded.decision_reason,
+                signal_score = excluded.signal_score,
+                expected_edge_bps = excluded.expected_edge_bps,
+                estimated_cost_bps = excluded.estimated_cost_bps,
+                expected_net_edge_bps = excluded.expected_net_edge_bps,
+                regime = excluded.regime,
+                rejection_codes = excluded.rejection_codes,
+                conversion_rate_applied = excluded.conversion_rate_applied,
+                hypothetical_entry = excluded.hypothetical_entry,
+                hypothetical_exit = excluded.hypothetical_exit,
+                hypothetical_pnl = excluded.hypothetical_pnl,
+                actual_paper_entry = excluded.actual_paper_entry,
+                actual_paper_exit = excluded.actual_paper_exit,
+                actual_pnl = excluded.actual_pnl,
+                signal_decision = COALESCE(crypto_candidate_ledger.signal_decision, excluded.signal_decision),
+                dispatch_status = COALESCE(crypto_candidate_ledger.dispatch_status, excluded.dispatch_status)
+            """, rows)
+            conn.commit()
+
     def get_candidates(self, symbol: Optional[str] = None, limit: int = 50) -> List[dict]:
         with self._get_connection() as conn:
             if symbol:
@@ -599,6 +704,9 @@ class SQLiteStore:
 
             CREATE INDEX IF NOT EXISTS idx_paper_pos_desk
             ON crypto_paper_positions (desk, status, opened_at_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_paper_pos_status_opened
+            ON crypto_paper_positions (status, opened_at_ms DESC);
 
             CREATE INDEX IF NOT EXISTS idx_paper_pos_cand
             ON crypto_paper_positions (candidate_id);

@@ -33,16 +33,38 @@ class KlineRestFallback:
     def __init__(self):
         self.symbols = [s.upper() for s in settings.SYMBOLS_FUTURES]
         self.spot_symbols = [s.upper() for s in settings.SYMBOLS_SPOT]
+        self._http_client = None
+        self._http_client_loop = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if (
+            self._http_client is None
+            or self._http_client.is_closed
+            or self._http_client_loop is not loop
+        ):
+            self._http_client = httpx.AsyncClient(
+                timeout=8.0,
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            )
+            self._http_client_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
+        self._http_client_loop = None
 
     async def _fetch(self, symbol: str):
         url = f"{settings.BINANCE_FUTURES_REST}/fapi/v1/klines"
         params = {"symbol": symbol, "interval": "1m", "limit": KLINE_LIMIT}
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                resp = await client.get(url, params=params)
-                if resp.status_code == 200:
-                    return resp.json()
-                logger.warning(f"REST klines {symbol} HTTP {resp.status_code}")
+            client = self._get_http_client()
+            resp = await client.get(url, params=params)
+            if resp.status_code == 200:
+                return resp.json()
+            logger.warning(f"REST klines {symbol} HTTP {resp.status_code}")
         except Exception as e:
             logger.warning(f"REST klines {symbol} failed: {e}")
         return []
@@ -51,11 +73,11 @@ class KlineRestFallback:
         url = f"{settings.BINANCE_SPOT_REST}/api/v3/klines"
         params = {"symbol": symbol, "interval": "1m", "limit": KLINE_LIMIT}
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                resp = await client.get(url, params=params)
-                if resp.status_code == 200:
-                    return resp.json()
-                logger.warning(f"REST spot klines {symbol} HTTP {resp.status_code}")
+            client = self._get_http_client()
+            resp = await client.get(url, params=params)
+            if resp.status_code == 200:
+                return resp.json()
+            logger.warning(f"REST spot klines {symbol} HTTP {resp.status_code}")
         except Exception as e:
             logger.warning(f"REST spot klines {symbol} failed: {e}")
         return []

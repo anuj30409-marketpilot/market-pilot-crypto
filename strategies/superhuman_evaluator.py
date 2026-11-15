@@ -737,8 +737,9 @@ class SuperhumanEvaluator:
             c3 = evaluate_superhuman_vol_expansion(deriv, ob, tracker=tracker)
             c4 = evaluate_superhuman_swing(deriv, ob, tracker)
 
-            for cand in [c1, c2, c3, c4]:
-                sqlite_store.insert_candidate(cand)
+            sym_cands = [c1, c2, c3, c4]
+            sqlite_store.insert_candidates_batch(sym_cands)
+            for cand in sym_cands:
                 records.append(cand)
                 if cand.decision == "ACCEPT":
                     try:
@@ -759,7 +760,7 @@ class SuperhumanEvaluator:
                 if accepted:
                     logger.info("Superhuman cycle: %d evaluated, %d ACCEPTED!", len(records), len(accepted))
                 else:
-                    logger.info("Superhuman cycle: %d evaluated, 0 accepted (negative proofs recorded).", len(records))
+                    logger.debug("Superhuman cycle: %d evaluated, 0 accepted (negative proofs recorded).", len(records))
             except Exception as e:
                 logger.error("Error in SuperhumanEvaluator loop: %s", e, exc_info=True)
             await asyncio.sleep(60.0)

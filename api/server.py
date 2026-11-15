@@ -39,10 +39,34 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+def _get_live_merged_feed_statuses() -> List[dict]:
+    """Combine persisted feed statuses with fresher in-memory collector telemetry."""
+    db_rows = sqlite_store.get_all_feed_statuses()
+    merged = {(r["feed_name"], r["symbol"]): dict(r) for r in db_rows}
+    for fs in getattr(collector, "feed_statuses", {}).values():
+        if int(fs.last_event_time_ms or 0) <= 0:
+            continue
+        key = (fs.feed_name, fs.symbol)
+        cur = merged.get(key)
+        live_row = {
+            "feed_name": fs.feed_name,
+            "symbol": fs.symbol,
+            "state": fs.state.value,
+            "last_event_time_ms": fs.last_event_time_ms,
+            "last_received_time_ms": fs.last_received_time_ms,
+            "gap_count": fs.gap_count,
+            "quarantine_reason": fs.quarantine_reason,
+            "updated_at_iso": fs.updated_at_iso,
+        }
+        if cur is None or int(live_row["last_received_time_ms"] or 0) >= int(cur.get("last_received_time_ms") or 0):
+            merged[key] = live_row
+    return [merged[k] for k in sorted(merged.keys())]
+
+
 @app.get("/health")
 def get_health():
     """Returns system health, feed statuses, and canonical clock time."""
-    statuses = sqlite_store.get_all_feed_statuses()
+    statuses = _get_live_merged_feed_statuses()
     now_ms = now_utc_ms()
     is_degraded = False
     is_quarantined = False
@@ -97,7 +121,7 @@ def get_orderbook(symbol: str = Query("BTCUSDT")):
 @app.get("/feeds")
 def get_feeds():
     """Returns feed health and quarantine state machine records."""
-    return sqlite_store.get_all_feed_statuses()
+    return _get_live_merged_feed_statuses()
 
 @app.get("/derivatives")
 def get_derivatives(

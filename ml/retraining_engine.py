@@ -824,7 +824,13 @@ class MLRetrainingEngine:
 
         from ml.feature_contract import FEATURE_SCHEMA_VERSION, FEATURE_COLS_V2
 
-        if rss_before > 0 and (limit_mb - rss_before) < MIN_MEMORY_HEADROOM_MB:
+        inprocess_retrain_allowed = os.getenv("CRYPTO_ALLOW_INPROCESS_RETRAIN", "true").strip().lower() in ("1", "true", "yes", "on")
+
+        if not inprocess_retrain_allowed:
+            challenger_status = "DEFERRED_OFFBOX"
+            promotion_decision = "DEFERRED_OFFBOX_PRESERVED_ACTIVE"
+            promotion_reason = "In-process challenger training disabled via CRYPTO_ALLOW_INPROCESS_RETRAIN=false; active champion preserved."
+        elif rss_before > 0 and (limit_mb - rss_before) < MIN_MEMORY_HEADROOM_MB:
             challenger_status = "REJECTED_RESOURCE_GUARD"
             promotion_decision = "ABORTED_LOW_MEMORY_PRESERVED_ACTIVE"
             promotion_reason = (
@@ -926,6 +932,15 @@ class MLRetrainingEngine:
                     _, peak_bytes = tracemalloc.get_traced_memory()
                     peak_mem_mb = round(peak_bytes / (1024 * 1024), 2)
                     tracemalloc.stop()
+                import gc
+                gc.collect()
+                try:
+                    import ctypes
+                    libc = ctypes.CDLL("libc.so.6")
+                    if hasattr(libc, "malloc_trim"):
+                        libc.malloc_trim(0)
+                except Exception:
+                    pass
 
         self._update_job_state(progress_stage="DRIFT_AUDIT")
         drift = self.calculate_feature_drift()

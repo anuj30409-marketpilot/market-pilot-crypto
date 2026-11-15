@@ -69,27 +69,42 @@ class MicrostructuralFeatureStore:
         market_type: str = "FUTURES",
         lookback_days: int = DEFAULT_LOOKBACK_DAYS,
         max_rows: int = DEFAULT_MAX_CANDLE_ROWS_PER_SYMBOL,
+        min_timestamp_ms: Optional[int] = None,
+        max_timestamp_ms: Optional[int] = None,
     ) -> Tuple[pd.DataFrame, pd.DataFrame]:
         """Memory-bounded per-symbol loader selecting only columns required by the causal contract."""
         if not self.db_path or not os.path.exists(self.db_path):
             raise FileNotFoundError(f"Database not found at {self.db_path}")
 
-        cutoff_ms = int((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=lookback_days)).timestamp() * 1000)
+        cutoff_ms = min_timestamp_ms if min_timestamp_ms is not None else int((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=lookback_days)).timestamp() * 1000)
         sym_u = symbol.upper()
         conn = self._connect_ro()
         try:
-            candles_df = pd.read_sql_query(
-                """
-                SELECT open_time_ms AS timestamp_ms, high, low, close, volume, taker_buy_base_volume
-                FROM crypto_candles_1m
-                WHERE symbol = ? AND market_type = ? AND open_time_ms >= ?
-                ORDER BY open_time_ms DESC
-                LIMIT ?
-                """,
-                conn,
-                params=(sym_u, market_type.upper(), cutoff_ms, int(max_rows)),
-            )
-            if candles_df.empty and lookback_days > 0:
+            if max_timestamp_ms is not None:
+                candles_df = pd.read_sql_query(
+                    """
+                    SELECT open_time_ms AS timestamp_ms, high, low, close, volume, taker_buy_base_volume
+                    FROM crypto_candles_1m
+                    WHERE symbol = ? AND market_type = ? AND open_time_ms >= ? AND open_time_ms <= ?
+                    ORDER BY open_time_ms DESC
+                    LIMIT ?
+                    """,
+                    conn,
+                    params=(sym_u, market_type.upper(), int(cutoff_ms), int(max_timestamp_ms), int(max_rows)),
+                )
+            else:
+                candles_df = pd.read_sql_query(
+                    """
+                    SELECT open_time_ms AS timestamp_ms, high, low, close, volume, taker_buy_base_volume
+                    FROM crypto_candles_1m
+                    WHERE symbol = ? AND market_type = ? AND open_time_ms >= ?
+                    ORDER BY open_time_ms DESC
+                    LIMIT ?
+                    """,
+                    conn,
+                    params=(sym_u, market_type.upper(), int(cutoff_ms), int(max_rows)),
+                )
+            if candles_df.empty and lookback_days > 0 and min_timestamp_ms is None and max_timestamp_ms is None:
                 candles_df = pd.read_sql_query(
                     """
                     SELECT open_time_ms AS timestamp_ms, high, low, close, volume, taker_buy_base_volume
@@ -107,17 +122,30 @@ class MicrostructuralFeatureStore:
 
             try:
                 deriv_cutoff = int(candles_df["timestamp_ms"].min()) - 86_400_000 if not candles_df.empty else cutoff_ms
-                deriv_df = pd.read_sql_query(
-                    """
-                    SELECT state_time_ms AS timestamp_ms, basis_bps, funding_rate
-                    FROM crypto_derivatives_state
-                    WHERE symbol = ? AND state_time_ms >= ?
-                    ORDER BY state_time_ms DESC
-                    LIMIT ?
-                    """,
-                    conn,
-                    params=(sym_u, deriv_cutoff, int(max_rows)),
-                )
+                if max_timestamp_ms is not None:
+                    deriv_df = pd.read_sql_query(
+                        """
+                        SELECT state_time_ms AS timestamp_ms, basis_bps, funding_rate
+                        FROM crypto_derivatives_state
+                        WHERE symbol = ? AND state_time_ms >= ? AND state_time_ms <= ?
+                        ORDER BY state_time_ms DESC
+                        LIMIT ?
+                        """,
+                        conn,
+                        params=(sym_u, int(deriv_cutoff), int(max_timestamp_ms), int(max_rows)),
+                    )
+                else:
+                    deriv_df = pd.read_sql_query(
+                        """
+                        SELECT state_time_ms AS timestamp_ms, basis_bps, funding_rate
+                        FROM crypto_derivatives_state
+                        WHERE symbol = ? AND state_time_ms >= ?
+                        ORDER BY state_time_ms DESC
+                        LIMIT ?
+                        """,
+                        conn,
+                        params=(sym_u, int(deriv_cutoff), int(max_rows)),
+                    )
                 if not deriv_df.empty:
                     deriv_df["symbol"] = sym_u
                     deriv_df = deriv_df.iloc[::-1].reset_index(drop=True)
@@ -1025,11 +1053,15 @@ def evaluate_and_train_candidate_challenger(
     rows_out: List[Dict[str, Any]] = []
     # Process one symbol at a time and release raw frames immediately (bounds peak RAM)
     for sym, sym_cands in cands_df.groupby("symbol", sort=False):
+        c_min_ts = int(sym_cands["timestamp_ms"].min())
+        c_max_ts = int(sym_cands["timestamp_ms"].max())
         sym_c, sym_d = store.load_symbol_data(
             symbol=str(sym),
             market_type="FUTURES",
             lookback_days=lookback_days,
             max_rows=max_candle_rows_per_symbol,
+            min_timestamp_ms=c_min_ts - 48 * 3600 * 1000,
+            max_timestamp_ms=c_max_ts + 12 * 3600 * 1000,
         )
         if sym_c.empty:
             continue

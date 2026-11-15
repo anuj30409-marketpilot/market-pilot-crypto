@@ -188,12 +188,34 @@ class PaperEngine:
     def __init__(self):
         # In-memory position store — position_id → PaperPosition
         self._positions: Dict[str, PaperPosition] = {}
+        self._open_position_ids: set = set()
+        self._synced_positions_len: int = 0
         self._lock = asyncio.Lock()
         # Cold-Boot Recovery Grace Window (Auditor Amendment 3)
         self._boot_time_ms = now_utc_ms()
         self._boot_grace_until_ms = self._boot_time_ms + (15 * 60 * 1000)  # 15 minutes
         sqlite_store.init_paper_tables()
         self.hydrate_from_db()
+
+    def _get_open_positions_unlocked(self) -> List[PaperPosition]:
+        """Return currently OPEN positions in O(open) while syncing external _positions mutations."""
+        if not hasattr(self, "_open_position_ids"):
+            self._open_position_ids = {pid for pid, p in self._positions.items() if p.status == "OPEN"}
+            self._synced_positions_len = len(self._positions)
+        elif len(self._positions) != getattr(self, "_synced_positions_len", -1):
+            self._open_position_ids = {pid for pid, p in self._positions.items() if p.status == "OPEN"}
+            self._synced_positions_len = len(self._positions)
+        open_list: List[PaperPosition] = []
+        stale: List[str] = []
+        for pid in list(self._open_position_ids):
+            pos = self._positions.get(pid)
+            if pos is not None and pos.status == "OPEN":
+                open_list.append(pos)
+            else:
+                stale.append(pid)
+        for pid in stale:
+            self._open_position_ids.discard(pid)
+        return open_list
 
     def hydrate_from_db(self):
         """Hydrates in-memory positions from SQLite database on startup or restart."""
@@ -242,7 +264,10 @@ class PaperEngine:
                         exit_overshoot_bps=float(r["exit_overshoot_bps"]) if r.get("exit_overshoot_bps") is not None else None,
                     )
                     self._positions[pos.position_id] = pos
-            logger.info("Hydrated %d positions from SQLite into memory.", len(self._positions))
+                    if pos.status == "OPEN":
+                        self._open_position_ids.add(pos.position_id)
+            self._synced_positions_len = len(self._positions)
+            logger.info("Hydrated %d positions from SQLite into memory (%d open).", len(self._positions), len(self._open_position_ids))
         except Exception as e:
             logger.warning("Failed to hydrate positions from SQLite: %s", e)
 
@@ -308,6 +333,8 @@ class PaperEngine:
 
         async with self._lock:
             self._positions[pos.position_id] = pos
+            self._open_position_ids.add(pos.position_id)
+            self._synced_positions_len = len(self._positions)
             sqlite_store.upsert_paper_position(pos.to_dict())
             if candidate_id:
                 sqlite_store.update_candidate_paper_execution(candidate_id, entry_price=fill.avg_price, position_id=pos.position_id)
@@ -375,6 +402,8 @@ class PaperEngine:
         )
         async with self._lock:
             self._positions[pos.position_id] = pos
+            self._open_position_ids.add(pos.position_id)
+            self._synced_positions_len = len(self._positions)
             sqlite_store.upsert_paper_position(pos.to_dict())
             if candidate_id:
                 sqlite_store.update_candidate_paper_execution(candidate_id, entry_price=entry_price, position_id=pos.position_id)
@@ -444,6 +473,7 @@ class PaperEngine:
             pos.exit_reason = reason
             pos.status = "CLOSED"
             pos.closed_at_ms = now_utc_ms()
+            self._open_position_ids.discard(pos.position_id)
 
             sqlite_store.upsert_paper_position(pos.to_dict())
             if pos.candidate_id:
@@ -575,15 +605,16 @@ class PaperEngine:
         while True:
             await asyncio.sleep(1)
             async with self._lock:
-                for pos in list(self._positions.values()):
-                    if pos.status != "OPEN":
-                        continue
+                for pos in self._get_open_positions_unlocked():
                     tracker = derivatives_engine.trackers.get(pos.symbol)
                     if tracker and tracker.mark_price:
                         pos.update_mark(tracker.mark_price)
                         self._check_sl_tp(pos)
+                        if pos.status != "OPEN":
+                            self._open_position_ids.discard(pos.position_id)
                         if pos.is_liquidated():
                             pos.status = "LIQUIDATED"
+                            self._open_position_ids.discard(pos.position_id)
                             pos.exit_price = pos.mark_price
                             pos.realised_pnl = -pos.margin_usdt
                             pos.exit_reason = "LIQUIDATION"
@@ -607,9 +638,7 @@ class PaperEngine:
             last_settlement_ms = (now_ms // FUNDING_SETTLEMENT_INTERVAL_MS) * FUNDING_SETTLEMENT_INTERVAL_MS
 
             async with self._lock:
-                for pos in self._positions.values():
-                    if pos.status != "OPEN":
-                        continue
+                for pos in self._get_open_positions_unlocked():
                     # Only charge if position was open before this settlement window and not yet charged for it
                     if pos.opened_at_ms >= last_settlement_ms:
                         continue
@@ -936,6 +965,7 @@ class PaperEngine:
             pos.exit_reason = reason
             pos.status = "CLOSED"
             pos.closed_at_ms = now_utc_ms()
+            self._open_position_ids.discard(pos.position_id)
             sqlite_store.upsert_paper_position(pos.to_dict())
             if pos.candidate_id:
                 sqlite_store.update_candidate_paper_execution(

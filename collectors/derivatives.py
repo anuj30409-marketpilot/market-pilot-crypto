@@ -360,16 +360,38 @@ class DerivativesEngine:
         for sym in settings.SYMBOLS_FUTURES:
             upper = sym.upper()
             self.trackers[upper] = SymbolDerivativesTracker(upper)
+        self._http_client = None
+        self._http_client_loop = None
+
+    def _get_http_client(self, timeout: float = 8.0) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if (
+            self._http_client is None
+            or self._http_client.is_closed
+            or self._http_client_loop is not loop
+        ):
+            self._http_client = httpx.AsyncClient(
+                timeout=timeout,
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            )
+            self._http_client_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
+        self._http_client_loop = None
 
     async def fetch_open_interest(self, symbol: str) -> float:
         """Polls Binance Futures REST for current Open Interest."""
         try:
             url = f"{settings.BINANCE_FUTURES_REST}/fapi/v1/openInterest?symbol={symbol}"
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.get(url)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return float(data.get("openInterest", 0.0))
+            client = self._get_http_client(timeout=5.0)
+            resp = await client.get(url, timeout=5.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                return float(data.get("openInterest", 0.0))
         except Exception as e:
             logger.warning(f"Failed to fetch OI for {symbol}: {e}")
         return 0.0
@@ -378,18 +400,18 @@ class DerivativesEngine:
         """Polls Binance Futures REST for Mark Price, Index Price, and Funding Rate."""
         try:
             url = f"{settings.BINANCE_FUTURES_REST}/fapi/v1/premiumIndex?symbol={symbol}"
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.get(url)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    mark = float(data.get("markPrice", 0.0))
-                    index = float(data.get("indexPrice", 0.0))
-                    funding = float(data.get("lastFundingRate", 0.0))
-                    next_funding = int(data.get("nextFundingTime", 0))
-                    upper = symbol.upper()
-                    if upper in self.trackers and mark > 0:
-                        self.trackers[upper].update_mark_price(mark, index, funding, next_funding)
-                    return data
+            client = self._get_http_client(timeout=5.0)
+            resp = await client.get(url, timeout=5.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                mark = float(data.get("markPrice", 0.0))
+                index = float(data.get("indexPrice", 0.0))
+                funding = float(data.get("lastFundingRate", 0.0))
+                next_funding = int(data.get("nextFundingTime", 0))
+                upper = symbol.upper()
+                if upper in self.trackers and mark > 0:
+                    self.trackers[upper].update_mark_price(mark, index, funding, next_funding)
+                return data
         except Exception as e:
             logger.warning(f"Failed to fetch premiumIndex for {symbol}: {e}")
         return {}
@@ -398,69 +420,68 @@ class DerivativesEngine:
         """Fetches last 300 1m candles from Binance REST to warm up 15m aggregated EMA, ADX, and pullbacks."""
         try:
             url = f"{settings.BINANCE_FUTURES_REST}/fapi/v1/klines?symbol={symbol}&interval=1m&limit=300"
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                resp = await client.get(url)
-                if resp.status_code == 200:
-                    bars = resp.json()
-                    tracker = self.trackers.get(symbol.upper())
-                    if tracker and bars:
-                        for b in bars:
-                            open_time = int(b[0])
-                            h = float(b[2])
-                            l = float(b[3])
-                            c = float(b[4])
-                            v = float(b[5])
-                            taker_buy = float(b[9]) if len(b) > 9 else (v * 0.5)
-                            taker_sell = max(0.0, v - taker_buy)
-                            cvd_1m = taker_buy - taker_sell
-                            tracker.recent_closes.append(c)
-                            tracker.recent_highs.append(h)
-                            tracker.recent_lows.append(l)
-                            tracker.recent_volumes.append(v)
-                            tracker.recent_open_times.append(open_time)
-                            tracker.recent_taker_buy_volumes.append(taker_buy)
-                            tracker.recent_cvd_notionals.append(cvd_1m * c)
-                        if len(tracker.recent_cvd_notionals) > 60:
-                            tracker.recent_cvd_notionals = tracker.recent_cvd_notionals[-60:]
-                        # Seed recent closed derivatives snapshots from SQLite (read-only) for ML basis/funding parity
-                        try:
-                            deriv_rows = sqlite_store.get_latest_derivatives_state(symbol.upper(), limit=320)
-                            for dr in deriv_rows:
-                                tracker.recent_deriv_times.append(int(dr["state_time_ms"]))
-                                tracker.recent_deriv_basis_bps.append(float(dr.get("basis_bps", 0.0)))
-                                tracker.recent_deriv_funding_rates.append(float(dr.get("funding_rate", 0.0)))
-                            if len(tracker.recent_deriv_times) > 500:
-                                tracker.recent_deriv_times = tracker.recent_deriv_times[-500:]
-                                tracker.recent_deriv_basis_bps = tracker.recent_deriv_basis_bps[-500:]
-                                tracker.recent_deriv_funding_rates = tracker.recent_deriv_funding_rates[-500:]
-                        except Exception:
-                            pass
-                        tracker.last_candle_time_ms = int(bars[-1][0])
-                        tracker.mark_price = float(bars[-1][4])
-                        if tracker.recent_cvd_notionals:
-                            tracker.cvd_notional_usd_1m = tracker.recent_cvd_notionals[-1]
-                        logger.info(f"Warmed up {len(bars)} 1m historical candles (incl. CVD & UTC timestamps) for {symbol}")
+            client = self._get_http_client(timeout=8.0)
+            resp = await client.get(url, timeout=8.0)
+            if resp.status_code == 200:
+                bars = resp.json()
+                tracker = self.trackers.get(symbol.upper())
+                if tracker and bars:
+                    for b in bars:
+                        open_time = int(b[0])
+                        h = float(b[2])
+                        l = float(b[3])
+                        c = float(b[4])
+                        v = float(b[5])
+                        taker_buy = float(b[9]) if len(b) > 9 else (v * 0.5)
+                        taker_sell = max(0.0, v - taker_buy)
+                        cvd_1m = taker_buy - taker_sell
+                        tracker.recent_closes.append(c)
+                        tracker.recent_highs.append(h)
+                        tracker.recent_lows.append(l)
+                        tracker.recent_volumes.append(v)
+                        tracker.recent_open_times.append(open_time)
+                        tracker.recent_taker_buy_volumes.append(taker_buy)
+                        tracker.recent_cvd_notionals.append(cvd_1m * c)
+                    if len(tracker.recent_cvd_notionals) > 60:
+                        tracker.recent_cvd_notionals = tracker.recent_cvd_notionals[-60:]
+                    # Seed recent closed derivatives snapshots from SQLite (read-only) for ML basis/funding parity
+                    try:
+                        deriv_rows = sqlite_store.get_latest_derivatives_state(symbol.upper(), limit=320)
+                        for dr in deriv_rows:
+                            tracker.recent_deriv_times.append(int(dr["state_time_ms"]))
+                            tracker.recent_deriv_basis_bps.append(float(dr.get("basis_bps", 0.0)))
+                            tracker.recent_deriv_funding_rates.append(float(dr.get("funding_rate", 0.0)))
+                        if len(tracker.recent_deriv_times) > 500:
+                            tracker.recent_deriv_times = tracker.recent_deriv_times[-500:]
+                            tracker.recent_deriv_basis_bps = tracker.recent_deriv_basis_bps[-500:]
+                            tracker.recent_deriv_funding_rates = tracker.recent_deriv_funding_rates[-500:]
+                    except Exception:
+                        pass
+                    tracker.last_candle_time_ms = int(bars[-1][0])
+                    tracker.mark_price = float(bars[-1][4])
+                    if tracker.recent_cvd_notionals:
+                        tracker.cvd_notional_usd_1m = tracker.recent_cvd_notionals[-1]
+                    logger.info(f"Warmed up {len(bars)} 1m historical candles (incl. CVD & UTC timestamps) for {symbol}")
 
             # Spot 1m klines warmup for Spot CVD baseline
             spot_url = f"{settings.BINANCE_SPOT_REST}/api/v3/klines?symbol={symbol}&interval=1m&limit=60"
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                s_resp = await client.get(spot_url)
-                if s_resp.status_code == 200:
-                    s_bars = s_resp.json()
-                    tracker = self.trackers.get(symbol.upper())
-                    if tracker and s_bars:
-                        for sb in s_bars:
-                            s_c = float(sb[4])
-                            s_v = float(sb[5])
-                            s_tb = float(sb[9]) if len(sb) > 9 else (s_v * 0.5)
-                            s_ts = max(0.0, s_v - s_tb)
-                            s_cvd = s_tb - s_ts
-                            tracker.recent_spot_cvds.append(s_cvd * s_c)
-                        if len(tracker.recent_spot_cvds) > 60:
-                            tracker.recent_spot_cvds = tracker.recent_spot_cvds[-60:]
-                        if tracker.recent_spot_cvds:
-                            tracker.spot_cvd_notional_usd_1m = tracker.recent_spot_cvds[-1]
-                        logger.info(f"Warmed up {len(s_bars)} 1m Spot candles for {symbol} (Spot-Perp CVD baseline)")
+            s_resp = await client.get(spot_url, timeout=8.0)
+            if s_resp.status_code == 200:
+                s_bars = s_resp.json()
+                tracker = self.trackers.get(symbol.upper())
+                if tracker and s_bars:
+                    for sb in s_bars:
+                        s_c = float(sb[4])
+                        s_v = float(sb[5])
+                        s_tb = float(sb[9]) if len(sb) > 9 else (s_v * 0.5)
+                        s_ts = max(0.0, s_v - s_tb)
+                        s_cvd = s_tb - s_ts
+                        tracker.recent_spot_cvds.append(s_cvd * s_c)
+                    if len(tracker.recent_spot_cvds) > 60:
+                        tracker.recent_spot_cvds = tracker.recent_spot_cvds[-60:]
+                    if tracker.recent_spot_cvds:
+                        tracker.spot_cvd_notional_usd_1m = tracker.recent_spot_cvds[-1]
+                    logger.info(f"Warmed up {len(s_bars)} 1m Spot candles for {symbol} (Spot-Perp CVD baseline)")
         except Exception as e:
             logger.warning(f"Failed to warmup historical candles for {symbol}: {e}")
 

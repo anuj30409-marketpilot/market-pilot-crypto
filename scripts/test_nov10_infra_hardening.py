@@ -64,6 +64,16 @@ class TestShadowBridgeAuthLatch(unittest.TestCase):
 
 class TestExitOvershoot(unittest.TestCase):
 
+    def setUp(self):
+        sqlite_store.init_paper_tables()
+        self._created_pids = []
+
+    def tearDown(self):
+        for pid in self._created_pids:
+            paper_engine._positions.pop(pid, None)
+            if hasattr(paper_engine, "_open_position_ids"):
+                paper_engine._open_position_ids.discard(pid)
+
     def _stop_pos(self, pid, direction, entry, stop, mark, reason_hint="STOP_LOSS"):
         pos = PaperPosition(
             position_id=pid,
@@ -83,6 +93,7 @@ class TestExitOvershoot(unittest.TestCase):
             opened_at_ms=now_utc_ms(),
         )
         paper_engine._positions[pid] = pos
+        self._created_pids.append(pid)
         return pos
 
     def test_long_stop_records_positive_overshoot(self):
@@ -117,6 +128,9 @@ class TestExitOvershoot(unittest.TestCase):
 
 
 class TestEpoch4(unittest.TestCase):
+
+    def setUp(self):
+        sqlite_store.init_paper_tables()
 
     def test_constant_ordering_and_value(self):
         self.assertGreater(EPOCH_4_START_MS, EPOCH_3_START_MS)

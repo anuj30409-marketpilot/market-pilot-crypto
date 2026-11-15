@@ -16,6 +16,8 @@ from config.settings import settings
 import logging
 
 logger = logging.getLogger("crypto_main")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 async def run_services():
     # 1. Start WebSocket collector background task

@@ -29,6 +29,10 @@ from storage.parquet_store import parquet_store
 
 logger = logging.getLogger("binance_ws")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+FEED_FLUSH_INTERVAL_SECONDS = 5.0
 
 class BinanceStreamCollector:
     def __init__(self):
@@ -36,7 +40,9 @@ class BinanceStreamCollector:
         self.orderbooks: Dict[str, BoundedOrderbook] = {}
         self.feed_statuses: Dict[str, FeedStatus] = {}
         self.trade_batch: List[AggTrade] = []
-        self.trade_batch_lock = asyncio.Lock()
+        self._trade_batch_lock: Optional[asyncio.Lock] = None
+        self._dirty_feeds: set = set()
+        self._last_flushed_states: Dict[str, tuple] = {}
         
         # Initialize orderbooks and statuses
         for sym in settings.SYMBOLS_FUTURES:
@@ -47,6 +53,44 @@ class BinanceStreamCollector:
                 symbol=upper_sym,
                 state=FeedState.NORMAL
             )
+
+    @property
+    def trade_batch_lock(self) -> asyncio.Lock:
+        if self._trade_batch_lock is None:
+            self._trade_batch_lock = asyncio.Lock()
+        return self._trade_batch_lock
+
+    def _record_feed_activity(self, symbol: str, event_time_ms: int, received_ms: int) -> None:
+        """Update in-memory feed status every tick; flush SQLite on transition or batch cadence."""
+        fs = self.feed_statuses.get(symbol)
+        if fs is None:
+            return
+        fs.mark_event(event_time_ms, received_ms)
+        cur_sig = (fs.state.value, fs.gap_count)
+        prev_sig = self._last_flushed_states.get(symbol)
+        if prev_sig != cur_sig:
+            sqlite_store.update_feed_status(fs)
+            self._last_flushed_states[symbol] = cur_sig
+            self._dirty_feeds.discard(symbol)
+        else:
+            self._dirty_feeds.add(symbol)
+
+    def flush_feed_statuses_sync(self) -> int:
+        """Flush all dirty in-memory feed statuses in one SQLite batch commit."""
+        if not self._dirty_feeds:
+            return 0
+        symbols = list(self._dirty_feeds)
+        self._dirty_feeds.clear()
+        batch = []
+        for sym in symbols:
+            fs = self.feed_statuses.get(sym)
+            if fs is not None and fs.last_event_time_ms > 0:
+                batch.append(fs)
+                self._last_flushed_states[sym] = (fs.state.value, fs.gap_count)
+        if not batch:
+            return 0
+        sqlite_store.update_feed_statuses_batch(batch)
+        return len(batch)
 
     def _build_futures_stream_url(self) -> str:
         """Constructs multiplex stream URL for all configured symbols."""
@@ -115,8 +159,7 @@ class BinanceStreamCollector:
                     derivatives_engine.handle_candle_update(candle, feed_state_val)
 
                     if symbol in self.feed_statuses:
-                        self.feed_statuses[symbol].mark_event(event_time_ms, received_ms)
-                        sqlite_store.update_feed_status(self.feed_statuses[symbol])
+                        self._record_feed_activity(symbol, event_time_ms, received_ms)
 
             # 2. Aggregated Trade stream
             elif "@aggtrade" in stream_lower:
@@ -148,8 +191,7 @@ class BinanceStreamCollector:
                     event_time_ms = payload.get("E", received_ms)
                     self.orderbooks[symbol].apply_snapshot(bids, asks, update_id, event_time_ms)
                     if symbol in self.feed_statuses:
-                        self.feed_statuses[symbol].mark_event(event_time_ms, received_ms)
-                        sqlite_store.update_feed_status(self.feed_statuses[symbol])
+                        self._record_feed_activity(symbol, event_time_ms, received_ms)
                     # Update Cross-Venue Parity Engine
                     try:
                         from execution.parity import parity_engine
@@ -165,8 +207,7 @@ class BinanceStreamCollector:
                 derivatives_engine.handle_mark_price_message(symbol, payload)
                 if symbol in self.feed_statuses:
                     event_time_ms = payload.get("E", received_ms)
-                    self.feed_statuses[symbol].mark_event(event_time_ms, received_ms)
-                    sqlite_store.update_feed_status(self.feed_statuses[symbol])
+                    self._record_feed_activity(symbol, event_time_ms, received_ms)
 
             # 5. Global Liquidation Stream (!forceOrder@arr)
             elif "forceorder" in stream_lower:
@@ -184,14 +225,23 @@ class BinanceStreamCollector:
             logger.error(f"Error handling message: {e}")
 
     async def _flush_periodically(self):
-        """Flushes buffered trades to Parquet every 30 seconds."""
+        """Flushes dirty feed statuses every 5s and buffered agg trades every 30s."""
+        ticks = 0
         while self.running:
-            await asyncio.sleep(30)
-            async with self.trade_batch_lock:
-                if self.trade_batch:
-                    batch_to_write = list(self.trade_batch)
-                    self.trade_batch.clear()
-                    await asyncio.get_running_loop().run_in_executor(None, parquet_store.write_agg_trades_batch, batch_to_write)
+            await asyncio.sleep(FEED_FLUSH_INTERVAL_SECONDS)
+            ticks += 1
+            loop = asyncio.get_running_loop()
+            if self._dirty_feeds:
+                try:
+                    await loop.run_in_executor(None, self.flush_feed_statuses_sync)
+                except Exception as e:
+                    logger.warning(f"Feed status batch flush error: {e}")
+            if ticks % 6 == 0:
+                async with self.trade_batch_lock:
+                    if self.trade_batch:
+                        batch_to_write = list(self.trade_batch)
+                        self.trade_batch.clear()
+                        await loop.run_in_executor(None, parquet_store.write_agg_trades_batch, batch_to_write)
 
     async def _run_futures_stream(self):
         url = self._build_futures_stream_url()
@@ -244,6 +294,7 @@ class BinanceStreamCollector:
             )
         finally:
             flush_task.cancel()
+            self.flush_feed_statuses_sync()
 
 collector = BinanceStreamCollector()
 

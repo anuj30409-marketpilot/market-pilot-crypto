@@ -210,8 +210,9 @@ class StrategyEvaluator:
             )
             cand4 = evaluate_swing_momentum(deriv, ob, tracker)
 
-            for cand in [cand1, cand2, cand3, cand4]:
-                sqlite_store.insert_candidate(cand)
+            sym_cands = [cand1, cand2, cand3, cand4]
+            sqlite_store.insert_candidates_batch(sym_cands)
+            for cand in sym_cands:
                 records.append(cand)
                 if cand.decision == "ACCEPT":
                     try:
@@ -233,7 +234,7 @@ class StrategyEvaluator:
                 if accepted:
                     logger.info("Evaluator cycle: %d candidates evaluated, %d ACCEPTED!", len(records), len(accepted))
                 else:
-                    logger.info("Evaluator cycle: %d candidates evaluated, 0 accepted (negative proofs recorded).", len(records))
+                    logger.debug("Evaluator cycle: %d candidates evaluated, 0 accepted (negative proofs recorded).", len(records))
             except Exception as e:
                 logger.error("Error in StrategyEvaluator loop: %s", e, exc_info=True)
             await asyncio.sleep(60.0)
