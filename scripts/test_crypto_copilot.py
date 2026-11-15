@@ -211,6 +211,8 @@ def test_copilot_phase2_defensive_policy_hook():
         except Exception:
             pass
     orig_db = sqlite_store.db_path
+    orig_trackers = dict(derivatives_engine.trackers)
+    orig_copilot_mode = settings.COPILOT_EXECUTION_MODE
     sqlite_store.db_path = test_db
     sqlite_store._init_db()
     sqlite_store.init_paper_tables()
@@ -278,6 +280,9 @@ def test_copilot_phase2_defensive_policy_hook():
         print("  [OK] Test 6: Copilot Phase 2 Clamped SL Tighten & Defensive Scratch (Amendments 2 & 3) verified.")
     finally:
         sqlite_store.db_path = orig_db
+        derivatives_engine.trackers.clear()
+        derivatives_engine.trackers.update(orig_trackers)
+        settings.COPILOT_EXECUTION_MODE = orig_copilot_mode
         paper_engine._positions.clear()
         if test_db.exists():
             try:

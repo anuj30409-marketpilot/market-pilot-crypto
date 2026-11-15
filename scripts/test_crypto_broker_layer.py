@@ -231,11 +231,17 @@ async def test_dispatcher_integration():
     ob.apply_snapshot([["3500.0", "10.0"]], [["3501.0", "10.0"]], 1)
     orderbooks = {"ETHUSDT": ob}
 
-    res = await paper_dispatcher.dispatch_candidate(candidate, orderbooks)
-    assert res.get("status") == "EXECUTED", f"Dispatch failed: {res}"
-    pos_data = res.get("position", {})
-    assert pos_data.get("entry_price") is not None
-    print(f"      [OK] Candidate dispatched through broker: entry=${pos_data.get('entry_price'):.2f}")
+    try:
+        res = await paper_dispatcher.dispatch_candidate(candidate, orderbooks)
+        assert res.get("status") == "EXECUTED", f"Dispatch failed: {res}"
+        pos_data = res.get("position", {})
+        assert pos_data.get("entry_price") is not None
+        print(f"      [OK] Candidate dispatched through broker: entry=${pos_data.get('entry_price'):.2f}")
+    finally:
+        paper_engine._positions.clear()
+        with sqlite_store._get_connection() as conn:
+            conn.execute("UPDATE crypto_paper_positions SET status = 'CLOSED' WHERE status = 'OPEN'")
+            conn.commit()
 
 
 async def main():

@@ -998,8 +998,14 @@ async def test_comprehensive_startup_reconciliation():
     assert mock_broker._resting_stop_orders.get("STARTUP_ETH_POS") == "778899"
 
     # Startup reconciliation completed un-gates entry checks
-    assert paper_dispatcher.risk_controller.startup_reconciliation_completed is True
-    print("       [OK] Comprehensive startup reconciliation audited positions, protected partial fills, relinked stops, and un-gated entries.")
+    try:
+        assert paper_dispatcher.risk_controller.startup_reconciliation_completed is True
+        print("       [OK] Comprehensive startup reconciliation audited positions, protected partial fills, relinked stops, and un-gated entries.")
+    finally:
+        paper_engine._positions.pop("STARTUP_ETH_POS", None)
+        with sqlite_store._get_connection() as conn:
+            conn.execute("DELETE FROM crypto_paper_positions WHERE position_id = 'STARTUP_ETH_POS'")
+            conn.commit()
 
 
 async def main():
