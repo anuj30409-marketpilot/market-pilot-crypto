@@ -32,11 +32,11 @@ PYTHONPATH=. .venv/bin/python scripts/test_phase3_execution_reconciliation.py &&
 PYTHONPATH=. .venv/bin/python scripts/test_phase4_dispatcher.py && \
 PYTHONPATH=. .venv/bin/python scripts/test_quant_invariants.py && \
 sudo systemctl restart crypto-pilot.service && \
-sleep 5 && \
+sleep 12 && \
 sudo systemctl status crypto-pilot.service --no-pager -l && \
-curl --retry 5 --retry-delay 1 --retry-connrefused -s http://127.0.0.1:8800/currency && echo '' && \
-curl --retry 3 --retry-delay 1 --retry-connrefused -s http://127.0.0.1:8800/capital-readiness && echo '' && \
-curl --retry 3 --retry-delay 1 --retry-connrefused -s http://127.0.0.1:8800/reconciliation/status && echo ''
+curl --retry 10 --retry-delay 2 --retry-connrefused -s http://127.0.0.1:8800/currency && echo '' && \
+curl --retry 5 --retry-delay 1 --retry-connrefused -s http://127.0.0.1:8800/capital-readiness && echo '' && \
+curl --retry 5 --retry-delay 1 --retry-connrefused -s http://127.0.0.1:8800/reconciliation/status && echo ''
 EOF
 
 echo ""
