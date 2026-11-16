@@ -29,6 +29,8 @@ import pandas as pd
 from ml.feature_contract import (
     FEATURE_SCHEMA_VERSION,
     FEATURE_COLS_V2,
+    FEATURE_COLS_V2_1,
+    FEATURE_COLS_ACTIVE,
     CANDLE_STEP_MS,
     compute_causal_features_df,
     compute_roc_auc_fast,
@@ -494,6 +496,61 @@ def expit(x: Any) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(x_arr, -50.0, 50.0)))
 
 
+def fit_platt_scaling(
+    logits: np.ndarray,
+    y: np.ndarray,
+    sw: Optional[np.ndarray] = None,
+    max_iter: int = 25,
+) -> Tuple[float, float]:
+    """Fits 2-parameter logistic calibration A*z + B via Newton-Raphson (Platt 1999 / AFML)."""
+    z = np.asarray(logits, dtype=float)
+    y_arr = np.asarray(y, dtype=float)
+    w = np.asarray(sw, dtype=float) if sw is not None else np.ones(len(y_arr), dtype=float)
+
+    if len(z) < 10 or len(np.unique(y_arr)) < 2:
+        return 1.0, 0.0
+
+    # Bayesian smoothed target labels to prevent target probability collapse (Platt 1999)
+    n_pos = float(np.sum(w[y_arr == 1]))
+    n_neg = float(np.sum(w[y_arr == 0]))
+    t = np.where(y_arr == 1, (n_pos + 1.0) / (n_pos + 2.0), 1.0 / (n_neg + 2.0))
+
+    A = 1.0
+    B = 0.0
+
+    for _ in range(max_iter):
+        f = A * z + B
+        p = expit(f)
+        d1 = p - t
+        d2 = np.maximum(p * (1.0 - p), 1e-6)
+
+        g_A = float(np.sum(w * d1 * z))
+        g_B = float(np.sum(w * d1))
+
+        h_AA = float(np.sum(w * d2 * (z ** 2))) + 1e-4
+        h_BB = float(np.sum(w * d2)) + 1e-4
+        h_AB = float(np.sum(w * d2 * z))
+
+        det = h_AA * h_BB - (h_AB ** 2)
+        if det <= 1e-12:
+            break
+
+        step_A = (h_BB * g_A - h_AB * g_B) / det
+        step_B = (h_AA * g_B - h_AB * g_A) / det
+
+        A -= float(np.clip(step_A, -2.0, 2.0))
+        B -= float(np.clip(step_B, -2.0, 2.0))
+
+        if abs(step_A) < 1e-4 and abs(step_B) < 1e-4:
+            break
+
+    # Directionality guard: Platt scaling should never flip logit sign (A must be positive)
+    if A <= 0.05 or not np.isfinite(A) or not np.isfinite(B):
+        return 1.0, 0.0
+
+    return float(round(A, 4)), float(round(B, 4))
+
+
 @dataclass
 class MetaLabelModel:
     """Production deployable meta-labeling model artifact with explicit schema versioning."""
@@ -506,6 +563,8 @@ class MetaLabelModel:
     trained_at_ms: int = 0
     validation_metrics: Dict[str, Any] = field(default_factory=dict)
     feature_schema_version: str = "v1.0-LEGACY"
+    platt_a: float = 1.0       # Platt scaling slope
+    platt_b: float = 0.0       # Platt scaling intercept
 
     def predict_proba(self, X: Union[pd.DataFrame, np.ndarray, Dict[str, float]]) -> np.ndarray:
         if isinstance(X, dict):
@@ -533,7 +592,10 @@ class MetaLabelModel:
         X_design = np.hstack([np.ones((len(X_scaled), 1)), X_scaled])
         w = np.asarray(self.weights, dtype=float)
         with np.errstate(all="ignore"):
-            return expit(X_design @ w)
+            raw_logits = X_design @ w
+            a = float(getattr(self, "platt_a", 1.0))
+            b = float(getattr(self, "platt_b", 0.0))
+            return expit(a * raw_logits + b)
 
     def predict(self, X: Union[pd.DataFrame, np.ndarray, Dict[str, float]]) -> np.ndarray:
         probs = self.predict_proba(X)
@@ -550,6 +612,8 @@ class MetaLabelModel:
             "threshold": float(self.threshold),
             "trained_at_ms": int(self.trained_at_ms),
             "validation_metrics": self.validation_metrics,
+            "platt_a": float(getattr(self, "platt_a", 1.0)),
+            "platt_b": float(getattr(self, "platt_b", 0.0)),
         }
 
     def save(self, filepath: Union[str, Path]) -> None:
@@ -576,6 +640,8 @@ class MetaLabelModel:
             trained_at_ms=int(data.get("trained_at_ms", 0)),
             validation_metrics=data.get("validation_metrics", {}),
             feature_schema_version=data.get("feature_schema_version", "v1.0-LEGACY"),
+            platt_a=float(data.get("platt_a", 1.0)),
+            platt_b=float(data.get("platt_b", 0.0)),
         )
 
 
@@ -751,9 +817,9 @@ def train_and_validate_meta_model(
     exit_timestamps = df["t1_ms"].values if "t1_ms" in df.columns else None
     cv = PurgedKFold(n_splits=n_splits, horizon_bars=horizon_bars, embargo_bars=embargo_bars)
 
+    oos_logits = np.full(len(df), np.nan, dtype=float)
     oos_probs = np.full(len(df), np.nan, dtype=float)
     fold_aucs: List[float] = []
-    brier_scores: List[float] = []
     l2_reg = 10.0
     weights_list: List[np.ndarray] = []
 
@@ -782,35 +848,63 @@ def train_and_validate_meta_model(
             weights_list.append(w)
 
             X_te = np.hstack([np.ones((len(X_te_scaled), 1)), X_te_scaled])
-            pred_te = expit(X_te @ w)
+            pred_logits_te = X_te @ w
+            pred_te = expit(pred_logits_te)
+            oos_logits[test_idx] = pred_logits_te
             oos_probs[test_idx] = pred_te
 
             if np.any(y_te == 1) and np.any(y_te == 0):
                 fold_aucs.append(compute_roc_auc_fast(y_te, pred_te))
-                brier_scores.append(float(np.mean((pred_te - y_te) ** 2)))
 
-    eval_mask = np.isfinite(oos_probs)
+    eval_mask = np.isfinite(oos_logits)
     oos_y = y[eval_mask]
-    oos_p = oos_probs[eval_mask]
-    mean_auc = float(np.mean(fold_aucs)) if fold_aucs else (compute_roc_auc_fast(oos_y, oos_p) if len(oos_y) > 0 else 0.50)
-    mean_brier = float(np.mean(brier_scores)) if brier_scores else (float(np.mean((oos_p - oos_y) ** 2)) if len(oos_y) > 0 else 0.25)
+    oos_raw_logits = oos_logits[eval_mask]
+    sw_eval = sw[eval_mask] if len(sw) == len(df) else None
+
+    # Out-of-fold Platt scaling
+    platt_a, platt_b = fit_platt_scaling(oos_raw_logits, oos_y, sw=sw_eval)
+    calibrated_oos_probs = expit(platt_a * oos_raw_logits + platt_b)
+    oos_probs[eval_mask] = calibrated_oos_probs
+
+    mean_auc = float(np.mean(fold_aucs)) if fold_aucs else (compute_roc_auc_fast(oos_y, calibrated_oos_probs) if len(oos_y) > 0 else 0.50)
+    mean_brier = float(np.mean((calibrated_oos_probs - oos_y) ** 2)) if len(oos_y) > 0 else 0.25
 
     p_base = float(np.mean(oos_y)) if len(oos_y) > 0 else float(np.mean(y))
     base_rate_brier = float(p_base * (1.0 - p_base))
     brier_skill = (1.0 - mean_brier / base_rate_brier) if base_rate_brier > 1e-9 else 0.0
-    ece = _compute_calibration_ece(oos_y, oos_p) if len(oos_y) > 0 else 0.0
-
-    selected_mask = eval_mask & (oos_probs >= threshold)
-    acceptance_rate = float(np.sum(selected_mask) / max(1, int(np.sum(eval_mask))))
+    ece = _compute_calibration_ece(oos_y, calibrated_oos_probs) if len(oos_y) > 0 else 0.0
 
     net_edge_col = "net_edge_bps" if "net_edge_bps" in df.columns else None
+    baseline_net_exp = float(df.loc[eval_mask, net_edge_col].mean()) if (net_edge_col and int(np.sum(eval_mask)) > 0) else 0.0
+
+    # OOS Threshold grid optimization over [0.50, 0.70]
+    best_thresh = float(threshold or 0.55)
+    best_stress_2x = -999.0
+    thresh_candidates = np.round(np.arange(0.50, 0.72, 0.02), 2)
+    for th in thresh_candidates:
+        th_mask = eval_mask & (calibrated_oos_probs >= th)
+        acc = float(np.sum(th_mask) / max(1, int(np.sum(eval_mask))))
+        if 0.15 <= acc <= 0.90:
+            if "net_edge_stress_2x_bps" in df.columns:
+                cand_stress = float(df.loc[th_mask, "net_edge_stress_2x_bps"].mean()) if int(np.sum(th_mask)) > 0 else -999.0
+            elif net_edge_col:
+                cand_stress = float(df.loc[th_mask, net_edge_col].mean()) - ROUNDTRIP_MAKER_TAKER_FRICTION_BPS if int(np.sum(th_mask)) > 0 else -999.0
+            else:
+                cand_stress = -999.0
+
+            if cand_stress > best_stress_2x:
+                best_stress_2x = cand_stress
+                best_thresh = float(th)
+
+    effective_thresh = best_thresh
+    selected_mask = eval_mask & (calibrated_oos_probs >= effective_thresh)
+    acceptance_rate = float(np.sum(selected_mask) / max(1, int(np.sum(eval_mask))))
+
     if net_edge_col and int(np.sum(eval_mask)) > 0:
-        baseline_net_exp = float(df.loc[eval_mask, net_edge_col].mean())
         gated_net_edges = df.loc[selected_mask, net_edge_col]
         net_expectancy = float(gated_net_edges.mean()) if len(gated_net_edges) > 0 else 0.0
         paired_incremental_edge = (net_expectancy - baseline_net_exp) if len(gated_net_edges) > 0 else 0.0
     else:
-        baseline_net_exp = 0.0
         net_expectancy = 0.0
         paired_incremental_edge = 0.0
 
@@ -832,8 +926,9 @@ def train_and_validate_meta_model(
 
     # Genuine Walk-Forward Efficiency: OOS net expectancy / IS net expectancy
     with np.errstate(all="ignore"):
-        is_probs = expit(np.hstack([np.ones((len(X_scaled_full), 1)), X_scaled_full]) @ w_prod)
-    is_sel = is_probs >= threshold
+        is_raw_logits = np.hstack([np.ones((len(X_scaled_full), 1)), X_scaled_full]) @ w_prod
+        is_probs = expit(platt_a * is_raw_logits + platt_b)
+    is_sel = is_probs >= effective_thresh
     if net_edge_col and int(np.sum(is_sel)) > 0:
         is_net_exp = float(df.loc[is_sel, net_edge_col].mean())
         wfe = round(net_expectancy / is_net_exp, 3) if is_net_exp > 0 else 0.0
@@ -848,7 +943,9 @@ def train_and_validate_meta_model(
     sorted_importance = dict(sorted(feature_importance.items(), key=lambda x: x[1], reverse=True))
 
     schema_ver = feature_schema_version or (
-        FEATURE_SCHEMA_VERSION if list(feature_cols) == FEATURE_COLS_V2 else "v1.0-LEGACY"
+        FEATURE_SCHEMA_VERSION if list(feature_cols) == FEATURE_COLS_V2_1 else (
+            "v2.0-CAUSAL-DIR" if list(feature_cols) == FEATURE_COLS_V2 else "v1.0-LEGACY"
+        )
     )
     validation_metrics = {
         "mean_oos_roc_auc": round(mean_auc, 3),
@@ -856,6 +953,8 @@ def train_and_validate_meta_model(
         "base_rate_brier": round(base_rate_brier, 4),
         "brier_skill_score": round(brier_skill, 4),
         "calibration_ece": round(ece, 4),
+        "platt_a": round(platt_a, 4),
+        "platt_b": round(platt_b, 4),
         "positive_base_rate": round(p_base, 4),
         "acceptance_rate": round(acceptance_rate, 4),
         "baseline_net_expectancy_bps": round(baseline_net_exp, 2),
@@ -876,10 +975,12 @@ def train_and_validate_meta_model(
         weights=[float(x) for x in w_prod],
         means=[float(x) for x in means_full],
         stds=[float(x) for x in stds_full],
-        threshold=float(threshold),
+        threshold=float(effective_thresh),
         trained_at_ms=now_ts,
         validation_metrics=validation_metrics,
         feature_schema_version=schema_ver,
+        platt_a=float(platt_a),
+        platt_b=float(platt_b),
     )
 
     if model_artifact_path:
@@ -1077,9 +1178,10 @@ def evaluate_and_train_candidate_challenger(
         close_arr = sc["close"].to_numpy(dtype=float)
 
         sc_sorted = sym_cands.sort_values("timestamp_ms").reset_index(drop=True)
+        base_merge_cols = [c for c in FEATURE_COLS_V2_1 if c not in ("direction_sign", "range_position_aligned")]
         joined = pd.merge_asof(
             sc_sorted,
-            fdf[["completed_at_ms"] + [c for c in FEATURE_COLS_V2 if c != "direction_sign"]],
+            fdf[["completed_at_ms"] + [c for c in base_merge_cols if c in fdf.columns]],
             left_on="timestamp_ms",
             right_on="completed_at_ms",
             direction="backward",
@@ -1097,7 +1199,7 @@ def evaluate_and_train_candidate_challenger(
             d_sign = direction_to_sign(direction)
             ts_cand = int(row["timestamp_ms"])
 
-            feat_vals = {c: row.get(c) for c in FEATURE_COLS_V2 if c != "direction_sign"}
+            feat_vals = {c: row.get(c) for c in base_merge_cols}
             if any(v is None or not np.isfinite(float(v)) for v in feat_vals.values()):
                 continue
 
@@ -1117,8 +1219,10 @@ def evaluate_and_train_candidate_challenger(
             if outcome is None:
                 continue
 
-            rec = {c: float(feat_vals[c]) for c in FEATURE_COLS_V2 if c != "direction_sign"}
+            rec = {c: float(feat_vals[c]) for c in feat_vals}
             rec["direction_sign"] = d_sign
+            range_p = float(feat_vals.get("range_position_60m", 0.5))
+            rec["range_position_aligned"] = d_sign * (1.0 - 2.0 * range_p)
             rec["timestamp_ms"] = ts_cand
             rec["t1_ms"] = outcome["t1_ms"]
             rec["symbol"] = str(sym)
@@ -1150,7 +1254,7 @@ def evaluate_and_train_candidate_challenger(
 
     cv_res = train_and_validate_meta_model(
         cand_dataset,
-        feature_cols=FEATURE_COLS_V2,
+        feature_cols=FEATURE_COLS_V2_1,
         label_col="meta_label",
         n_splits=5,
         horizon_bars=300,

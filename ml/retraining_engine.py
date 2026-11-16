@@ -485,7 +485,7 @@ class MLRetrainingEngine:
                 else:
                     status_payload = {
                         "status": "ACTIVE",
-                        "engine_version": "v2.3-CANDIDATE-CHALLENGER",
+                        "engine_version": "v2.4-REGIME-CHALLENGER",
                         "feature_schema_version": model.feature_schema_version,
                         "execution_mode": "SHADOW_LOG_ONLY",
                         "active_model_id": model.model_id,
@@ -517,7 +517,7 @@ class MLRetrainingEngine:
             # Empirical / Unvalidated state: never report fabricated numbers
             status_payload = {
                 "status": "UNVALIDATED",
-                "engine_version": "v2.3-CANDIDATE-CHALLENGER",
+                "engine_version": "v2.4-REGIME-CHALLENGER",
                 "feature_schema_version": FEATURE_SCHEMA_VERSION,
                 "execution_mode": "SHADOW_LOG_ONLY",
                 "active_model_id": None,
@@ -822,7 +822,7 @@ class MLRetrainingEngine:
         training_cutoff_ms = 0
         peak_mem_mb = 0.0
 
-        from ml.feature_contract import FEATURE_SCHEMA_VERSION, FEATURE_COLS_V2
+        from ml.feature_contract import FEATURE_SCHEMA_VERSION, FEATURE_COLS_V2, FEATURE_COLS_V2_1, FEATURE_COLS_ACTIVE
 
         inprocess_retrain_allowed = os.getenv("CRYPTO_ALLOW_INPROCESS_RETRAIN", "true").strip().lower() in ("1", "true", "yes", "on")
 
@@ -959,7 +959,7 @@ class MLRetrainingEngine:
                     "training_cutoff_ms": training_cutoff_ms or now_ms,
                     "n_raw": n_raw,
                     "n_eff": round(n_eff, 2),
-                    "feature_cols_json": json.dumps(FEATURE_COLS_V2),
+                    "feature_cols_json": json.dumps(FEATURE_COLS_V2_1),
                     "validation_metrics_json": json.dumps(validation_metrics),
                     "cost_stress_metrics_json": json.dumps(cost_stress_metrics),
                     "promotion_decision": promotion_decision,
@@ -1000,7 +1000,7 @@ class MLRetrainingEngine:
         updated_payload = {
             "status": overall_status,
             "training_status": challenger_status if not training_succeeded else "SUCCESS",
-            "engine_version": "v2.3-CANDIDATE-CHALLENGER",
+            "engine_version": "v2.4-REGIME-CHALLENGER",
             "feature_schema_version": FEATURE_SCHEMA_VERSION,
             "execution_mode": "SHADOW_LOG_ONLY",
             "active_model_id": active_model_id,

@@ -17,6 +17,8 @@ from core.clock import now_utc_ms
 from ml.feature_contract import (
     FEATURE_SCHEMA_VERSION,
     FEATURE_COLS_V2,
+    FEATURE_COLS_V2_1,
+    FEATURE_COLS_ACTIVE,
     compute_inference_feature_vector,
     direction_to_sign,
 )
@@ -33,11 +35,15 @@ _INCOMPATIBLE_WARNED_ID: Optional[str] = None
 
 def is_model_schema_compatible(model: MetaLabelModel) -> bool:
     """Validates feature schema version and parameter dimensions strictly before inference."""
-    if getattr(model, "feature_schema_version", None) != FEATURE_SCHEMA_VERSION:
+    schema = getattr(model, "feature_schema_version", None)
+    if schema not in (FEATURE_SCHEMA_VERSION, "v2.0-CAUSAL-DIR"):
         return False
-    if list(getattr(model, "feature_cols", [])) != FEATURE_COLS_V2:
+    cols = list(getattr(model, "feature_cols", []))
+    if schema == "v2.1-REGIME-AWARE" and cols not in (FEATURE_COLS_V2_1, FEATURE_COLS_V2):
         return False
-    n_f = len(model.feature_cols)
+    if schema == "v2.0-CAUSAL-DIR" and cols != FEATURE_COLS_V2:
+        return False
+    n_f = len(cols)
     return (
         len(model.weights) == n_f + 1
         and len(model.means) == n_f
@@ -139,10 +145,12 @@ def extract_inference_features_with_quality(
     cand_data: Dict[str, Any],
     tracker: Any = None,
     eval_ts_ms: Optional[int] = None,
+    target_feature_cols: Optional[List[str]] = None,
 ) -> Tuple[Dict[str, float], List[str], str]:
     """Extracts causal completed-bar features + explicit missing-data quality report."""
     direction = cand_data.get("direction")
     ts_eval = eval_ts_ms if eval_ts_ms is not None else cand_data.get("timestamp_ms")
+    target_cols = list(target_feature_cols) if target_feature_cols is not None else list(FEATURE_COLS_V2_1)
 
     candles_df, deriv_df = _tracker_to_dataframes(tracker)
     if candles_df is not None:
@@ -151,12 +159,13 @@ def extract_inference_features_with_quality(
             deriv_df=deriv_df,
             direction=direction,
             eval_ts_ms=ts_eval if ts_eval is not None else now_utc_ms(),
+            feature_cols=target_cols,
         )
 
     # Fallback when called directly in unit tests without a tracker: preserve explicit missingness
     features: Dict[str, float] = {}
     missing: List[str] = []
-    for col in FEATURE_COLS_V2:
+    for col in target_cols:
         if col == "direction_sign":
             val = direction_to_sign(direction) if direction else cand_data.get("direction_sign")
         else:
@@ -172,7 +181,7 @@ def extract_inference_features_with_quality(
 
 
 def extract_inference_features(cand_data: Dict[str, Any], tracker: Any = None) -> Dict[str, float]:
-    """Constructs real-time causal feature vector aligned with FEATURE_COLS_V2."""
+    """Constructs real-time causal feature vector aligned with active feature schema."""
     features, _, _ = extract_inference_features_with_quality(cand_data, tracker=tracker)
     return features
 
@@ -184,10 +193,11 @@ def evaluate_meta_shadow_detail(
     eval_ts_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Runs non-blocking shadow ML evaluation and returns structured prediction + quality status."""
-    features, missing, quality = extract_inference_features_with_quality(
-        cand_data, tracker=tracker, eval_ts_ms=eval_ts_ms
-    )
     model = load_active_model(model_path=model_path)
+    target_cols = model.feature_cols if model is not None else FEATURE_COLS_V2_1
+    features, missing, quality = extract_inference_features_with_quality(
+        cand_data, tracker=tracker, eval_ts_ms=eval_ts_ms, target_feature_cols=target_cols
+    )
     if model is None:
         return {
             "passed": True,

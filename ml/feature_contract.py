@@ -15,10 +15,11 @@ from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-FEATURE_SCHEMA_VERSION = "v2.0-CAUSAL-DIR"
+FEATURE_SCHEMA_VERSION = "v2.1-REGIME-AWARE"
 CANDLE_STEP_MS = 60_000
 DERIV_MAX_STALE_MS = 180_000  # 3 minutes max lag for as-of derivatives join
 
+# Legacy V2 11-feature contract preserved for backwards compatibility
 FEATURE_COLS_V2: List[str] = [
     "ret_1m_bps",
     "ret_5m_bps",
@@ -32,6 +33,25 @@ FEATURE_COLS_V2: List[str] = [
     "funding_zscore",
     "direction_sign",
 ]
+
+# Regime-aware V2.1 14-feature contract adding range location, directional alignment, and volatility compression
+FEATURE_COLS_V2_1: List[str] = [
+    "ret_1m_bps",
+    "ret_5m_bps",
+    "vol_15m_bps",
+    "parkinson_vol_bps",
+    "volume_zscore",
+    "taker_buy_ratio",
+    "cvd_acceleration_1m",
+    "absorption_ratio",
+    "basis_velocity_1m",
+    "funding_zscore",
+    "direction_sign",
+    "range_position_60m",
+    "range_position_aligned",
+    "vol_compression_ratio",
+]
+FEATURE_COLS_ACTIVE: List[str] = FEATURE_COLS_V2_1
 
 
 def compute_roc_auc_fast(y_true: Any, y_score: Any) -> float:
@@ -242,10 +262,39 @@ def compute_causal_features_df(
     df["basis_velocity_1m"] = basis_vel
     df["funding_zscore"] = funding_z
 
+    # 7. Range position (60m) and volatility compression ratio
+    high_s = pd.Series(high)
+    low_s = pd.Series(low)
+    high_60 = high_s.rolling(60, min_periods=10).max().to_numpy()
+    low_60 = low_s.rolling(60, min_periods=10).min().to_numpy()
+    range_span = high_60 - low_60
+    eps = 1e-6 * np.maximum(close, 1.0)
+    range_pos_60m = np.where(
+        np.isfinite(close) & np.isfinite(high_60) & np.isfinite(low_60),
+        np.clip((close - low_60) / np.maximum(range_span, eps), 0.0, 1.0),
+        np.nan,
+    )
+    df["range_position_60m"] = range_pos_60m
+
+    # vol_compression_ratio = vol_15m / vol_60m
+    vol_60m = df["vol_60m_bps"].to_numpy(dtype=float)
+    vol_15m = df["vol_15m_bps"].to_numpy(dtype=float)
+    valid_vol_ratio = np.isfinite(vol_15m) & np.isfinite(vol_60m) & (vol_60m > 1e-4)
+    vol_ratio = np.full(n, np.nan, dtype=float)
+    vol_ratio[valid_vol_ratio] = np.clip(vol_15m[valid_vol_ratio] / vol_60m[valid_vol_ratio], 0.0, 10.0)
+    df["vol_compression_ratio"] = vol_ratio
+
     if "direction" in df.columns and direction is None:
         df["direction_sign"] = [direction_to_sign(d) for d in df["direction"]]
     else:
         df["direction_sign"] = direction_to_sign(direction)
+
+    dir_sign = df["direction_sign"].to_numpy(dtype=float)
+    df["range_position_aligned"] = np.where(
+        np.isfinite(dir_sign) & np.isfinite(range_pos_60m),
+        dir_sign * (1.0 - 2.0 * range_pos_60m),
+        np.nan,
+    )
 
     return df
 
@@ -261,6 +310,7 @@ def compute_inference_feature_vector(
     deriv_df: Optional[pd.DataFrame] = None,
     direction: Optional[str] = None,
     eval_ts_ms: Optional[int] = None,
+    feature_cols: Optional[List[str]] = None,
 ) -> Tuple[Dict[str, float], List[str], str]:
     """Computes causal inference vector from completed 1m candles + as-of derivatives.
 
@@ -269,8 +319,10 @@ def compute_inference_feature_vector(
         (features_dict, missing_features, feature_quality_status)
     where feature_quality_status is 'COMPLETE', 'DEGRADED', or 'INVALID'.
     """
+    target_cols = list(feature_cols) if feature_cols is not None else list(FEATURE_COLS_V2_1)
+
     if candles_completed_df is None or candles_completed_df.empty:
-        return {}, list(FEATURE_COLS_V2), "INVALID"
+        return {}, target_cols, "INVALID"
 
     df = candles_completed_df.copy()
     if "timestamp_ms" not in df.columns and "open_time_ms" in df.columns:
@@ -281,7 +333,7 @@ def compute_inference_feature_vector(
         df = df[df["timestamp_ms"].astype("int64") <= cutoff]
 
     if len(df) < 20:
-        return {}, list(FEATURE_COLS_V2), "INVALID"
+        return {}, target_cols, "INVALID"
 
     # Tail window of 300 bars guarantees exact parity for 240-bar funding and 60-bar rolling stats
     df = df.sort_values("timestamp_ms").tail(300).reset_index(drop=True)
@@ -297,12 +349,12 @@ def compute_inference_feature_vector(
 
     feat_df = compute_causal_features_df(df, ddf, direction=direction)
     if feat_df.empty:
-        return {}, list(FEATURE_COLS_V2), "INVALID"
+        return {}, target_cols, "INVALID"
 
     last = feat_df.iloc[-1]
     features: Dict[str, float] = {}
     missing: List[str] = []
-    for col in FEATURE_COLS_V2:
+    for col in target_cols:
         val = last.get(col)
         if val is None or not np.isfinite(float(val)):
             missing.append(col)

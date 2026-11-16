@@ -610,6 +610,98 @@ class TestMLReliabilityV2(unittest.TestCase):
                 except RuntimeError:
                     asyncio.set_event_loop(asyncio.new_event_loop())
 
+    def test_08_regime_aware_range_features_and_platt_calibration(self):
+        """Verifies v2.1-REGIME-AWARE range alignment, Platt probability calibration, and 30d lookback."""
+        from ml.feature_contract import (
+            FEATURE_SCHEMA_VERSION,
+            FEATURE_COLS_V2_1,
+            compute_causal_features_df,
+            compute_inference_feature_vector,
+            direction_to_sign,
+        )
+        from ml.feature_store import (
+            DEFAULT_LOOKBACK_DAYS,
+            MetaLabelModel,
+            fit_platt_scaling,
+            train_and_validate_meta_model,
+        )
+
+        # 1. 30-Day Lookback Depth Contract Invariant
+        self.assertEqual(DEFAULT_LOOKBACK_DAYS, 30, "Lookback window must be at least 30 days for N_eff sufficiency")
+        self.assertEqual(FEATURE_SCHEMA_VERSION, "v2.1-REGIME-AWARE")
+        self.assertEqual(len(FEATURE_COLS_V2_1), 14)
+        self.assertIn("range_position_60m", FEATURE_COLS_V2_1)
+        self.assertIn("range_position_aligned", FEATURE_COLS_V2_1)
+        self.assertIn("vol_compression_ratio", FEATURE_COLS_V2_1)
+
+        # 2. Causal range position & directional alignment calculation
+        n = 100
+        t0 = 1700000000000
+        times = [t0 + i * 60_000 for i in range(n)]
+        # Construct price path with explicit range [100.0, 110.0] then dip to 101.0 at tail
+        prices = [105.0] * 50 + [110.0] * 20 + [100.0] * 20 + [101.0] * 10
+        candles = pd.DataFrame({
+            "timestamp_ms": times,
+            "open": prices,
+            "high": [p + 0.5 for p in prices],
+            "low": [p - 0.5 for p in prices],
+            "close": prices,
+            "volume": [10.0] * n,
+            "taker_buy_base_volume": [5.0] * n,
+        })
+
+        fdf_long = compute_causal_features_df(candles, direction="LONG")
+        last_long = fdf_long.iloc[-1]
+        self.assertAlmostEqual(last_long["range_position_60m"], (101.0 - 99.5) / (110.5 - 99.5), delta=0.05)
+        # For LONG at bottom of range: aligned score must be positive (buying near support)
+        self.assertGreater(last_long["range_position_aligned"], 0.5)
+
+        fdf_short = compute_causal_features_df(candles, direction="SHORT")
+        last_short = fdf_short.iloc[-1]
+        # For SHORT at bottom of range: aligned score must be negative (penalizing bear trap shorts!)
+        self.assertLess(last_short["range_position_aligned"], -0.5)
+
+        # 3. Out-of-fold Platt scaling probability calibration
+        np.random.seed(42)
+        true_p = np.random.uniform(0.1, 0.9, size=200)
+        y_sim = (np.random.rand(200) < true_p).astype(float)
+        # Uncalibrated raw logits with systematic offset / slope compression
+        raw_logits = np.log(true_p / (1.0 - true_p)) * 0.4 - 0.5
+        uncal_p = 1.0 / (1.0 + np.exp(-raw_logits))
+        uncal_brier = float(np.mean((uncal_p - y_sim) ** 2))
+
+        platt_a, platt_b = fit_platt_scaling(raw_logits, y_sim)
+        self.assertGreater(platt_a, 0.1, "Platt slope must be positive")
+        cal_p = 1.0 / (1.0 + np.exp(-(platt_a * raw_logits + platt_b)))
+        cal_brier = float(np.mean((cal_p - y_sim) ** 2))
+        self.assertLess(cal_brier, uncal_brier, "Platt scaling must reduce Brier score")
+
+        # 4. MetaLabelModel artifact persistence and calibrated inference
+        model = MetaLabelModel(
+            model_id="meta_model_v2_regime_test",
+            feature_cols=FEATURE_COLS_V2_1,
+            weights=[0.0] * 15,
+            means=[0.0] * 14,
+            stds=[1.0] * 14,
+            threshold=0.58,
+            platt_a=platt_a,
+            platt_b=platt_b,
+            feature_schema_version=FEATURE_SCHEMA_VERSION,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p_art = Path(td) / "model_art.json"
+            model.save(p_art)
+            loaded = MetaLabelModel.load(p_art)
+            self.assertEqual(loaded.feature_schema_version, "v2.1-REGIME-AWARE")
+            self.assertEqual(loaded.platt_a, platt_a)
+            self.assertEqual(loaded.platt_b, platt_b)
+            self.assertEqual(loaded.threshold, 0.58)
+
+            # Predict proba runs calibrated logits without error
+            sample_feats = {c: 0.0 for c in FEATURE_COLS_V2_1}
+            p_out = loaded.predict_proba(sample_feats)
+            self.assertTrue(0.0 <= float(p_out.flat[0]) <= 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
