@@ -471,11 +471,16 @@ class PaperDispatcher:
             self._record_dispatch_rejection(candidate.candidate_id, reason)
             return {"status": "REJECTED", "reason": reason}
 
-        # Gate: Auditor Amendment 1 — Strategies SH2 & SH3 operate in Shadow Forward-Walk Discovery Mode
-        # Logs accepted/rejected candidates to SQLite candidate ledger without consuming Epoch 2 capital
-        if candidate.strategy_id in ("STRAT_SUPERHUMAN_CROSS_VENUE_V1", "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1") and not candidate.candidate_id.startswith("TEST-DISPATCH"):
-            logger.info("Paper dispatcher: %s evaluated in Shadow Forward-Walk mode (capital locked per FM-5 / Amendment 1)", candidate.candidate_id)
-            shadow_reason = "SH2_SHADOW_DISCOVERY_ACTIVE_PER_FM5" if candidate.strategy_id == "STRAT_SUPERHUMAN_CROSS_VENUE_V1" else "SH3_SHADOW_DISCOVERY_ACTIVE_PER_FM5"
+        # Gate: Auditor Amendment 1 — Shadow Forward-Walk Discovery Mode (SH2, SH3, and S4 per Nov 23 audit)
+        # Logs accepted/rejected candidates to SQLite candidate ledger without consuming capital or cross-desk mutex
+        SHADOW_DISCOVERY_STRATEGIES = {
+            "STRAT_SUPERHUMAN_CROSS_VENUE_V1": "SH2_SHADOW_DISCOVERY_ACTIVE_PER_FM5",
+            "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1": "SH3_SHADOW_DISCOVERY_ACTIVE_PER_FM5",
+            "STRAT_SWING_MOMENTUM_V1": "S4_SHADOW_DISCOVERY_ACTIVE_PER_AUDIT_2026_11_23",
+        }
+        shadow_reason = SHADOW_DISCOVERY_STRATEGIES.get(candidate.strategy_id)
+        if shadow_reason is not None and not candidate.candidate_id.startswith("TEST-DISPATCH"):
+            logger.info("Paper dispatcher: %s evaluated in Shadow Forward-Walk mode (%s)", candidate.candidate_id, shadow_reason)
             self._record_dispatch_status(candidate.candidate_id, "SHADOW_RECORDED", shadow_reason)
             return {"status": "SHADOW_RECORDED", "reason": shadow_reason}
 

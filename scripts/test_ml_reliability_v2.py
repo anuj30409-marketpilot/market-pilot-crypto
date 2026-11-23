@@ -315,7 +315,7 @@ class TestMLReliabilityV2(unittest.TestCase):
             deriv = DerivativesState(
                 symbol="BTCUSDT", mark_price=80000.0, index_price=80000.0, basis_bps=0.0,
                 open_interest=5000.0, oi_change_pct_1h=0.5, funding_rate=0.0001,
-                cvd_notional_usd_zscore=1.8, regime="TRENDING_UP", quarantine_state="NORMAL",
+                cvd_notional_usd_zscore=2.8, regime="TRENDING_UP", quarantine_state="NORMAL",
                 state_time_ms=now_ms, created_at_iso=ms_to_iso(now_ms),
             )
             ob = OrderbookSnapshot(
@@ -375,23 +375,23 @@ class TestMLReliabilityV2(unittest.TestCase):
                 )
 
                 # 2) Dispatcher rejection attribution preserves signal_decision='ACCEPT' and sets dispatch_outcome='REJECTED'
-                t_store.insert_candidate(c_s4)
+                t_store.insert_candidate(c_sh1)
                 ob_book = BoundedOrderbook("BTCUSDT", market_type="FUTURES")
                 ob_book.apply_snapshot([[79999.0, 5.0]], [[80001.0, 5.0]], 1)
-                # Hold BTCUSDT open on OVERMIND to force REJECT_CROSS_DESK_SYMBOL_MUTEX
+                # Hold BTCUSDT open on QUANT to force REJECT_CROSS_DESK_SYMBOL_MUTEX against OVERMIND SH1
                 t_store.upsert_paper_position(PaperPosition(
                     position_id="POS-HOLD", symbol="BTCUSDT", direction="LONG", notional_usdt=2000.0,
-                    leverage=5, entry_price=80000.0, margin_usdt=400.0, desk="OVERMIND",
+                    leverage=5, entry_price=80000.0, margin_usdt=400.0, desk="QUANT",
                     execution_mode="LIVE_PAPER", status="OPEN", opened_at_ms=now_ms, last_funding_at_ms=now_ms,
                 ).to_dict())
 
-                res_rej = asyncio.run(paper_dispatcher.dispatch_candidate(c_s4, {"BTCUSDT": ob_book}))
+                res_rej = asyncio.run(paper_dispatcher.dispatch_candidate(c_sh1, {"BTCUSDT": ob_book}))
                 self.assertEqual(res_rej["status"], "REJECTED")
-                cand_row = t_store.get_candidate_by_id(c_s4.candidate_id)
+                cand_row = t_store.get_candidate_by_id(c_sh1.candidate_id)
                 self.assertEqual(cand_row["signal_decision"], "ACCEPT")
                 self.assertEqual(cand_row["decision"], "REJECT")
                 self.assertEqual(cand_row["dispatch_status"], "REJECTED")
-                pred_row = next(p for p in t_store.get_ml_predictions(limit=20) if p["candidate_id"] == c_s4.candidate_id)
+                pred_row = next(p for p in t_store.get_ml_predictions(limit=20) if p["candidate_id"] == c_sh1.candidate_id)
                 self.assertEqual(pred_row["dispatch_outcome"], "REJECTED")
                 self.assertEqual(pred_row["signal_decision"], "ACCEPT")
 
@@ -701,6 +701,165 @@ class TestMLReliabilityV2(unittest.TestCase):
             sample_feats = {c: 0.0 for c in FEATURE_COLS_V2_1}
             p_out = loaded.predict_proba(sample_feats)
             self.assertTrue(0.0 <= float(p_out.flat[0]) <= 1.0)
+
+    def test_09_s4_shadow_gate_nested_platt_and_30d_cadence(self):
+        """Verifies S4 SHADOW_RECORDED quarantine, min_gated stress guard, 30d/250-cand eligibility, and regime_coverage refresh."""
+        import datetime as _dt
+        import paper.dispatcher as disp_mod
+        import storage.sqlite_store as ss_mod
+        from ml.feature_contract import FEATURE_COLS_V2_1
+        from ml.feature_store import train_and_validate_meta_model, MIN_GATED_CANDIDATES
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            db_p = td_p / "audit_nov23.db"
+            t_store = SQLiteStore(db_path=str(db_p))
+            t_store.init_paper_tables()
+
+            now_ms = now_utc_ms()
+            # 1) Non-TEST-DISPATCH S4 candidate routes cleanly to SHADOW_RECORDED without opening a position
+            cand_s4 = CandidateRecord(
+                candidate_id=f"CAND-SWING-15M-BTCUSDT-{now_ms}",
+                timestamp_ms=now_ms,
+                symbol="BTCUSDT",
+                origin="QUANT",
+                engine_version="v2.0-S4-15M",
+                model_version="rule-based-15m-pullback",
+                signal_version="v2.0",
+                decision="ACCEPT",
+                decision_reason="S4 15m LONG EMA-pullback",
+                hypothetical_entry=80000.0,
+                strategy_id="STRAT_SWING_MOMENTUM_V1",
+                strategy_version="2.0.0",
+                feature_version="2.0",
+                parameter_version="2.0",
+                signal_score=80.0,
+                expected_edge_bps=65.0,
+                estimated_cost_bps=10.5,
+                expected_net_edge_bps=54.5,
+                regime="TRENDING_UP",
+                rejection_codes=[],
+                created_at_iso=ms_to_iso(now_ms),
+            )
+            t_store.insert_candidate(cand_s4)
+
+            orig_ds = disp_mod.sqlite_store
+            orig_ss = ss_mod.sqlite_store
+            try:
+                disp_mod.sqlite_store = t_store
+                ss_mod.sqlite_store = t_store
+                res_s4 = asyncio.run(disp_mod.paper_dispatcher.dispatch_candidate(cand_s4, {}))
+                self.assertEqual(res_s4["status"], "SHADOW_RECORDED")
+                self.assertEqual(res_s4["reason"], "S4_SHADOW_DISCOVERY_ACTIVE_PER_AUDIT_2026_11_23")
+                row_s4 = t_store.get_candidate_by_id(cand_s4.candidate_id)
+                self.assertEqual(row_s4["signal_decision"], "ACCEPT")
+                self.assertEqual(row_s4["dispatch_status"], "SHADOW_RECORDED")
+                self.assertEqual(len(t_store.get_paper_positions(status="ALL", desk="QUANT", execution_mode="ALL")), 0)
+            finally:
+                disp_mod.sqlite_store = orig_ds
+                ss_mod.sqlite_store = orig_ss
+
+            # 2) Nested Platt + gated_candidates_count < min_gated forces cost_stress_2x_passed=False
+            rng = np.random.default_rng(123)
+            n_rows = 400
+            feats = {c: rng.normal(0.0, 1.0, size=n_rows) for c in FEATURE_COLS_V2_1}
+            feats["direction_sign"] = np.where(rng.random(n_rows) > 0.5, 1.0, -1.0)
+            # Zero-signal noisy labels -> Platt calibration compresses probs below 0.55 so < 50 pass fallback
+            y_noise = (rng.random(n_rows) < 0.35).astype(int)
+            syn_df = pd.DataFrame(feats)
+            syn_df["meta_label"] = y_noise
+            syn_df["net_edge_bps"] = np.where(y_noise == 1, 140.0, -65.0)
+            syn_df["net_edge_stress_2x_bps"] = np.where(y_noise == 1, 130.0, -75.0)
+            syn_df["timestamp_ms"] = np.array([1_793_500_000_000 + i * 600_000 for i in range(n_rows)], dtype=np.int64)
+            syn_df["t1_ms"] = syn_df["timestamp_ms"] + 1_800_000
+
+            cv_res = train_and_validate_meta_model(
+                syn_df,
+                feature_cols=FEATURE_COLS_V2_1,
+                label_col="meta_label",
+                n_splits=5,
+                horizon_bars=30,
+                embargo_bars=5,
+                threshold=0.70,  # high fallback ensures gated_candidates_count < min_gated
+            )
+            self.assertLess(cv_res["gated_candidates_count"], MIN_GATED_CANDIDATES)
+            self.assertFalse(cv_res["cost_stress_2x_passed"])
+
+            # 3) check_scheduled_retrain_eligibility defers < 30d or < 250 new candidates and allows when both met
+            cutoff_ms = now_ms - 10 * 86_400_000  # only 10 days ago
+            t_store.insert_ml_model_history({
+                "model_id": "meta_model_v2_prev",
+                "role": "CHALLENGER",
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "training_mode": "CANDIDATE_CONDITIONED_SCHEDULED",
+                "training_cutoff_ms": cutoff_ms,
+                "n_raw": 500,
+                "n_eff": 300.0,
+                "feature_cols_json": json.dumps(FEATURE_COLS_V2_1),
+                "validation_metrics_json": json.dumps({}),
+                "cost_stress_metrics_json": json.dumps({}),
+                "promotion_decision": "REJECTED_GATE1_PRESERVED_ACTIVE",
+                "promotion_reason": "test",
+                "artifact_path": None,
+                "created_at_ms": cutoff_ms,
+                "created_at_iso": ms_to_iso(cutoff_ms),
+            })
+
+            meta_p = td_p / "ml_metadata.json"
+            with patch.object(re_mod, "DATA_DIR", td_p), patch.object(re_mod, "METADATA_FILE", meta_p):
+                eng = re_mod.MLRetrainingEngine(db_path=str(db_p))
+                # 10d elapsed < 30d -> DEFER
+                ok_short, reason_short, _ = eng.check_scheduled_retrain_eligibility(
+                    now_dt=_dt.datetime.fromtimestamp(now_ms / 1000.0, tz=_dt.timezone.utc)
+                )
+                self.assertFalse(ok_short)
+                self.assertIn("MIN_INTERVAL_NOT_MET", reason_short)
+
+                # Simulate 31 days elapsed, but only 1 candidate after cutoff_ms -> DEFER on candidate count
+                now_31d_dt = _dt.datetime.fromtimestamp((cutoff_ms + 31 * 86_400_000) / 1000.0, tz=_dt.timezone.utc)
+                ok_few, reason_few, _ = eng.check_scheduled_retrain_eligibility(now_dt=now_31d_dt)
+                self.assertFalse(ok_few)
+                self.assertIn("MIN_NEW_CANDIDATES_NOT_MET", reason_few)
+
+                # Insert 250 new eligible candidates after cutoff_ms -> ELIGIBLE
+                with t_store._get_connection() as conn:
+                    conn.executemany(
+                        "INSERT INTO crypto_candidate_ledger (candidate_id, timestamp_ms, symbol, origin, strategy_id, engine_version, model_version, signal_version, decision, decision_reason, regime, created_at_iso, signal_decision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        [
+                            (
+                                f"CAND-ELIG-{i}",
+                                cutoff_ms + (i + 1) * 60_000,
+                                "BTCUSDT",
+                                "OVERMIND",
+                                "STRAT_SUPERHUMAN_SWING_V1",
+                                "v2",
+                                "m",
+                                "v2",
+                                "ACCEPT",
+                                "SH4 15m LONG",
+                                "HIGH_VOLATILITY" if i % 2 == 0 else "TRENDING_DOWN",
+                                "2026-11-23T00:00:00Z",
+                                "ACCEPT",
+                            )
+                            for i in range(250)
+                        ],
+                    )
+                    conn.commit()
+                ok_both, reason_both, stats_both = eng.check_scheduled_retrain_eligibility(now_dt=now_31d_dt)
+                self.assertTrue(ok_both, f"Expected eligible, got {reason_both} ({stats_both})")
+                self.assertGreaterEqual(stats_both["new_candidates"], 250)
+
+                # 4) run_retraining_cycle refreshes stale regime_coverage from DB
+                meta_p.write_text(json.dumps({
+                    "status": "UNVALIDATED",
+                    "cadence": "WEEKLY_MONDAY_0000_UTC",
+                    "dataset_vitals": {"regime_coverage": ["RANGE"]},
+                }), encoding="utf-8")
+                updated = eng.run_retraining_cycle(trigger_source="TEST")
+                self.assertEqual(updated["cadence"], re_mod.RETRAIN_CADENCE_LABEL)
+                regimes = set(updated["dataset_vitals"]["regime_coverage"])
+                self.assertIn("HIGH_VOLATILITY", regimes)
+                self.assertIn("TRENDING_DOWN", regimes)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,14 @@ DATA_DIR = BASE_DIR / "data"
 METADATA_FILE = DATA_DIR / "ml_metadata.json"
 DEFAULT_MEMORY_LIMIT_MB = 600.0
 MIN_MEMORY_HEADROOM_MB = 180.0
+MIN_RETRAIN_INTERVAL_DAYS = 30
+MIN_NEW_CANDIDATES_FOR_RETRAIN = 250
+RETRAIN_CADENCE_LABEL = "DATA_GATED_30D_MIN_250_CANDIDATES_WEEKLY_PSI"
+ELIGIBLE_CHALLENGER_STRATEGIES = (
+    "STRAT_SWING_MOMENTUM_V1",
+    "STRAT_SUPERHUMAN_MACRO_REGIME_V1",
+    "STRAT_SUPERHUMAN_SWING_V1",
+)
 
 
 def _get_process_rss_mb() -> float:
@@ -87,6 +95,24 @@ def get_next_monday_utc() -> str:
         hour=0, minute=0, second=0, microsecond=0
     )
     return next_monday.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def get_next_eligible_retrain_utc(
+    base_iso: Optional[str] = None,
+    min_days: int = MIN_RETRAIN_INTERVAL_DAYS,
+) -> str:
+    """Calculates the earliest UTC ISO timestamp when the next data-gated retrain is eligible."""
+    if base_iso:
+        try:
+            base_dt = datetime.datetime.fromisoformat(str(base_iso).replace("Z", "+00:00"))
+            if base_dt.tzinfo is None:
+                base_dt = base_dt.replace(tzinfo=datetime.timezone.utc)
+        except Exception:
+            base_dt = datetime.datetime.now(datetime.timezone.utc)
+    else:
+        base_dt = datetime.datetime.now(datetime.timezone.utc)
+    target = base_dt + datetime.timedelta(days=max(1, int(min_days)))
+    return target.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class MLRetrainingEngine:
@@ -343,13 +369,21 @@ class MLRetrainingEngine:
         from ml.feature_contract import FEATURE_SCHEMA_VERSION
 
         payload = dict(data)
-        if not payload.get("next_retrain_at_utc"):
-            payload["next_retrain_at_utc"] = get_next_monday_utc()
         payload.setdefault("feature_schema_version", FEATURE_SCHEMA_VERSION)
         payload.setdefault("execution_mode", "SHADOW_LOG_ONLY")
 
         champion_snap, incompatible_info, rollback_avail, prev_model_id = self._inspect_models_and_rollback()
         feature_health, latest_challenger = self._query_runtime_telemetry()
+
+        if payload.get("cadence") in (None, "WEEKLY_MONDAY_0000_UTC"):
+            payload["cadence"] = RETRAIN_CADENCE_LABEL
+            base_iso = (latest_challenger or {}).get("created_at_utc") or payload.get("last_trained_at_utc")
+            payload["next_retrain_at_utc"] = get_next_eligible_retrain_utc(base_iso=base_iso)
+        elif not payload.get("next_retrain_at_utc"):
+            base_iso = (latest_challenger or {}).get("created_at_utc") or payload.get("last_trained_at_utc")
+            payload["next_retrain_at_utc"] = get_next_eligible_retrain_utc(base_iso=base_iso)
+        if not payload.get("next_drift_audit_at_utc"):
+            payload["next_drift_audit_at_utc"] = get_next_monday_utc()
 
         # Keep active_model_id and top-level champion metrics strictly grounded in disk compatibility
         if champion_snap is not None:
@@ -490,8 +524,9 @@ class MLRetrainingEngine:
                         "execution_mode": "SHADOW_LOG_ONLY",
                         "active_model_id": model.model_id,
                         "last_trained_at_utc": datetime.datetime.fromtimestamp(model.trained_at_ms / 1000.0, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if model.trained_at_ms else last_trained,
-                        "next_retrain_at_utc": get_next_monday_utc(),
-                        "cadence": "WEEKLY_MONDAY_0000_UTC",
+                        "next_retrain_at_utc": get_next_eligible_retrain_utc(),
+                        "next_drift_audit_at_utc": get_next_monday_utc(),
+                        "cadence": RETRAIN_CADENCE_LABEL,
                         "dataset_vitals": {
                             "total_bars_evaluated": bars_count,
                             "candidate_records": cands_count,
@@ -522,8 +557,9 @@ class MLRetrainingEngine:
                 "execution_mode": "SHADOW_LOG_ONLY",
                 "active_model_id": None,
                 "last_trained_at_utc": None,
-                "next_retrain_at_utc": get_next_monday_utc(),
-                "cadence": "WEEKLY_MONDAY_0000_UTC",
+                "next_retrain_at_utc": get_next_eligible_retrain_utc(),
+                "next_drift_audit_at_utc": get_next_monday_utc(),
+                "cadence": RETRAIN_CADENCE_LABEL,
                 "dataset_vitals": {
                     "total_bars_evaluated": bars_count,
                     "candidate_records": cands_count,
@@ -546,16 +582,164 @@ class MLRetrainingEngine:
             }
 
         # Persist atomically to disk
+        self._persist_metadata_atomically(status_payload)
+        return status_payload
+
+    def _persist_metadata_atomically(self, payload: Dict[str, Any]) -> None:
+        """Persists ml_metadata.json atomically via temp file + os.replace."""
         try:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             tmp_meta = METADATA_FILE.with_name(f"{METADATA_FILE.name}.tmp.{os.getpid()}")
             with open(tmp_meta, "w", encoding="utf-8") as f:
-                json.dump(status_payload, f, indent=2)
+                json.dump(payload, f, indent=2)
             os.replace(tmp_meta, METADATA_FILE)
+            self.metadata = dict(payload)
         except Exception as e:
-            logger.warning("Could not persist initial ml_metadata.json: %s", e)
+            logger.warning("Failed to persist ml_metadata.json atomically: %s", e)
 
-        return status_payload
+    def check_scheduled_retrain_eligibility(
+        self,
+        now_dt: Optional[datetime.datetime] = None,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Enforces >= 30 days elapsed AND >= 250 new eligible candidates before scheduled retraining."""
+        ref_dt = now_dt or datetime.datetime.now(datetime.timezone.utc)
+        if ref_dt.tzinfo is None:
+            ref_dt = ref_dt.replace(tzinfo=datetime.timezone.utc)
+        now_ms = int(ref_dt.timestamp() * 1000)
+
+        if not self.db_path or not os.path.exists(self.db_path):
+            return False, "DB_UNAVAILABLE", {
+                "days_since_last": 0.0,
+                "min_days": MIN_RETRAIN_INTERVAL_DAYS,
+                "new_candidates": 0,
+                "min_new_candidates": MIN_NEW_CANDIDATES_FOR_RETRAIN,
+                "last_cutoff_ms": 0,
+                "next_eligible_utc": get_next_eligible_retrain_utc(ref_dt.strftime("%Y-%m-%dT%H:%M:%SZ")),
+            }
+
+        try:
+            conn = self._connect_ro()
+            try:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "crypto_ml_model_history" not in tables:
+                    return True, "INITIAL_CHALLENGER_ELIGIBLE", {
+                        "days_since_last": float(MIN_RETRAIN_INTERVAL_DAYS),
+                        "min_days": MIN_RETRAIN_INTERVAL_DAYS,
+                        "new_candidates": MIN_NEW_CANDIDATES_FOR_RETRAIN,
+                        "min_new_candidates": MIN_NEW_CANDIDATES_FOR_RETRAIN,
+                        "last_cutoff_ms": 0,
+                        "next_eligible_utc": ref_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    }
+
+                row = conn.execute(
+                    "SELECT created_at_ms, training_cutoff_ms, created_at_iso "
+                    "FROM crypto_ml_model_history ORDER BY created_at_ms DESC, id DESC LIMIT 1"
+                ).fetchone()
+                if not row:
+                    return True, "INITIAL_CHALLENGER_ELIGIBLE", {
+                        "days_since_last": float(MIN_RETRAIN_INTERVAL_DAYS),
+                        "min_days": MIN_RETRAIN_INTERVAL_DAYS,
+                        "new_candidates": MIN_NEW_CANDIDATES_FOR_RETRAIN,
+                        "min_new_candidates": MIN_NEW_CANDIDATES_FOR_RETRAIN,
+                        "last_cutoff_ms": 0,
+                        "next_eligible_utc": ref_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    }
+
+                last_created_ms = int(row[0] or 0)
+                last_cutoff_ms = int(row[1] or last_created_ms)
+                last_created_iso = row[2] or datetime.datetime.fromtimestamp(
+                    last_created_ms / 1000.0, tz=datetime.timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                days_since_last = max(0.0, (now_ms - last_created_ms) / 86_400_000.0)
+                next_eligible_utc = get_next_eligible_retrain_utc(base_iso=last_created_iso)
+
+                new_candidates = 0
+                if "crypto_candidate_ledger" in tables:
+                    cols = {r[1] for r in conn.execute("PRAGMA table_info(crypto_candidate_ledger)").fetchall()}
+                    sig_expr = "COALESCE(signal_decision, decision)" if "signal_decision" in cols else "decision"
+                    placeholders = ",".join("?" for _ in ELIGIBLE_CHALLENGER_STRATEGIES)
+                    new_candidates = int(
+                        conn.execute(
+                            f"""
+                            SELECT COUNT(*)
+                            FROM crypto_candidate_ledger
+                            WHERE timestamp_ms > ?
+                              AND strategy_id IN ({placeholders})
+                              AND candidate_id NOT LIKE 'TEST-%'
+                              AND ({sig_expr} = 'ACCEPT' OR decision_reason LIKE '%DISPATCH_REJECT%')
+                            """,
+                            (last_cutoff_ms, *ELIGIBLE_CHALLENGER_STRATEGIES),
+                        ).fetchone()[0]
+                    )
+
+                stats = {
+                    "days_since_last": round(days_since_last, 2),
+                    "min_days": MIN_RETRAIN_INTERVAL_DAYS,
+                    "new_candidates": new_candidates,
+                    "min_new_candidates": MIN_NEW_CANDIDATES_FOR_RETRAIN,
+                    "last_cutoff_ms": last_cutoff_ms,
+                    "next_eligible_utc": next_eligible_utc,
+                }
+                if days_since_last < MIN_RETRAIN_INTERVAL_DAYS:
+                    return False, (
+                        f"MIN_INTERVAL_NOT_MET ({days_since_last:.1f}d < {MIN_RETRAIN_INTERVAL_DAYS}d)"
+                    ), stats
+                if new_candidates < MIN_NEW_CANDIDATES_FOR_RETRAIN:
+                    return False, (
+                        f"MIN_NEW_CANDIDATES_NOT_MET ({new_candidates} < {MIN_NEW_CANDIDATES_FOR_RETRAIN})"
+                    ), stats
+                return True, (
+                    f"ELIGIBLE ({days_since_last:.1f}d >= {MIN_RETRAIN_INTERVAL_DAYS}d, "
+                    f"{new_candidates} >= {MIN_NEW_CANDIDATES_FOR_RETRAIN} candidates)"
+                ), stats
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning("Retrain eligibility check failed: %s", e)
+            return False, f"ELIGIBILITY_CHECK_ERROR:{e}", {
+                "days_since_last": 0.0,
+                "min_days": MIN_RETRAIN_INTERVAL_DAYS,
+                "new_candidates": 0,
+                "min_new_candidates": MIN_NEW_CANDIDATES_FOR_RETRAIN,
+                "last_cutoff_ms": 0,
+                "next_eligible_utc": get_next_eligible_retrain_utc(ref_dt.strftime("%Y-%m-%dT%H:%M:%SZ")),
+            }
+
+    def run_weekly_drift_audit(self) -> Dict[str, Any]:
+        """Runs PSI drift check without triggering model retraining and updates ml_metadata.json."""
+        drift = self.calculate_feature_drift()
+        current = self.get_status()
+        champion_snap, _, _, _ = self._inspect_models_and_rollback()
+        if champion_snap is None:
+            overall_status = "UNVALIDATED"
+        elif drift.get("drift_status") == "DRIFT_ALERT":
+            overall_status = "DRIFT_ALERT"
+        else:
+            overall_status = "ACTIVE"
+
+        base_meta: Dict[str, Any] = {}
+        if METADATA_FILE.exists():
+            try:
+                with open(METADATA_FILE, "r", encoding="utf-8") as f:
+                    base_meta = json.load(f)
+            except Exception:
+                base_meta = {}
+        if not base_meta:
+            base_meta = {k: v for k, v in current.items() if k not in (
+                "active_model_compatible", "incompatible_model_detected", "champion",
+                "latest_challenger", "feature_health", "governance",
+            )}
+
+        base_meta["status"] = overall_status
+        base_meta["drift_monitor"] = drift
+        base_meta["cadence"] = RETRAIN_CADENCE_LABEL
+        base_meta["next_drift_audit_at_utc"] = get_next_monday_utc()
+        if not base_meta.get("next_retrain_at_utc"):
+            base_meta["next_retrain_at_utc"] = get_next_eligible_retrain_utc(
+                base_iso=(current.get("latest_challenger") or {}).get("created_at_utc")
+            )
+        self._persist_metadata_atomically(base_meta)
+        return self._enrich_status_payload(base_meta)
 
     def calculate_feature_drift(self) -> Dict[str, Any]:
         """Calculates empirical Population Stability Index (PSI) on bounded Futures 1m returns (rolling 14d vs 24h)."""
@@ -792,6 +976,18 @@ class MLRetrainingEngine:
                     ).fetchone()[0]
                 if "crypto_candidate_ledger" in tables:
                     vitals["candidate_records"] = c.execute("SELECT count(*) FROM crypto_candidate_ledger").fetchone()[0]
+                    cutoff_30d_ms = now_ms - 30 * 86_400_000
+                    reg_rows = c.execute(
+                        "SELECT DISTINCT regime FROM crypto_candidate_ledger "
+                        "WHERE timestamp_ms >= ? AND regime IS NOT NULL",
+                        (cutoff_30d_ms,),
+                    ).fetchall()
+                    if not reg_rows:
+                        reg_rows = c.execute(
+                            "SELECT DISTINCT regime FROM crypto_candidate_ledger WHERE regime IS NOT NULL"
+                        ).fetchall()
+                    if reg_rows:
+                        vitals["regime_coverage"] = sorted(str(r[0]) for r in reg_rows if r[0])
                 if "crypto_paper_positions" in tables:
                     vitals["real_trades_recorded"] = self._count_real_closed_trades(c)
                 conn.close()
@@ -1008,24 +1204,17 @@ class MLRetrainingEngine:
             "promotion_decision": promotion_decision,
             "promotion_reason": promotion_reason,
             "last_trained_at_utc": now_utc if promoted_model_id else (champion_after.get("trained_at_utc") if champion_after else None),
-            "next_retrain_at_utc": get_next_monday_utc(),
-            "cadence": "WEEKLY_MONDAY_0000_UTC",
+            "next_retrain_at_utc": get_next_eligible_retrain_utc(base_iso=now_utc),
+            "next_drift_audit_at_utc": get_next_monday_utc(),
+            "cadence": RETRAIN_CADENCE_LABEL,
             "peak_traced_mb": peak_mem_mb,
             "dataset_vitals": vitals,
             "validation_metrics": champion_validation_metrics,
             "drift_monitor": drift,
         }
 
-        try:
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            tmp_meta = METADATA_FILE.with_name(f"{METADATA_FILE.name}.tmp.{os.getpid()}")
-            with open(tmp_meta, "w", encoding="utf-8") as f:
-                json.dump(updated_payload, f, indent=2)
-            os.replace(tmp_meta, METADATA_FILE)
-            self.metadata = updated_payload
-            logger.info("ML retraining metadata successfully updated atomically: %s", METADATA_FILE)
-        except Exception as e:
-            logger.error("Failed to persist updated ml_metadata.json: %s", e)
+        self._persist_metadata_atomically(updated_payload)
+        logger.info("ML retraining metadata successfully updated atomically: %s", METADATA_FILE)
 
         enriched = self._enrich_status_payload(updated_payload)
         if not _job_id:
@@ -1044,35 +1233,56 @@ class MLRetrainingEngine:
         return enriched
 
     async def run_scheduler_loop(self, check_interval_seconds: int = 300):
-        """Autonomous background worker that evaluates the weekly Monday 00:00 UTC schedule.
+        """Autonomous background worker running weekly Monday PSI audits and 30d/250-event data-gated retraining.
 
-        Wakes up every check_interval_seconds (default 5m), checks if current UTC time
-        has crossed next_retrain_at_utc, and triggers a walk-forward cycle idempotently.
-        Offloads computation to a worker thread to prevent event-loop starvation.
+        Wakes up every check_interval_seconds (default 5m):
+        1. Runs weekly Monday 00:00 UTC PSI feature drift audit without forcing retraining.
+        2. Triggers challenger retraining only when next_retrain_at_utc has passed AND
+           check_scheduled_retrain_eligibility() confirms >= 30d elapsed & >= 250 new candidates.
         """
-        logger.info("Starting autonomous ML weekly retraining scheduler loop (interval=%ds)...", check_interval_seconds)
+        logger.info("Starting data-gated ML retraining scheduler loop (interval=%ds)...", check_interval_seconds)
         last_executed_date_str: Optional[str] = None
+        last_drift_date_str: Optional[str] = None
+        last_deferred_date_str: Optional[str] = None
 
         while True:
             try:
                 now_utc = datetime.datetime.now(datetime.timezone.utc)
                 status = self.get_status()
-                next_retrain_iso = status.get("next_retrain_at_utc")
                 today_str = now_utc.strftime("%Y-%m-%d")
 
+                next_drift_iso = status.get("next_drift_audit_at_utc") or get_next_monday_utc()
+                try:
+                    drift_dt = datetime.datetime.fromisoformat(next_drift_iso.replace("Z", "+00:00"))
+                except Exception:
+                    drift_dt = now_utc + datetime.timedelta(days=1)
+                if now_utc >= drift_dt and last_drift_date_str != today_str:
+                    await asyncio.to_thread(self.run_weekly_drift_audit)
+                    last_drift_date_str = today_str
+                    status = self.get_status()
+
+                next_retrain_iso = status.get("next_retrain_at_utc")
                 if next_retrain_iso:
-                    # Parse ISO string safely (supporting Python 3.10+)
-                    clean_iso = next_retrain_iso.replace("Z", "+00:00")
-                    next_dt = datetime.datetime.fromisoformat(clean_iso)
-                    if now_utc >= next_dt and last_executed_date_str != today_str:
-                        if self._retrain_lock.locked():
+                    next_dt = datetime.datetime.fromisoformat(next_retrain_iso.replace("Z", "+00:00"))
+                    if now_utc >= next_dt and last_executed_date_str != today_str and last_deferred_date_str != today_str:
+                        eligible, reason, stats = await asyncio.to_thread(self.check_scheduled_retrain_eligibility, now_utc)
+                        if not eligible:
+                            logger.info(
+                                "Autonomous ML Retraining deferred (%s): days=%.1f/%d, new_candidates=%d/%d",
+                                reason,
+                                stats.get("days_since_last", 0.0),
+                                MIN_RETRAIN_INTERVAL_DAYS,
+                                stats.get("new_candidates", 0),
+                                MIN_NEW_CANDIDATES_FOR_RETRAIN,
+                            )
+                            last_deferred_date_str = today_str
+                        elif self._retrain_lock.locked():
                             logger.info("Autonomous ML Retraining deferred: manual/previous cycle still active.")
                         else:
                             logger.info(
-                                "Autonomous ML Retraining: scheduled boundary %s reached at %s. Running walk-forward cycle...",
-                                next_retrain_iso, now_utc.isoformat()
+                                "Autonomous ML Retraining eligible (%s) at %s. Running walk-forward cycle...",
+                                reason, now_utc.isoformat()
                             )
-                            # Amendment 1: Offload to worker thread (zero asyncio event-loop starvation)
                             await asyncio.to_thread(self.run_retraining_cycle)
                             last_executed_date_str = today_str
                             logger.info(

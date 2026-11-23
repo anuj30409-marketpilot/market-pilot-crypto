@@ -42,6 +42,7 @@ logger = logging.getLogger("crypto_feature_store")
 ROUNDTRIP_MAKER_TAKER_FRICTION_BPS = 6.0  # 2.0 bps Maker entry + 4.0 bps Taker exit
 DEFAULT_EMBARGO_BARS = 480  # 8 hours = 480 1-minute bars
 DEFAULT_LOOKBACK_DAYS = 30
+MIN_GATED_CANDIDATES = 50
 DEFAULT_MAX_CANDLE_ROWS = 90_000
 DEFAULT_MAX_DERIV_ROWS = 90_000
 DEFAULT_MAX_CANDLE_ROWS_PER_SYMBOL = 45_000
@@ -847,24 +848,28 @@ def train_and_validate_meta_model(
             w = _fit_weighted_irls(X_tr_scaled, y_tr, sw_tr, l2_reg=l2_reg, n_iters=6)
             weights_list.append(w)
 
+            # Nested fold-local Platt calibration eliminates OOS calibration leakage
+            X_tr_des = np.hstack([np.ones((len(X_tr_scaled), 1)), X_tr_scaled])
+            pred_logits_tr = X_tr_des @ w
+            fold_a, fold_b = fit_platt_scaling(pred_logits_tr, y_tr, sw=sw_tr)
+
             X_te = np.hstack([np.ones((len(X_te_scaled), 1)), X_te_scaled])
             pred_logits_te = X_te @ w
-            pred_te = expit(pred_logits_te)
+            pred_te = expit(fold_a * pred_logits_te + fold_b)
             oos_logits[test_idx] = pred_logits_te
             oos_probs[test_idx] = pred_te
 
             if np.any(y_te == 1) and np.any(y_te == 0):
                 fold_aucs.append(compute_roc_auc_fast(y_te, pred_te))
 
-    eval_mask = np.isfinite(oos_logits)
+    eval_mask = np.isfinite(oos_logits) & np.isfinite(oos_probs)
     oos_y = y[eval_mask]
     oos_raw_logits = oos_logits[eval_mask]
+    calibrated_oos_probs = oos_probs[eval_mask]
     sw_eval = sw[eval_mask] if len(sw) == len(df) else None
 
-    # Out-of-fold Platt scaling
+    # Fit production artifact Platt calibration on OOS logits without leaking into CV metrics above
     platt_a, platt_b = fit_platt_scaling(oos_raw_logits, oos_y, sw=sw_eval)
-    calibrated_oos_probs = expit(platt_a * oos_raw_logits + platt_b)
-    oos_probs[eval_mask] = calibrated_oos_probs
 
     mean_auc = float(np.mean(fold_aucs)) if fold_aucs else (compute_roc_auc_fast(oos_y, calibrated_oos_probs) if len(oos_y) > 0 else 0.50)
     mean_brier = float(np.mean((calibrated_oos_probs - oos_y) ** 2)) if len(oos_y) > 0 else 0.25
@@ -875,20 +880,24 @@ def train_and_validate_meta_model(
     ece = _compute_calibration_ece(oos_y, calibrated_oos_probs) if len(oos_y) > 0 else 0.0
 
     net_edge_col = "net_edge_bps" if "net_edge_bps" in df.columns else None
-    baseline_net_exp = float(df.loc[eval_mask, net_edge_col].mean()) if (net_edge_col and int(np.sum(eval_mask)) > 0) else 0.0
+    n_eval = int(np.sum(eval_mask))
+    baseline_net_exp = float(df.loc[eval_mask, net_edge_col].mean()) if (net_edge_col and n_eval > 0) else 0.0
 
-    # OOS Threshold grid optimization over [0.50, 0.70]
+    # OOS Threshold grid optimization over [0.50, 0.70] with minimum gated sample floor
+    min_gated = min(MIN_GATED_CANDIDATES, max(10, int(0.15 * n_eval)))
     best_thresh = float(threshold or 0.55)
     best_stress_2x = -999.0
     thresh_candidates = np.round(np.arange(0.50, 0.72, 0.02), 2)
     for th in thresh_candidates:
-        th_mask = eval_mask & (calibrated_oos_probs >= th)
-        acc = float(np.sum(th_mask) / max(1, int(np.sum(eval_mask))))
-        if 0.15 <= acc <= 0.90:
+        th_mask = np.zeros(len(df), dtype=bool)
+        th_mask[eval_mask] = calibrated_oos_probs >= th
+        th_cnt = int(np.sum(th_mask))
+        acc = float(th_cnt / max(1, n_eval))
+        if 0.15 <= acc <= 0.90 and th_cnt >= min_gated:
             if "net_edge_stress_2x_bps" in df.columns:
-                cand_stress = float(df.loc[th_mask, "net_edge_stress_2x_bps"].mean()) if int(np.sum(th_mask)) > 0 else -999.0
+                cand_stress = float(df.loc[th_mask, "net_edge_stress_2x_bps"].mean()) if th_cnt > 0 else -999.0
             elif net_edge_col:
-                cand_stress = float(df.loc[th_mask, net_edge_col].mean()) - ROUNDTRIP_MAKER_TAKER_FRICTION_BPS if int(np.sum(th_mask)) > 0 else -999.0
+                cand_stress = float(df.loc[th_mask, net_edge_col].mean()) - ROUNDTRIP_MAKER_TAKER_FRICTION_BPS if th_cnt > 0 else -999.0
             else:
                 cand_stress = -999.0
 
@@ -897,8 +906,10 @@ def train_and_validate_meta_model(
                 best_thresh = float(th)
 
     effective_thresh = best_thresh
-    selected_mask = eval_mask & (calibrated_oos_probs >= effective_thresh)
-    acceptance_rate = float(np.sum(selected_mask) / max(1, int(np.sum(eval_mask))))
+    selected_mask = np.zeros(len(df), dtype=bool)
+    selected_mask[eval_mask] = calibrated_oos_probs >= effective_thresh
+    selected_cnt = int(np.sum(selected_mask))
+    acceptance_rate = float(selected_cnt / max(1, n_eval))
 
     if net_edge_col and int(np.sum(eval_mask)) > 0:
         gated_net_edges = df.loc[selected_mask, net_edge_col]
@@ -961,7 +972,7 @@ def train_and_validate_meta_model(
         "net_expectancy_bps": round(net_expectancy, 2),
         "paired_incremental_net_edge_bps": round(paired_incremental_edge, 2),
         "cost_stress_2x_net_expectancy_bps": round(stress_2x_exp, 2),
-        "cost_stress_2x_passed": bool(stress_2x_exp > 0.0 and int(np.sum(selected_mask)) > 0),
+        "cost_stress_2x_passed": bool(stress_2x_exp > 0.0 and selected_cnt >= min_gated),
         "walk_forward_efficiency": round(wfe, 3),
         "total_samples": int(len(df)),
         "effective_samples_neff": int(round(n_eff)),
@@ -1152,90 +1163,110 @@ def evaluate_and_train_candidate_challenger(
         return {"status": "INSUFFICIENT_DATA", "reason": "Empty candidate events", "n_raw": 0, "n_eff": 0.0}
 
     rows_out: List[Dict[str, Any]] = []
-    # Process one symbol at a time and release raw frames immediately (bounds peak RAM)
+    chunk_span_ms = 25 * 86_400_000  # 25d + 48h pre + 12h post = 27.5d (39.6k 1m bars < 45k limit)
+    pre_overlap_ms = 48 * 3600 * 1000
+    post_overlap_ms = 12 * 3600 * 1000
+    base_merge_cols = [c for c in FEATURE_COLS_V2_1 if c not in ("direction_sign", "range_position_aligned")]
+
+    # Process one symbol (and bounded window chunks when span exceeds 25d) to cap VM2 RAM & prevent 45k truncation
     for sym, sym_cands in cands_df.groupby("symbol", sort=False):
-        c_min_ts = int(sym_cands["timestamp_ms"].min())
-        c_max_ts = int(sym_cands["timestamp_ms"].max())
-        sym_c, sym_d = store.load_symbol_data(
-            symbol=str(sym),
-            market_type="FUTURES",
-            lookback_days=lookback_days,
-            max_rows=max_candle_rows_per_symbol,
-            min_timestamp_ms=c_min_ts - 48 * 3600 * 1000,
-            max_timestamp_ms=c_max_ts + 12 * 3600 * 1000,
-        )
-        if sym_c.empty:
-            continue
+        sc_all = sym_cands.sort_values("timestamp_ms").reset_index(drop=True)
+        c_min_ts = int(sc_all["timestamp_ms"].min())
+        c_max_ts = int(sc_all["timestamp_ms"].max())
 
-        fdf = compute_causal_features_df(sym_c, sym_d, direction=None)
-        fdf["completed_at_ms"] = fdf["timestamp_ms"].astype("int64") + CANDLE_STEP_MS
-        fdf = fdf.sort_values("completed_at_ms").reset_index(drop=True)
+        chunk_bounds: List[Tuple[int, int]] = []
+        if lookback_days > 30 or (c_max_ts - c_min_ts) > chunk_span_ms:
+            cur_start = c_min_ts
+            while cur_start <= c_max_ts:
+                chunk_bounds.append((cur_start, min(c_max_ts, cur_start + chunk_span_ms - 1)))
+                cur_start += chunk_span_ms
+        else:
+            chunk_bounds.append((c_min_ts, c_max_ts))
 
-        sc = sym_c.sort_values("timestamp_ms").drop_duplicates(subset=["timestamp_ms"], keep="last").reset_index(drop=True)
-        ts_arr = sc["timestamp_ms"].to_numpy(dtype=np.int64)
-        high_arr = sc["high"].to_numpy(dtype=float)
-        low_arr = sc["low"].to_numpy(dtype=float)
-        close_arr = sc["close"].to_numpy(dtype=float)
-
-        sc_sorted = sym_cands.sort_values("timestamp_ms").reset_index(drop=True)
-        base_merge_cols = [c for c in FEATURE_COLS_V2_1 if c not in ("direction_sign", "range_position_aligned")]
-        joined = pd.merge_asof(
-            sc_sorted,
-            fdf[["completed_at_ms"] + [c for c in base_merge_cols if c in fdf.columns]],
-            left_on="timestamp_ms",
-            right_on="completed_at_ms",
-            direction="backward",
-            tolerance=3 * CANDLE_STEP_MS,
-        )
-
-        # Free large per-symbol DataFrames before Python event loop
-        del sym_c, sym_d, fdf, sc
-        gc.collect()
-
-        for _, row in joined.iterrows():
-            direction = _infer_candidate_direction(str(row["strategy_id"]), str(row["decision_reason"]))
-            if direction is None:
-                continue
-            d_sign = direction_to_sign(direction)
-            ts_cand = int(row["timestamp_ms"])
-
-            feat_vals = {c: row.get(c) for c in base_merge_cols}
-            if any(v is None or not np.isfinite(float(v)) for v in feat_vals.values()):
+        for ch_start, ch_end in chunk_bounds:
+            sc_sorted = sc_all[
+                (sc_all["timestamp_ms"] >= ch_start) & (sc_all["timestamp_ms"] <= ch_end)
+            ].reset_index(drop=True)
+            if sc_sorted.empty:
                 continue
 
-            start_idx = int(np.searchsorted(ts_arr, ts_cand, side="right"))
-            if start_idx >= len(ts_arr):
-                continue
-            pre_idx = max(0, start_idx - 1)
-            entry_p = float(close_arr[pre_idx])
-
-            outcome = _simulate_ratchet_swing_outcome(
-                ts_arr, high_arr, low_arr, close_arr,
-                start_idx=start_idx,
-                entry_price=entry_p,
-                direction=direction,
-                strategy_id=str(row["strategy_id"]),
+            sym_c, sym_d = store.load_symbol_data(
+                symbol=str(sym),
+                market_type="FUTURES",
+                lookback_days=lookback_days,
+                max_rows=max_candle_rows_per_symbol,
+                min_timestamp_ms=ch_start - pre_overlap_ms,
+                max_timestamp_ms=ch_end + post_overlap_ms,
             )
-            if outcome is None:
+            if sym_c.empty:
                 continue
 
-            rec = {c: float(feat_vals[c]) for c in feat_vals}
-            rec["direction_sign"] = d_sign
-            range_p = float(feat_vals.get("range_position_60m", 0.5))
-            rec["range_position_aligned"] = d_sign * (1.0 - 2.0 * range_p)
-            rec["timestamp_ms"] = ts_cand
-            rec["t1_ms"] = outcome["t1_ms"]
-            rec["symbol"] = str(sym)
-            rec["strategy_id"] = str(row["strategy_id"])
-            rec["candidate_id"] = str(row["candidate_id"])
-            rec["meta_label"] = outcome["meta_label"]
-            rec["net_edge_bps"] = outcome["net_edge_bps"]
-            rec["net_edge_stress_2x_bps"] = outcome["net_edge_stress_2x_bps"]
-            rec["actual_pnl"] = row.get("pos_realised_pnl") if pd.notna(row.get("pos_realised_pnl")) else row.get("actual_pnl")
-            rows_out.append(rec)
+            fdf = compute_causal_features_df(sym_c, sym_d, direction=None)
+            fdf["completed_at_ms"] = fdf["timestamp_ms"].astype("int64") + CANDLE_STEP_MS
+            fdf = fdf.sort_values("completed_at_ms").reset_index(drop=True)
 
-        del ts_arr, high_arr, low_arr, close_arr, joined
-        gc.collect()
+            sc = sym_c.sort_values("timestamp_ms").drop_duplicates(subset=["timestamp_ms"], keep="last").reset_index(drop=True)
+            ts_arr = sc["timestamp_ms"].to_numpy(dtype=np.int64)
+            high_arr = sc["high"].to_numpy(dtype=float)
+            low_arr = sc["low"].to_numpy(dtype=float)
+            close_arr = sc["close"].to_numpy(dtype=float)
+
+            joined = pd.merge_asof(
+                sc_sorted,
+                fdf[["completed_at_ms"] + [c for c in base_merge_cols if c in fdf.columns]],
+                left_on="timestamp_ms",
+                right_on="completed_at_ms",
+                direction="backward",
+                tolerance=3 * CANDLE_STEP_MS,
+            )
+
+            del sym_c, sym_d, fdf, sc
+            gc.collect()
+
+            for _, row in joined.iterrows():
+                direction = _infer_candidate_direction(str(row["strategy_id"]), str(row["decision_reason"]))
+                if direction is None:
+                    continue
+                d_sign = direction_to_sign(direction)
+                ts_cand = int(row["timestamp_ms"])
+
+                feat_vals = {c: row.get(c) for c in base_merge_cols}
+                if any(v is None or not np.isfinite(float(v)) for v in feat_vals.values()):
+                    continue
+
+                start_idx = int(np.searchsorted(ts_arr, ts_cand, side="right"))
+                if start_idx >= len(ts_arr):
+                    continue
+                pre_idx = max(0, start_idx - 1)
+                entry_p = float(close_arr[pre_idx])
+
+                outcome = _simulate_ratchet_swing_outcome(
+                    ts_arr, high_arr, low_arr, close_arr,
+                    start_idx=start_idx,
+                    entry_price=entry_p,
+                    direction=direction,
+                    strategy_id=str(row["strategy_id"]),
+                )
+                if outcome is None:
+                    continue
+
+                rec = {c: float(feat_vals[c]) for c in feat_vals}
+                rec["direction_sign"] = d_sign
+                range_p = float(feat_vals.get("range_position_60m", 0.5))
+                rec["range_position_aligned"] = d_sign * (1.0 - 2.0 * range_p)
+                rec["timestamp_ms"] = ts_cand
+                rec["t1_ms"] = outcome["t1_ms"]
+                rec["symbol"] = str(sym)
+                rec["strategy_id"] = str(row["strategy_id"])
+                rec["candidate_id"] = str(row["candidate_id"])
+                rec["meta_label"] = outcome["meta_label"]
+                rec["net_edge_bps"] = outcome["net_edge_bps"]
+                rec["net_edge_stress_2x_bps"] = outcome["net_edge_stress_2x_bps"]
+                rec["actual_pnl"] = row.get("pos_realised_pnl") if pd.notna(row.get("pos_realised_pnl")) else row.get("actual_pnl")
+                rows_out.append(rec)
+
+            del ts_arr, high_arr, low_arr, close_arr, joined
+            gc.collect()
 
     if len(rows_out) < min_events:
         return {
@@ -1276,6 +1307,9 @@ def evaluate_and_train_candidate_challenger(
         gate1_reasons.append(f"2x_stress={cv_res['cost_stress_2x_net_expectancy_bps']:.2f}bps <= 0")
     if not (0.15 <= cv_res["acceptance_rate"] <= 0.90):
         gate1_reasons.append(f"acceptance_rate={cv_res['acceptance_rate']:.2f} outside [0.15, 0.90]")
+    min_gated_gate1 = min(MIN_GATED_CANDIDATES, max(10, int(0.15 * len(cand_dataset))))
+    if cv_res["gated_candidates_count"] < min_gated_gate1:
+        gate1_reasons.append(f"gated_candidates={cv_res['gated_candidates_count']} < {min_gated_gate1}")
 
     return {
         "status": "OK",
