@@ -23,6 +23,7 @@ from strategies.funding_reversion import evaluate_funding_reversion, STRATEGY_ID
 from strategies.orderbook_momentum import evaluate_orderbook_momentum, STRATEGY_ID as S2_ID
 from strategies.liquidation_fader import evaluate_liquidation_fader, STRATEGY_ID as S3_ID
 from strategies.swing_momentum import evaluate_swing_momentum, STRATEGY_ID as S4_ID
+from strategies.htf_vol_squeeze import evaluate_htf_vol_squeeze, STRATEGY_ID as S5_ID
 
 logger = logging.getLogger("crypto_evaluator")
 
@@ -91,11 +92,26 @@ class StrategyEvaluator:
             approved_by="MANAGING_PARTNER",
             research_commit_hash="HEAD"
         )
+        s5 = StrategyDefinition(
+            strategy_id=S5_ID,
+            strategy_name="HTF 1h Volatility Compression Expansion Breakout",
+            version="1.0.0",
+            hypothesis="1h ATR(6)/ATR(24) < 0.80 two-bar compression followed by >=1.30x volume Donchian(6) breakout captures persistent breakout drift.",
+            feature_version="1.0",
+            parameter_version="1.0",
+            entry_rules={"atr_fast": 6, "atr_slow": 24, "squeeze_ratio_max": 0.80, "donchian": 6, "vol_ratio_min": 1.30},
+            exit_rules={"tp_pct": 1.80, "sl_pct": 0.75, "max_hold_hours": 24},
+            risk_profile={"max_risk_pct": 0.25, "leverage": 5},
+            status=StrategyStatus.PAPER_ACTIVE,
+            approved_by="MANAGING_PARTNER",
+            research_commit_hash="HEAD"
+        )
         self.registry.register_strategy(s1)
         self.registry.register_strategy(s2)
         self.registry.register_strategy(s3)
         self.registry.register_strategy(s4)
-        logger.info("Bootstrap complete: Strategies S1, S2, S3, S4 initialized in Strategy Registry.")
+        self.registry.register_strategy(s5)
+        logger.info("Bootstrap complete: Strategies S1, S2, S3, S4, S5 initialized in Strategy Registry.")
 
     async def evaluate_once(self) -> List[CandidateRecord]:
         """Runs a single evaluation sweep across all tracked symbols and strategies."""
@@ -209,8 +225,9 @@ class StrategyEvaluator:
                 created_at_iso=ms_to_iso(now_ms),
             )
             cand4 = evaluate_swing_momentum(deriv, ob, tracker)
+            cand5 = evaluate_htf_vol_squeeze(deriv, ob, tracker)
 
-            sym_cands = [cand1, cand2, cand3, cand4]
+            sym_cands = [cand1, cand2, cand3, cand4, cand5]
             sqlite_store.insert_candidates_batch(sym_cands)
             for cand in sym_cands:
                 records.append(cand)

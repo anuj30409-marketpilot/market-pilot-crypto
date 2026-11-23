@@ -9,7 +9,7 @@ Calculates:
 """
 import asyncio
 import logging
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 import httpx
 from config.settings import settings
 from core.clock import now_utc_ms, ms_to_iso
@@ -55,6 +55,13 @@ class SymbolDerivativesTracker:
         self.recent_volumes: List[float] = []
         self.recent_open_times: List[int] = []
         self.recent_taker_buy_volumes: List[float] = []
+        # 1h completed bar ring buffer for HTF strategies (S5)
+        self.recent_1h_bars: List[Dict[str, Any]] = []
+        self._cur_1h_bucket_ms: int = -1
+        self._cur_1h_bar: Optional[Dict[str, Any]] = None
+        self._cur_1h_1m_open_ms: int = -1
+        self._cur_1h_1m_vol: float = 0.0
+        self._last_flushed_1h_bucket_ms: int = -1
         self.recent_deriv_times: List[int] = []
         self.recent_deriv_basis_bps: List[float] = []
         self.recent_deriv_funding_rates: List[float] = []
@@ -147,6 +154,63 @@ class SymbolDerivativesTracker:
                 self.recent_open_times.pop(0)
             if self.recent_taker_buy_volumes:
                 self.recent_taker_buy_volumes.pop(0)
+
+        self._update_1h_bar_from_1m(c)
+
+    def _flush_cur_1h_bar(self) -> None:
+        """Appends the active 1h bar once to recent_1h_bars and advances the flush cursor."""
+        if self._cur_1h_bar is None or self._cur_1h_bucket_ms <= self._last_flushed_1h_bucket_ms:
+            return
+        if not self.recent_1h_bars or self.recent_1h_bars[-1]["open_time_ms"] < self._cur_1h_bucket_ms:
+            self.recent_1h_bars.append(dict(self._cur_1h_bar))
+            if len(self.recent_1h_bars) > 60:
+                self.recent_1h_bars.pop(0)
+        self._last_flushed_1h_bucket_ms = self._cur_1h_bucket_ms
+        self._cur_1h_bar = None
+
+    def _update_1h_bar_from_1m(self, c: Candle1m) -> None:
+        """Aggregates 1m Futures candles into completed UTC-aligned 1h bars without intra-minute double counting."""
+        bucket_ms = (c.open_time_ms // 3_600_000) * 3_600_000
+        if bucket_ms <= self._last_flushed_1h_bucket_ms:
+            return
+
+        if self._cur_1h_bar is not None and bucket_ms < self._cur_1h_bucket_ms:
+            return
+
+        if self._cur_1h_bar is not None and bucket_ms > self._cur_1h_bucket_ms:
+            self._flush_cur_1h_bar()
+
+        if self._cur_1h_bar is None:
+            self._cur_1h_bucket_ms = bucket_ms
+            self._cur_1h_bar = {
+                "open_time_ms": bucket_ms,
+                "close_time_ms": bucket_ms + 3_600_000,
+                "open": float(c.open),
+                "high": float(c.high),
+                "low": float(c.low),
+                "close": float(c.close),
+                "volume": float(c.volume),
+            }
+            self._cur_1h_1m_open_ms = c.open_time_ms
+            self._cur_1h_1m_vol = float(c.volume)
+        elif c.open_time_ms == self._cur_1h_1m_open_ms:
+            delta_vol = float(c.volume) - self._cur_1h_1m_vol
+            self._cur_1h_bar["high"] = max(self._cur_1h_bar["high"], float(c.high))
+            self._cur_1h_bar["low"] = min(self._cur_1h_bar["low"], float(c.low))
+            self._cur_1h_bar["close"] = float(c.close)
+            self._cur_1h_bar["volume"] = max(0.0, self._cur_1h_bar["volume"] + delta_vol)
+            self._cur_1h_1m_vol = float(c.volume)
+        elif c.open_time_ms > self._cur_1h_1m_open_ms:
+            self._cur_1h_bar["high"] = max(self._cur_1h_bar["high"], float(c.high))
+            self._cur_1h_bar["low"] = min(self._cur_1h_bar["low"], float(c.low))
+            self._cur_1h_bar["close"] = float(c.close)
+            self._cur_1h_bar["volume"] += float(c.volume)
+            self._cur_1h_1m_open_ms = c.open_time_ms
+            self._cur_1h_1m_vol = float(c.volume)
+
+        # Flush immediately when the final 1m candle (:59) of an hour closes cleanly
+        if getattr(c, "is_closed", False) and (c.open_time_ms - bucket_ms) == 59 * 60_000:
+            self._flush_cur_1h_bar()
 
     def update_from_spot_candle(self, c: Candle1m):
         """Updates spot flow metrics from completed or in-progress Spot 1m bar."""
@@ -462,6 +526,51 @@ class DerivativesEngine:
                     if tracker.recent_cvd_notionals:
                         tracker.cvd_notional_usd_1m = tracker.recent_cvd_notionals[-1]
                     logger.info(f"Warmed up {len(bars)} 1m historical candles (incl. CVD & UTC timestamps) for {symbol}")
+
+            # 1h Futures klines warmup for HTF strategies (S5 requires >= 26 completed 1h bars)
+            try:
+                url_1h = f"{settings.BINANCE_FUTURES_REST}/fapi/v1/klines?symbol={symbol}&interval=1h&limit=48"
+                resp_1h = await client.get(url_1h, timeout=8.0)
+                if resp_1h.status_code == 200:
+                    bars_1h = resp_1h.json()
+                    tracker = self.trackers.get(symbol.upper())
+                    if tracker and bars_1h:
+                        now_ms = now_utc_ms()
+                        completed_1h: List[Dict[str, Any]] = []
+                        in_progress_1h: Optional[Dict[str, Any]] = None
+                        for b in bars_1h:
+                            open_ms = int(b[0])
+                            close_ms = open_ms + 3_600_000
+                            bar_dict = {
+                                "open_time_ms": open_ms,
+                                "close_time_ms": close_ms,
+                                "open": float(b[1]),
+                                "high": float(b[2]),
+                                "low": float(b[3]),
+                                "close": float(b[4]),
+                                "volume": float(b[5]),
+                            }
+                            if close_ms <= now_ms:
+                                completed_1h.append(bar_dict)
+                            else:
+                                in_progress_1h = bar_dict
+                        if completed_1h:
+                            tracker.recent_1h_bars = completed_1h[-60:]
+                            tracker._last_flushed_1h_bucket_ms = completed_1h[-1]["open_time_ms"]
+                        if in_progress_1h is not None:
+                            tracker._cur_1h_bucket_ms = in_progress_1h["open_time_ms"]
+                            tracker._cur_1h_bar = in_progress_1h
+                            if tracker.recent_open_times and int(tracker.recent_open_times[-1]) >= in_progress_1h["open_time_ms"]:
+                                tracker._cur_1h_1m_open_ms = int(tracker.recent_open_times[-1])
+                                tracker._cur_1h_1m_vol = float(tracker.recent_volumes[-1]) if tracker.recent_volumes else 0.0
+                            else:
+                                tracker._cur_1h_1m_open_ms = in_progress_1h["open_time_ms"]
+                                tracker._cur_1h_1m_vol = in_progress_1h["volume"]
+                        logger.info(
+                            f"Warmed up {len(tracker.recent_1h_bars)} completed 1h historical candles for {symbol}"
+                        )
+            except Exception as e_1h:
+                logger.warning(f"Failed to warmup 1h historical candles for {symbol}: {e_1h}")
 
             # Spot 1m klines warmup for Spot CVD baseline
             spot_url = f"{settings.BINANCE_SPOT_REST}/api/v3/klines?symbol={symbol}&interval=1m&limit=60"

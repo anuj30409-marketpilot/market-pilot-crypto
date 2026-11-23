@@ -83,6 +83,12 @@ STRATEGY_PROFILES = {
         "max_hold_ms": 300 * 60 * 1000,  # 5 hours (volatility diffusion envelope for 160 bps = ₹5,000 INR)
         "leverage": 5,
     },
+    "STRAT_QUANT_HTF_SQUEEZE_V1": {
+        "sl_pct": 0.75,
+        "tp_pct": 1.80,
+        "max_hold_ms": 24 * 3600 * 1000,  # 24h ceiling (Gate 15 abs_max_hold cap) for 1h squeeze breakouts
+        "leverage": 5,
+    },
 }
 
 
@@ -693,6 +699,7 @@ class PaperDispatcher:
                 "STRAT_SUPERHUMAN_MACRO_REGIME_V1",
                 "STRAT_SWING_MOMENTUM_V1",
                 "STRAT_ORDERBOOK_MOMENTUM_V1",
+                "STRAT_QUANT_HTF_SQUEEZE_V1",
             }
             order_type = "MAKER" if strat_id in MAKER_STRATEGIES else "TAKER"
 
