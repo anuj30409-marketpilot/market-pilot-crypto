@@ -43,3 +43,28 @@ curl http://127.0.0.1:8800/health
 curl "http://127.0.0.1:8800/candles?symbol=BTCUSDT&limit=10"
 curl "http://127.0.0.1:8800/orderbook?symbol=BTCUSDT"
 ```
+
+## Local CLI & Pre-VM2 Verification
+
+Run local verification checks and exact-commit preflight before staging or deploying to Oracle VM 2 (all commands enforce `INV-CRYPTO-001` paper-only mode and never deploy or write to VM 2):
+
+| Command (macOS/Linux) | Windows (`PowerShell`) | Purpose |
+| :--- | :--- | :--- |
+| `./mpc status` | `.\mpc.ps1 status` | Show branch, commit, worktree, paper gate, DB, and safety invariants. |
+| `./mpc doctor` | `.\mpc.ps1 doctor` | Verify Python/venv, core dependencies, release scripts, and read-only SQLite health. |
+| `./mpc check` | `.\mpc.ps1 check` | Compile Python modules, run focused safety/CLI tests, and verify quantitative invariants. |
+| `./mpc check --invariants` | `.\mpc.ps1 check --invariants` | Compile modules and verify the 7 quantitative & risk invariants (`scripts/test_quant_invariants.py`). |
+| `./mpc check --full` | `.\mpc.ps1 check --full` | Run the full network-shielded offline test suite (`deploy/run_offline_crypto_tests.py`) + invariants. |
+| `./mpc preflight --local-only` | `.\mpc.ps1 preflight --local-only` | Archive `HEAD` into a clean temp dir and run the VM 2 offline release gate locally. |
+| `./mpc preflight --expect-current <40-sha>` | `.\mpc.ps1 preflight --expect-current <40-sha>` | Run `deploy/verify_crypto_release.py` (read-only preflight, `PREFLIGHT_ONLY_NOT_DEPLOYED`). |
+| `./mpc api` / `./mpc run` | `.\mpc.ps1 api` / `.\mpc.ps1 run` | Start local FastAPI server or paper daemon with enforced paper-only environment variables. |
+
+You can also run directly with:
+```bash
+python -m tools.crypto_pilot <command>
+```
+
+To automatically run `./mpc check --full` before any `git push`, enable the repository pre-push hook once locally:
+```bash
+git config core.hooksPath .githooks
+```

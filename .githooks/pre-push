@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Market Pilot Crypto Pre-Push Gatekeeper (Paper-Only Offline Verification)
+set -Eeuo pipefail
+
+PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+
+export CRYPTO_EXECUTION_MODE="PAPER"
+export ALLOW_LIVE_CRYPTO_EXECUTION="0"
+
+echo "=========================================================="
+echo "Market Pilot Crypto Pre-Push Quality Gatekeeper"
+echo "=========================================================="
+
+exec "${PROJECT_ROOT}/mpc" check --full

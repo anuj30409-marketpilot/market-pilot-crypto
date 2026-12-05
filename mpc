@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+VENV_PYTHON="${PROJECT_ROOT}/.venv/bin/python"
+
+if [[ -x "${VENV_PYTHON}" ]]; then
+    exec "${VENV_PYTHON}" -m tools.crypto_pilot "$@"
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+    exec python3 -m tools.crypto_pilot "$@"
+fi
+
+if command -v python >/dev/null 2>&1; then
+    exec python -m tools.crypto_pilot "$@"
+fi
+
+echo "Error: Python was not found. Create .venv or install Python 3." >&2
+exit 1

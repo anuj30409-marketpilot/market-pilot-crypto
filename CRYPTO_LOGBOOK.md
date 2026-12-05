@@ -1329,3 +1329,14 @@ ow Forward-Walk Discovery Analytics Engine (Audited & Shipped)
   5. `scripts/test_htf_vol_squeeze.py`: Added unit and end-to-end Maker dispatch tests covering 1h aggregation/intra-minute volume replacement, LONG/SHORT `infer_direction`, all 7 rejection guards, and `StrategyEvaluator` S5 registration.
 - **Verification:** `.venv/bin/pytest -q --ignore=scripts/test_candidate.py`: **169 passed** (`0` failures); direct suites passed (`test_htf_vol_squeeze.py`, `test_quant_invariants.py` 7/7, `test_phase1_stability.py`, `test_phase2_readiness_parity.py`, `test_phase3_execution_reconciliation.py`, `test_phase4_dispatcher.py` 4/4).
 - **Deployment Status:** LOCAL ONLY, committed, NOT DEPLOYED per `INV-OPS-001`. Awaiting explicit user command to deploy (`71401a1` + S5 commit).
+
+### 2026-12-05: Local Market Pilot Crypto CLI & Pre-VM2 Verification Gate (`mpc` / `tools.crypto_pilot`) (Approved by User; FM-5 & INV-OPS-001 compliant)
+- **Context:** User requested a local CLI matching `market-pilot` (`tools.market_pilot`) so changes can be compiled, tested, and verified locally before anything is staged or deployed to Oracle VM 2.
+- **Constraints Honored:** Zero changes to strategy/risk/ML parameters (`FM-5`), zero changes to `requirements.txt` (preserving `deploy/verify_crypto_release.py` dependency parity), Python 3.9.6 stdlib-only implementation, strict paper-only enforcement (`INV-CRYPTO-001`), complete isolation from `market-pilot` (`INV-CRYPTO-010`), and zero autonomous VM 2 writes/deploys (`INV-OPS-001`).
+- **Changes Applied:**
+  1. `tools/crypto_pilot/` (`cli.py`, `__main__.py`, `git_utils.py`, `commands/{status,doctor,checks,preflight,runtime}.py`): Implemented `status`, `doctor` (read-only `?mode=ro` SQLite `quick_check`), `check [--full | --invariants]`, `preflight [--local-only | --expect-current ...]` (strictly read-only wrapper around `deploy/verify_crypto_release.py`), `api`, and `run`/`daemon`.
+  2. `mpc` (macOS/Linux bash wrapper), `mpc.ps1` (Windows PowerShell wrapper), `.githooks/pre-push` (opt-in pre-push gate running `./mpc check --full`).
+  3. `scripts/test_crypto_pilot_cli.py`: Added offline-safe contract tests (mocked subprocess/git so `deploy/run_offline_crypto_tests.py` audit hook passes cleanly).
+  4. `README.md`: Documented CLI commands and optional `.githooks` activation.
+- **Verification:** Verified `./mpc status`, `./mpc doctor`, `./mpc check`, `./mpc check --full` (full `deploy/run_offline_crypto_tests.py` + `scripts/test_quant_invariants.py` 7/7), and `./mpc preflight --local-only` (`LOCAL_ARCHIVE_PREFLIGHT_PASSED_NOT_DEPLOYED`).
+- **Deployment Status:** LOCAL ONLY, NOT DEPLOYED per `INV-OPS-001`.
