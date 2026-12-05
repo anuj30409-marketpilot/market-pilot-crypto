@@ -158,10 +158,11 @@ def get_health():
 def get_release_status():
     """Expose safe rollout checks without consulting brokers or revealing credentials."""
     from execution.factory import PAPER_ONLY_ROUTING
+    from config.release_policy import is_paper_runtime
 
     revision = os.getenv("CRYPTO_RELEASE_SHA", "").strip()
     return {
-        "paper_only": PAPER_ONLY_ROUTING,
+        "paper_only": PAPER_ONLY_ROUTING and is_paper_runtime(),
         "revision": revision if re.fullmatch(r"[0-9a-f]{40}", revision) else None,
         "operator_auth_configured": bool((os.getenv("CRYPTO_ADMIN_TOKEN") or "").strip()),
     }

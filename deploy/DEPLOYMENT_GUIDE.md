@@ -145,3 +145,11 @@ curl -s http://127.0.0.1:8800/candidates?limit=5
 curl -s http://127.0.0.1:8800/paper/summary
 curl -s http://127.0.0.1:8800/strategies/audit
 ```
+
+### Operator and evidence acceptance checklist
+
+- Treat `/release/status` as process evidence, not authorization. Verify the exact release Git pin, reviewed executable bytes, the paper-only startup policy, and service identity separately. If the old process cannot truthfully attest its mode or revision, stop and obtain a validated bootstrap procedure. Do not restart it to obtain a green status before preserving the verified rollback state.
+- Keep the operator credential server-side. The gateway must authenticate the human operator, enforce paper-control permission and same-origin/CSRF checks on writes, strip any browser-supplied operator assertion, and inject the configured credential only on the authorized upstream leg. Do not put it in browser storage, links, responses, or logs. Verify approved paper controls work and that anonymous, read-only, wrong-credential, and cross-origin requests fail closed with an isolated test request before release. Keep dashboard, gateway and release approvals distinct.
+- Market evaluation, a recorded signal, a risk rejection, an order intent and a matched paper fill are distinct evidence. The evaluation cycle endpoint counts observed starts and outcomes; it does not estimate downtime. Quant hourly observations exclude wait-only and legacy records. Until complete, permission- and receipt-backed data is available, do not extrapolate missed-trade P&L.
+- Independently seal the SHA-256 of the `ml.forward_holdout` plan before the holdout opens. Feed that evaluator only a standalone backup and retain the exact model, declared training cutoff, embargo, fixed threshold, desk and observation window. Treat the result as an observed paper-only comparison, not a model promotion or proof that missed trades would have filled.
+- A passing synthetic reverse-start rehearsal does not replace the rehearsal on the approved VM2 rollback snapshot. Check archived entry and exit intents/receipts, funding receipts, equity peaks and positions. A required receipt missing after forward or reverse startup is a hold, not something to reconstruct from summary P&L.

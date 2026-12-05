@@ -3,6 +3,12 @@
 Runs both the async WebSocket collector and FastAPI server inside a single
 event loop for maximum memory efficiency on 1 GB RAM cloud VMs.
 """
+from config.release_policy import require_paper_runtime
+
+if __name__ == "__main__":
+    # Reject mismatched configuration before importing collectors or ledger writers.
+    require_paper_runtime()
+
 import asyncio
 import uvicorn
 from collectors.binance_ws import collector
@@ -20,6 +26,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 async def run_services():
+    require_paper_runtime()
     # 1. Start WebSocket collector background task
     collector_task = asyncio.create_task(collector.run())
 
@@ -32,7 +39,7 @@ async def run_services():
     # 3. Paper engine: update unrealised PnL + SL/TP on every mark price tick
     paper_mark_task = asyncio.create_task(paper_engine.run_mark_price_updater())
 
-    # 4. Paper engine: charge real funding rates every 8 hours
+    # 4. Paper engine: reconcile observed settled funding receipts
     paper_funding_task = asyncio.create_task(paper_engine.run_funding_charger())
 
     # 4b. Start Delta India Parity Feed Poller
