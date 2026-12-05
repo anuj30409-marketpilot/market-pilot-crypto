@@ -715,6 +715,63 @@ class SQLiteStore:
                 """, (limit,))
             return [dict(r) for r in cur.fetchall()]
 
+    def get_s5_observation_counts(self, start_ms: int, end_ms: int) -> dict:
+        """Observed canonical hour decisions, not an inferred opportunity denominator."""
+        with self._get_connection() as conn:
+            rows = conn.execute("""
+                SELECT c.candidate_id, c.symbol, c.signal_decision, c.decision,
+                       c.dispatch_status, c.dispatch_reason, c.rejection_codes,
+                       EXISTS (
+                           SELECT 1 FROM crypto_paper_positions p
+                           JOIN crypto_paper_entry_receipts r ON r.position_id=p.position_id
+                           WHERE p.candidate_id=c.candidate_id AND p.execution_mode='LIVE_PAPER'
+                           AND p.desk='QUANT' AND p.symbol=c.symbol AND p.qty_base>0
+                       ) AS has_fill
+                FROM crypto_candidate_ledger c
+                WHERE c.strategy_id='STRAT_QUANT_HTF_SQUEEZE_V1' AND c.origin='QUANT'
+                  AND c.timestamp_ms >= ? AND c.timestamp_ms < ?
+            """, (start_ms, end_ms)).fetchall()
+        counts = {k: 0 for k in (
+            "signal_rejected", "risk_rejected", "limit_expired", "execution_failed",
+            "fill_receipt_verified", "accepted_unverified", "unknown",
+        )}
+        reasons: Dict[str, int] = {}
+        diagnostics = 0
+        canonical = 0
+        for row in rows:
+            prefix = "CAND-S5-HOUR-" + row["symbol"] + "-"
+            ident = row["candidate_id"]
+            hour = ident[len(prefix):] if ident.startswith(prefix) else ""
+            if not hour.isascii() or not hour.isdecimal() or len(hour) != 13 or int(hour) % 3600000 != 0:
+                diagnostics += 1
+                continue
+            canonical += 1
+            signal = row["signal_decision"] or row["decision"]
+            dispatch = row["dispatch_status"] or "NOT_DISPATCHED"
+            if row["has_fill"] and signal == "ACCEPT":
+                group = "fill_receipt_verified"
+            elif signal == "REJECT" and dispatch == "NOT_DISPATCHED":
+                group = "signal_rejected"
+                try:
+                    codes = json.loads(row["rejection_codes"] or "[]")
+                    first = codes[0] if isinstance(codes, list) and codes else None
+                except (TypeError, ValueError):
+                    first = None
+                if isinstance(first, str) and first.startswith("REJECT_") and len(first) <= 80:
+                    reasons[first] = reasons.get(first, 0) + 1
+            elif signal == "ACCEPT":
+                group = {"REJECTED": "risk_rejected", "EXPIRED": "limit_expired",
+                         "FAILED": "execution_failed"}.get(dispatch, "accepted_unverified")
+            else:
+                group = "unknown"
+            counts[group] += 1
+        return {
+            "evidence_scope": "OBSERVED_CANONICAL_S5_DECISIONS_ONLY",
+            "start_ms": start_ms, "end_ms": end_ms,
+            "canonical_observations": canonical, "non_canonical_rows_excluded": diagnostics,
+            "eligible_opportunities": None, "counts": counts, "market_signal_rejection_codes": reasons,
+        }
+
     def get_candidate_by_id(self, candidate_id: str) -> Optional[dict]:
         with self._get_connection() as conn:
             cur = conn.execute("SELECT * FROM crypto_candidate_ledger WHERE candidate_id = ?", (candidate_id,))

@@ -236,6 +236,13 @@ def get_candidates(
         "candidates": candidates
     }
 
+@app.get("/candidates/quant-hourly-observations")
+def get_quant_hourly_observations(days: int = Query(1, ge=1, le=7)):
+    """Report observed S5 hour decisions without treating waiting cycles as rejected trades."""
+    end = now_utc_ms()
+    return sqlite_store.get_s5_observation_counts(end - days * 86400000, end)
+
+
 @app.post("/candidates", dependencies=[Depends(_authorize_crypto_operator)])
 def record_candidate(record: CandidateRecord):
     """Records a candidate evaluation (accepted or rejected) into the ledger."""
