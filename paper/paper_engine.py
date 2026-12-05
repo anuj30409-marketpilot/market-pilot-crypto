@@ -25,6 +25,8 @@ from paper.slippage import (
     TAKER_FEE_BPS, MAKER_FEE_BPS, FillResult
 )
 from storage.sqlite_store import sqlite_store
+from paper.exit_ledger import exit_state, init_exit_ledger, settle_exit
+from paper.slippage import walk_base_quantity
 
 logger = logging.getLogger("paper.engine")
 
@@ -117,12 +119,24 @@ class PaperPosition:
     # Distinct from exit_slippage_bps (book-walk only): captures mark-price move between trigger and fill.
     exit_overshoot_bps: Optional[float] = None
 
+    pending_exit_reason: Optional[str] = None
+    exited_qty_base: float = 0.0
+    exit_receipt_notional: float = 0.0
+    exit_receipt_fees: float = 0.0
+
+    @property
+    def remaining_qty_base(self) -> float:
+        return max(0.0, self.qty_base - self.exited_qty_base)
+
+    @property
+    def partial_realised(self) -> float:
+        sign = 1 if self.direction == "LONG" else -1
+        return sign * (self.exit_receipt_notional - self.exited_qty_base * self.entry_price) - self.exit_receipt_fees
+
     def update_mark(self, mark: float):
         self.mark_price = mark
-        if self.direction == "LONG":
-            self.unrealised_pnl = (mark - self.entry_price) / self.entry_price * self.notional_usdt
-        else:
-            self.unrealised_pnl = (self.entry_price - mark) / self.entry_price * self.notional_usdt
+        sign = 1 if self.direction == "LONG" else -1
+        self.unrealised_pnl = sign * (mark - self.entry_price) * self.remaining_qty_base
 
     def equity(self) -> float:
         """Current margin equity = initial margin + unrealised PnL - fees paid."""
@@ -142,6 +156,10 @@ class PaperPosition:
             "symbol": self.symbol,
             "direction": self.direction,
             "qty_base": self.qty_base,
+            "remaining_qty_base": self.remaining_qty_base if self.status == "OPEN" else 0.0,
+            "pending_exit_reason": self.pending_exit_reason,
+            "exited_qty_base": self.exited_qty_base,
+            "partial_realised_pnl": self.partial_realised if self.status == "OPEN" else 0.0,
             "notional_usdt": self.notional_usdt,
             "leverage": self.leverage,
             "entry_price": self.entry_price,
@@ -195,6 +213,7 @@ class PaperEngine:
         self._boot_time_ms = now_utc_ms()
         self._boot_grace_until_ms = self._boot_time_ms + (15 * 60 * 1000)  # 15 minutes
         sqlite_store.init_paper_tables()
+        init_exit_ledger(sqlite_store)
         self.hydrate_from_db()
 
     def _get_open_positions_unlocked(self) -> List[PaperPosition]:
@@ -265,6 +284,9 @@ class PaperEngine:
                     )
                     self._positions[pos.position_id] = pos
                     if pos.status == "OPEN":
+                        with sqlite_store._get_connection() as conn:
+                            pos.pending_exit_reason, pos.exited_qty_base, pos.exit_receipt_notional, pos.exit_receipt_fees = exit_state(conn, pid)
+                        pos.update_mark(pos.mark_price)
                         self._open_position_ids.add(pos.position_id)
             self._synced_positions_len = len(self._positions)
             logger.info("Hydrated %d positions from SQLite into memory (%d open).", len(self._positions), len(self._open_position_ids))
@@ -435,61 +457,7 @@ class PaperEngine:
                 asyncio.create_task(self._execute_live_exit(pos, reason, pos.mark_price))
                 return {"status": "EXIT_PENDING", "position_id": position_id, "execution_mode": "LIVE_EXCHANGE"}
 
-            # Server-owned verification: resting TAKE_PROFIT is Maker (2.0 bps), but ONLY if market reached TP target
-            tp_hit = False
-            if reason == "TAKE_PROFIT" and pos.take_profit_price:
-                current_p = pos.mark_price
-                if pos.direction == "LONG" and current_p >= pos.take_profit_price:
-                    tp_hit = True
-                elif pos.direction == "SHORT" and current_p <= pos.take_profit_price:
-                    tp_hit = True
-
-            if tp_hit:
-                exit_price = pos.take_profit_price
-                exit_fee = pos.notional_usdt * (MAKER_FEE_BPS / 10_000)
-                exit_slippage = 0.0
-            else:
-                if reason == "TAKE_PROFIT":
-                    reason = "MANUAL"
-                fill = self._simulate_exit(pos, orderbooks, gap_risk=gap_risk)
-                exit_price = fill.avg_price if fill else pos.mark_price
-                exit_fee = fill.fee_usdt if fill else pos.notional_usdt * TAKER_FEE_BPS / 10_000
-                exit_slippage = fill.slippage_bps if fill else 0.0
-
-            # Realised PnL = gross price move - both fees - funding paid
-            if pos.direction == "LONG":
-                gross_pnl = (exit_price - pos.entry_price) / pos.entry_price * pos.notional_usdt
-            else:
-                gross_pnl = (pos.entry_price - exit_price) / pos.entry_price * pos.notional_usdt
-
-            total_fees = pos.entry_fee_usdt + exit_fee + pos.funding_paid_usdt
-            realised_pnl = gross_pnl - total_fees
-
-            pos.exit_price = exit_price
-            pos.exit_slippage_bps = exit_slippage
-            pos.exit_fee_usdt = exit_fee
-            pos.total_fees_usdt = total_fees
-            pos.realised_pnl = realised_pnl
-            pos.exit_reason = reason
-            pos.status = "CLOSED"
-            pos.closed_at_ms = now_utc_ms()
-            self._open_position_ids.discard(pos.position_id)
-
-            sqlite_store.upsert_paper_position(pos.to_dict())
-            if pos.candidate_id:
-                sqlite_store.update_candidate_paper_execution(
-                    candidate_id=pos.candidate_id,
-                    exit_price=exit_price,
-                    pnl=realised_pnl,
-                    exit_reason=reason,
-                )
-
-        logger.info(
-            f"[PAPER CLOSE] {pos.symbol} {pos.direction} reason={reason} "
-            f"exit={exit_price:.2f} slippage={exit_slippage:.2f}bps "
-            f"pnl=${realised_pnl:.4f} fees=${total_fees:.4f}"
-        )
-        return pos.to_dict()
+            return self._settle_paper_exit(pos, reason, orderbooks)
 
     def get_positions(
         self,
@@ -525,7 +493,7 @@ class PaperEngine:
 
         # Open equity nets already incurred entry fees and accrued funding
         total_unrealised = sum(p.unrealised_pnl - p.entry_fee_usdt - p.funding_paid_usdt for p in open_pos)
-        total_realised = sum(p.realised_pnl or 0.0 for p in closed_pos)
+        total_realised = sum(p.realised_pnl or 0.0 for p in closed_pos) + sum(p.partial_realised for p in open_pos)
         total_fees = sum(p.total_fees_usdt for p in positions_list)
         total_funding = sum(p.funding_paid_usdt for p in positions_list)
         margin_used = sum(p.margin_usdt for p in open_pos)
@@ -612,22 +580,9 @@ class PaperEngine:
                         self._check_sl_tp(pos)
                         if pos.status != "OPEN":
                             self._open_position_ids.discard(pos.position_id)
-                        if pos.is_liquidated():
-                            pos.status = "LIQUIDATED"
-                            self._open_position_ids.discard(pos.position_id)
-                            pos.exit_price = pos.mark_price
-                            pos.realised_pnl = -pos.margin_usdt
-                            pos.exit_reason = "LIQUIDATION"
-                            pos.closed_at_ms = now_utc_ms()
-                            sqlite_store.upsert_paper_position(pos.to_dict())
-                            if pos.candidate_id:
-                                sqlite_store.update_candidate_paper_execution(
-                                    candidate_id=pos.candidate_id,
-                                    exit_price=pos.exit_price,
-                                    pnl=pos.realised_pnl,
-                                    exit_reason="LIQUIDATION",
-                                )
-                            logger.warning(f"[PAPER LIQUIDATED] {pos.symbol} {pos.direction} position_id={pos.position_id}")
+                        if pos.status == "OPEN" and pos.execution_mode != "LIVE_EXCHANGE" and pos.is_liquidated():
+                            from collectors.binance_ws import collector
+                            self._settle_paper_exit(pos, "LIQUIDATION_RISK", collector.orderbooks)
 
     async def run_funding_charger(self):
         """Charge real funding rates at 8-hour UTC settlement boundaries (00:00, 08:00, 16:00 UTC)."""
@@ -692,26 +647,37 @@ class PaperEngine:
             levels = get_bid_levels(ob)
         return simulate_fill(direction.upper(), notional, levels, mid)
 
-    def _simulate_exit(
-        self, pos: PaperPosition,
-        orderbooks: Optional[Dict],
-        gap_risk: bool = False,
-    ) -> Optional[FillResult]:
-        if not orderbooks or pos.symbol not in orderbooks:
-            return None
-        ob = orderbooks[pos.symbol]
-        try:
-            snap = ob.get_snapshot()
-        except ValueError:
-            return None
-        mid = snap.mid_price
-        # Closing LONG = selling, closing SHORT = buying
-        exit_side = "SELL" if pos.direction == "LONG" else "BUY"
-        if exit_side == "SELL":
-            levels = get_bid_levels(ob)
+    def _settle_paper_exit(self, pos, reason, orderbooks):
+        if pos.pending_exit_reason and pos.pending_exit_reason != "TAKE_PROFIT":
+            reason = pos.pending_exit_reason
+        if reason == "TAKE_PROFIT" and not pos.take_profit_price:
+            return {"error": "Position has no configured take-profit limit"}
+        ob = (orderbooks or {}).get(pos.symbol)
+        snapshot = receipt = None
+        if ob is not None and pos.remaining_qty_base > 0:
+            try:
+                snapshot = ob.get_executable_snapshot()
+                side = "SELL" if pos.direction == "LONG" else "BUY"
+                receipt = walk_base_quantity(
+                    side, pos.remaining_qty_base,
+                    get_bid_levels(ob) if side == "SELL" else get_ask_levels(ob),
+                    limit_price=pos.take_profit_price if reason == "TAKE_PROFIT" else None,
+                )
+            except (ValueError, AttributeError):
+                snapshot = receipt = None
+        state = settle_exit(sqlite_store, pos.position_id, reason, snapshot, receipt, now_utc_ms())
+        if state is None:
+            return {"error": "Paper position is not durably open"}
+        execution = {key: state.pop(key) for key in ("last_fill_qty", "last_fill_fee", "last_fill_price")}
+        for key, value in state.items():
+            setattr(pos, key, value)
+        if pos.status == "CLOSED":
+            self._open_position_ids.discard(pos.position_id)
         else:
-            levels = get_ask_levels(ob)
-        return simulate_fill(exit_side, pos.notional_usdt, levels, mid, gap_risk=gap_risk)
+            pos.update_mark(pos.mark_price)
+        return {**pos.to_dict(), **execution, "exit_execution_status":
+                "FILLED" if pos.status == "CLOSED" else
+                "PARTIALLY_FILLED" if pos.exited_qty_base > 0 else "AWAITING_EXECUTABLE_BOOK"}
 
     def _check_sl_tp(self, pos: PaperPosition):
         """Trigger SL/TP exits synchronously within the mark-price loop lock."""
@@ -926,55 +892,9 @@ class PaperEngine:
                 asyncio.create_task(self._execute_live_exit(pos, reason, mark))
                 return
 
-            # Close inline for paper positions — we're already under the lock
-            # Resting TAKE_PROFIT is Maker (2.0 bps); all defensive stops are Taker (4.0 bps)
-            if reason == "TAKE_PROFIT":
-                exit_price = pos.take_profit_price if pos.take_profit_price else mark
-                exit_fee = pos.notional_usdt * (MAKER_FEE_BPS / 10_000)
-                exit_slippage = 0.0
-            else:
-                from collectors.binance_ws import collector
-                obs = collector.orderbooks if hasattr(collector, "orderbooks") else None
-                fill = self._simulate_exit(pos, obs, gap_risk=gap)
-                if fill:
-                    exit_price = fill.avg_price
-                    exit_fee = fill.fee_usdt
-                    exit_slippage = fill.slippage_bps
-                else:
-                    slip_haircut = 0.0008 if gap else 0.0002
-                    exit_price = mark * (1.0 - slip_haircut) if pos.direction == "LONG" else mark * (1.0 + slip_haircut)
-                    exit_fee = pos.notional_usdt * (TAKER_FEE_BPS / 10_000)
-                    exit_slippage = slip_haircut * 10_000
-
-            if pos.direction == "LONG":
-                gross = (exit_price - pos.entry_price) / pos.entry_price * pos.notional_usdt
-            else:
-                gross = (pos.entry_price - exit_price) / pos.entry_price * pos.notional_usdt
-            total_fees = pos.entry_fee_usdt + exit_fee + pos.funding_paid_usdt
-            pos.exit_price = exit_price
-            pos.exit_slippage_bps = exit_slippage
-            # Truthful stop accounting: how far past the stop/ratchet level the simulated fill landed.
-            if reason in ("STOP_LOSS", "RATCHET_PROFIT_LOCK") and pos.stop_loss_price and pos.entry_price > 0:
-                adverse = (pos.stop_loss_price - exit_price) if pos.direction == "LONG" else (exit_price - pos.stop_loss_price)
-                pos.exit_overshoot_bps = round(adverse / pos.entry_price * 10_000.0, 2)
-            else:
-                pos.exit_overshoot_bps = None
-            pos.exit_fee_usdt = exit_fee
-            pos.total_fees_usdt = total_fees
-            pos.realised_pnl = gross - total_fees
-            pos.exit_reason = reason
-            pos.status = "CLOSED"
-            pos.closed_at_ms = now_utc_ms()
-            self._open_position_ids.discard(pos.position_id)
-            sqlite_store.upsert_paper_position(pos.to_dict())
-            if pos.candidate_id:
-                sqlite_store.update_candidate_paper_execution(
-                    candidate_id=pos.candidate_id,
-                    exit_price=exit_price,
-                    pnl=pos.realised_pnl,
-                    exit_reason=reason,
-                )
-            logger.info(f"[PAPER {reason}] {pos.symbol} {pos.direction} exit={exit_price:.2f} pnl=${pos.realised_pnl:.4f}")
+        if pos.execution_mode != "LIVE_EXCHANGE" and (hit or pos.pending_exit_reason):
+            from collectors.binance_ws import collector
+            self._settle_paper_exit(pos, reason if hit else pos.pending_exit_reason, collector.orderbooks)
 
     async def _execute_live_exit(self, pos: PaperPosition, reason: str, mark: float) -> None:
         """Asynchronously executes an exchange exit order for a live position, awaiting real exchange fill."""

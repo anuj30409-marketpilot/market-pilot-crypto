@@ -114,32 +114,31 @@ class PaperBroker(BaseCryptoBroker):
         orderbooks: Optional[Dict[str, Any]] = None,
     ) -> Optional[OrderExecutionResult]:
         """Closes an open paper position through PaperEngine."""
-        if exit_price is not None and position_id in self.engine._positions:
-            self.engine._positions[position_id].update_mark(exit_price)
-
+        # Caller-provided marks are not executable paper evidence.
         res_dict = await self.engine.close_position(
             position_id=position_id,
             reason=reason,
             orderbooks=orderbooks,
         )
-
-        if not res_dict:
+        if not res_dict or "error" in res_dict:
             return None
 
-        price = float(res_dict.get("exit_price") or 0.0)
-        notional = float(res_dict.get("notional_usdt") or 0.0)
-        qty_base = (notional / price) if price > 0 else 0.0
-
+        qty_base = float(res_dict.get("last_fill_qty") or 0.0)
+        status = (
+            OrderStatus.FILLED if res_dict.get("status") == "CLOSED" and qty_base > 0.0
+            else OrderStatus.PARTIALLY_FILLED if qty_base > 0.0
+            else OrderStatus.NEW
+        )
         return OrderExecutionResult(
             client_order_id=f"CLOSE_{position_id[:8]}",
             exchange_order_id=position_id,
             symbol=res_dict.get("symbol", ""),
-            status=OrderStatus.FILLED,
+            status=status,
             side="SELL" if res_dict.get("direction") == "LONG" else "BUY",
             executed_qty_base=qty_base,
-            avg_fill_price=price,
-            slippage_bps=float(res_dict.get("exit_slippage_bps", 0.0)),
-            fee_usdt=float(res_dict.get("exit_fee_usdt", 0.0)),
+            avg_fill_price=float(res_dict.get("last_fill_price") or 0.0),
+            slippage_bps=0.0,
+            fee_usdt=float(res_dict.get("last_fill_fee") or 0.0),
             position_id=position_id,
             raw_response=res_dict,
         )
@@ -160,7 +159,7 @@ class PaperBroker(BaseCryptoBroker):
         for p in raw_positions:
             entry = float(p.get("entry_price") or 0.0)
             notional = float(p.get("notional_usdt") or 0.0)
-            qty_base = float(p.get("qty_base") or ((notional / entry) if entry > 0 else 0.0))
+            qty_base = float(p["remaining_qty_base"] if "remaining_qty_base" in p else (p.get("qty_base") or ((notional / entry) if entry > 0 else 0.0)))
 
             broker_positions.append(
                 BrokerPosition(
