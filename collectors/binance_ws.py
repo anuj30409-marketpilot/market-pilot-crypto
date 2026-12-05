@@ -45,6 +45,7 @@ class BinanceStreamCollector:
         self.running = False
         self.orderbooks: Dict[str, BoundedOrderbook] = {}
         self.feed_statuses: Dict[str, FeedStatus] = {}
+        self._channel_observed: Dict[tuple, int] = {}
         self.trade_batch: Deque[AggTrade] = deque()
         self._raw_batch_ready: Optional[asyncio.Event] = None
         self.raw_trade_dropped_count = 0
@@ -63,6 +64,17 @@ class BinanceStreamCollector:
                 symbol=upper_sym,
                 state=FeedState.NORMAL
             )
+
+    def get_channel_evidence(self, now_ms: int) -> list:
+        limits = {"depth": 3_000, "mark": 5_000, "futures_candle": 90_000}
+        return [
+            {"symbol": symbol, "channel": channel,
+             "last_received_ms": self._channel_observed.get((symbol, channel)),
+             "status": "MISSING" if (symbol, channel) not in self._channel_observed
+             else "FRESH" if 0 <= now_ms - self._channel_observed[(symbol, channel)] <= max_age
+             else "STALE"}
+            for symbol in self.orderbooks for channel, max_age in limits.items()
+        ]
 
     @property
     def raw_batch_ready(self) -> asyncio.Event:
@@ -226,6 +238,8 @@ class BinanceStreamCollector:
                     # Update derivatives flow (CVD, taker buy ratio, snapshot on close)
                     feed_state_val = self.feed_statuses[symbol].state.value if symbol in self.feed_statuses else "NORMAL"
                     derivatives_engine.handle_candle_update(candle, feed_state_val)
+                    if candle.is_closed:
+                        self._channel_observed[(symbol, "futures_candle")] = received_ms
 
                     if symbol in self.feed_statuses:
                         self._record_feed_activity(symbol, event_time_ms, received_ms)
@@ -256,6 +270,7 @@ class BinanceStreamCollector:
                         bids, asks, update_id, event_time_ms, received_at_ms=received_ms,
                     ):
                         return
+                    self._channel_observed[(symbol, "depth")] = received_ms
                     if symbol in self.feed_statuses:
                         self._record_feed_activity(symbol, event_time_ms, received_ms)
                     # Update Cross-Venue Parity Engine
@@ -270,10 +285,10 @@ class BinanceStreamCollector:
             # 4. Mark Price & Funding stream
             elif "@markprice" in stream_lower:
                 symbol = (payload.get("s") or (stream_name.split("@")[0] if "@" in stream_name else "")).upper()
-                derivatives_engine.handle_mark_price_message(symbol, payload)
-                if symbol in self.feed_statuses:
-                    event_time_ms = payload.get("E", received_ms)
-                    self._record_feed_activity(symbol, event_time_ms, received_ms)
+                if derivatives_engine.handle_mark_price_message(symbol, payload, received_ms=received_ms):
+                    self._channel_observed[(symbol, "mark")] = received_ms
+                    if symbol in self.feed_statuses:
+                        self._record_feed_activity(symbol, int(payload["E"]), received_ms)
 
             # 5. Global Liquidation Stream (!forceOrder@arr)
             elif "forceorder" in stream_lower:
@@ -327,6 +342,12 @@ class BinanceStreamCollector:
             finally:
                 for book in self.orderbooks.values():
                     book.invalidate()
+                for symbol in self.orderbooks:
+                    self._channel_observed.pop((symbol, "depth"), None)
+                    self._channel_observed.pop((symbol, "mark"), None)
+                    tracker = derivatives_engine.trackers.get(symbol)
+                    if tracker:
+                        tracker.mark_received_ms = 0
 
     async def _run_spot_stream(self):
         url = self._build_spot_stream_url()

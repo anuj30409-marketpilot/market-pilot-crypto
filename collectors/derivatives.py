@@ -29,6 +29,8 @@ class SymbolDerivativesTracker:
         self.funding_rate: float = 0.0
         self.funding_interval_hours: int = 8
         self.next_funding_time_ms: int = 0
+        self.mark_event_ms: int = 0
+        self.mark_received_ms: int = 0
         self.open_interest: float = 0.0
         self.open_interest_delta: float = 0.0
         self.oi_history: List[Tuple[int, float]] = []  # (timestamp_ms, oi)
@@ -622,14 +624,27 @@ class DerivativesEngine:
         if tracker and candle.is_closed:
             tracker._update_1h_bar_from_1m(candle)
 
-    def handle_mark_price_message(self, symbol: str, payload: dict):
-        upper = symbol.upper()
-        if upper in self.trackers:
-            mark = float(payload.get("p", payload.get("markPrice", 0.0)))
-            index = float(payload.get("P", payload.get("i", payload.get("indexPrice", 0.0))))
-            funding = float(payload.get("r", payload.get("lastFundingRate", 0.0)))
-            next_funding = int(payload.get("T", payload.get("nextFundingTime", 0)))
-            self.trackers[upper].update_mark_price(mark, index, funding, next_funding)
+    def handle_mark_price_message(self, symbol: str, payload: dict, *, received_ms: int) -> bool:
+        tracker = self.trackers.get(symbol.upper())
+        if tracker is None:
+            return False
+        try:
+            event_ms = int(payload["E"])
+            mark = float(payload["p"])
+            index = float(payload["i"])
+            funding = float(payload["r"])
+            next_funding = int(payload["T"])
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return False
+        if (not all(isfinite(x) for x in (mark, index, funding))
+                or mark <= 0 or index <= 0 or next_funding <= 0
+                or event_ms <= tracker.mark_event_ms or received_ms - event_ms > 5_000
+                or event_ms - received_ms > 1_000):
+            return False
+        tracker.update_mark_price(mark, index, funding, next_funding)
+        tracker.mark_event_ms = event_ms
+        tracker.mark_received_ms = received_ms
+        return True
 
     def handle_candle_update(self, candle: Candle1m, quarantine_state: str = "NORMAL"):
         upper = candle.symbol.upper()

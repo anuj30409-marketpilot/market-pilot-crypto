@@ -212,6 +212,7 @@ class PaperEngine:
         self._positions: Dict[str, PaperPosition] = {}
         self._open_position_ids: set = set()
         self._synced_positions_len: int = 0
+        self._managed_mark_events: Dict[str, int] = {}
         self._lock = asyncio.Lock()
         # Cold-Boot Recovery Grace Window (Auditor Amendment 3)
         self._boot_time_ms = now_utc_ms()
@@ -611,16 +612,30 @@ class PaperEngine:
         while True:
             await asyncio.sleep(1)
             async with self._lock:
+                from collectors.binance_ws import collector
+                now = now_utc_ms()
                 for pos in self._get_open_positions_unlocked():
+                    if pos.execution_mode == "LIVE_EXCHANGE":
+                        continue  # this build has no exchange management authority
                     tracker = derivatives_engine.trackers.get(pos.symbol)
-                    if tracker and tracker.mark_price:
+                    event = getattr(tracker, "mark_event_ms", 0)
+                    received = getattr(tracker, "mark_received_ms", 0)
+                    if (tracker and tracker.mark_price and event > self._managed_mark_events.get(pos.position_id, 0)
+                            and 0 <= now - received <= 5_000 and -1000 <= now - event <= 5_000):
+                        self._managed_mark_events[pos.position_id] = event
                         pos.update_mark(tracker.mark_price)
                         self._check_sl_tp(pos)
-                        if pos.status != "OPEN":
-                            self._open_position_ids.discard(pos.position_id)
-                        if pos.status == "OPEN" and pos.execution_mode != "LIVE_EXCHANGE" and pos.is_liquidated():
-                            from collectors.binance_ws import collector
+                        if pos.status == "OPEN" and pos.is_liquidated():
                             self._settle_paper_exit(pos, "LIQUIDATION_RISK", collector.orderbooks)
+                    elif pos.pending_exit_reason:
+                        self._settle_paper_exit(pos, pos.pending_exit_reason, collector.orderbooks)
+                    elif pos.max_hold_ms:
+                        grace = 15 * 60_000 if pos.opened_at_ms < self._boot_time_ms and now < self._boot_grace_until_ms else 0
+                        if now - pos.opened_at_ms >= int(pos.max_hold_ms * 2.5) + grace:
+                            self._settle_paper_exit(pos, "RUNNER_MAX_HOLD_CEILING", collector.orderbooks)
+                    if pos.status != "OPEN":
+                        self._open_position_ids.discard(pos.position_id)
+                        self._managed_mark_events.pop(pos.position_id, None)
 
     async def run_funding_charger(self):
         """Charge real funding rates at 8-hour UTC settlement boundaries (00:00, 08:00, 16:00 UTC)."""

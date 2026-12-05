@@ -149,6 +149,8 @@ def get_health():
         "expected_feed_count": len(expected),
         "heartbeat_evidence_available": source_available,
         "health_scope": "AGGREGATE_SYMBOL_HEARTBEAT_ONLY",
+        "channel_evidence": collector.get_channel_evidence(now_utc_ms()) if hasattr(collector, "get_channel_evidence") else [],
+        "raw_archive": collector.get_raw_archive_status() if hasattr(collector, "get_raw_archive_status") else None,
     }
 
 
