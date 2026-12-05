@@ -395,11 +395,12 @@ class PaperDispatcher:
         equity_usd: float,
         entry_price: float,
         desk: Optional[str] = None,
+        atr_1h_bps: Optional[float] = None,
     ) -> Tuple[float, float, float, int]:
         """Calculates notional size where total stopped-out dollar loss == 0.25% of equity.
 
         Returns:
-            (notional_usdt, sl_price, tp_price, max_hold_ms)
+            (notional_usdt, sl_pct, tp_pct, max_hold_ms)
         """
         import os
         exec_mode = os.getenv("CRYPTO_EXECUTION_MODE", "PAPER").strip().upper()
@@ -416,6 +417,15 @@ class PaperDispatcher:
 
         sl_pct = profile["sl_pct"]
         tp_pct = profile["tp_pct"]
+        if (
+            strategy_id == "STRAT_QUANT_HTF_SQUEEZE_V1"
+            and atr_1h_bps is not None
+            and math.isfinite(atr_1h_bps)
+            and atr_1h_bps > 0.0
+        ):
+            # Walk-forward validated 1.5x / 3.5x 1h ATR(24) scaling (2026-12-05 audit: OOS 81.5% WR, PF 4.24)
+            sl_pct = round(max(0.35, min(1.50, (1.5 * atr_1h_bps) / 100.0)), 4)
+            tp_pct = round(max(0.80, min(4.00, (3.5 * atr_1h_bps) / 100.0)), 4)
         max_hold_ms = profile["max_hold_ms"]
         leverage = profile.get("leverage", DEFAULT_LEVERAGE)
 
@@ -501,6 +511,7 @@ class PaperDispatcher:
                 "STRAT_SUPERHUMAN_CROSS_VENUE_V1": "SH2_SHADOW_DISCOVERY_ACTIVE_PER_FM5",
                 "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1": "SH3_SHADOW_DISCOVERY_ACTIVE_PER_FM5",
                 "STRAT_SWING_MOMENTUM_V1": "S4_SHADOW_DISCOVERY_ACTIVE_PER_AUDIT_2026_11_23",
+                "STRAT_SUPERHUMAN_SWING_V1": "SH4_SHADOW_DISCOVERY_ACTIVE_PER_AUDIT_2026_12_05",
             }[candidate.strategy_id]
             self._record_dispatch_status(candidate.candidate_id, "SHADOW_RECORDED", reason)
             return {"status": "SHADOW_RECORDED", "reason": reason}
@@ -548,11 +559,25 @@ class PaperDispatcher:
             self._record_dispatch_rejection(candidate.candidate_id, reason)
             return {"status": "REJECTED", "reason": reason}
 
-        # 3. Calculate Risk-as-Loss Position Sizing
+        # 3. Calculate Risk-as-Loss Position Sizing (with 1h ATR(24) scaling for S5 when 1h bars exist)
+        atr_1h_bps = None
+        if strat_id == "STRAT_QUANT_HTF_SQUEEZE_V1" and tracker is not None:
+            bars_1h = list(getattr(tracker, "recent_1h_bars", []) or [])
+            if len(bars_1h) >= 25 and mid_price > 0:
+                trs = []
+                for idx in range(len(bars_1h) - 24, len(bars_1h)):
+                    b = bars_1h[idx]
+                    prev_c = bars_1h[idx - 1]["close"]
+                    trs.append(max(b["high"] - b["low"], abs(b["high"] - prev_c), abs(b["low"] - prev_c)))
+                atr24 = sum(trs) / len(trs) if trs else 0.0
+                if atr24 > 0:
+                    atr_1h_bps = (atr24 / mid_price) * 10000.0
+
         notional_usdt, sl_pct, tp_pct, max_hold_ms = self.calculate_position_size(
             strategy_id=strat_id,
             equity_usd=account_equity,
             entry_price=mid_price,
+            atr_1h_bps=atr_1h_bps,
         )
 
         # Auditor Amendment 2 & P0 Fix: Strict Downward Floor Lot Quantization
@@ -689,15 +714,14 @@ class PaperDispatcher:
                 candidate.candidate_id, strat_id, symbol, direction, desk, notional_usdt, risk_loss_usd, DEFAULT_RISK_PER_TRADE_PCT
             )
 
-            # Strategy execution style (Auditor Amendment 1 & Post-N>=100 Optimization):
-            # All swing/macro strategies (S4, SH4, SH1) use passive MAKER limits (cuts entry fee by 50% to 2.0 bps).
+            # Strategy execution style (2026-12-05 Peer-Reviewed Audit):
+            # High-conviction momentum breakouts (SH1 1.60z CVD impulse, S5 1h vol squeeze breakout)
+            # execute as immediate TAKER orders to avoid 2.0s passive-limit adverse-selection expiry.
             MAKER_STRATEGIES = {
                 "STRAT_FUNDING_REVERSION_V1",
                 "STRAT_SUPERHUMAN_SWING_V1",
-                "STRAT_SUPERHUMAN_MACRO_REGIME_V1",
                 "STRAT_SWING_MOMENTUM_V1",
                 "STRAT_ORDERBOOK_MOMENTUM_V1",
-                "STRAT_QUANT_HTF_SQUEEZE_V1",
             }
             order_type = "MAKER" if strat_id in MAKER_STRATEGIES else "TAKER"
 

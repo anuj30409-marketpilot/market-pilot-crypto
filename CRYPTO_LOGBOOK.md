@@ -1351,3 +1351,19 @@ ow Forward-Walk Discovery Analytics Engine (Audited & Shipped)
   5. `scripts/test_crypto_pilot_cli.py` & `README.md`: Added offline-safe contract tests and updated CLI docs.
 - **Verification:** Enabled local `core.hooksPath=.githooks` via `./mpc install-hooks`, verified `./mpc doctor`, exercised `.githooks/pre-commit` live during local commit, and verified `.githooks/pre-push` end-to-end (`./mpc check --full` + `./mpc preflight --local-only`).
 - **Deployment Status:** LOCAL ONLY, NOT DEPLOYED per `INV-OPS-001`.
+
+
+### 2026-12-05 (Part 3): Peer-Reviewed Performance Audit — S5 ATR-Scaled SL/TP, SH4 Shadow Quarantine, SH1/S5 Taker Breakout Execution & S1 Crash Fix (Approved by User; INV-OPS-001 compliant)
+- **Context & Live VM2 Forensic Audit (`EPOCH_4`, `N=178` closed trades; 68-day walk-forward on `193,698` VM2 Futures 1m bars; peer-reviewed by independent `research` subagent):**
+  1. **Hidden Quant Circuit Breaker Lockout:** `S5` (`STRAT_QUANT_HTF_SQUEEZE_V1`) generated 7 valid signals since Nov 23 (600 real 1h bar closes, 0 data-gap rejects), but 6 of 7 were silently rejected by `CIRCUIT_BREAKER_ACTIVE_QUANT` after old `S4` losses pushed Quant all-time drawdown to `8.06% >= 8.0%`.
+  2. **68-Day Walk-Forward (`IS=34d`, `OOS=34d`):** `S5` with `1.5x / 3.5x` 1h ATR(24) SL/TP + existing 3-tier ratchet achieved `IS: N=24, 54.2% WR, +26.0 bps, PF 1.63` and `OOS: N=27, 81.5% WR, +66.2 bps (1x) / +60.2 bps (2x), PF 4.24 (1x) / 3.79 (2x)`.
+  3. **`SH4` Structural Bleed:** `SH4` (`STRAT_SUPERHUMAN_SWING_V1`) lost `-$176.71` (`-$18.69` gross, `43.7%` WR, `N=71`) in `EPOCH_4` (`OVERMIND N=128 >= 100`, FM-5 freeze satisfied) and failed 68d walk-forward even with ATR stops (`PF 0.58` IS / `0.90` OOS).
+  4. **Breakout Passive-Limit Adverse Selection:** `SH1` (`+$81.39` net, `+$211.14` gross, `52.6%` WR) and `S5` were routed through `observe_limit_fill()` (`2.0s` expiry + `4.0 bps` taker fee), exposing momentum breakouts to adverse selection.
+  5. **`S1` Latent Crash Bug:** `strategies/funding_reversion.py:89,92` referenced undefined `rejections` (`NameError`) and hardcoded `conversion_rate_applied=89.50`.
+- **Changes Applied:**
+  1. `paper/dispatcher.py`: Added 1h ATR(24)-scaled `1.5x / 3.5x` SL/TP (`0.35%–1.50%` SL, `0.80%–4.00%` TP, fallback `0.75% / 1.80%`) for `S5`; routed `SH4` `DISCOVERY` to `SHADOW_RECORDED` (`SH4_SHADOW_DISCOVERY_ACTIVE_PER_AUDIT_2026_12_05`); removed `SH1` and `S5` from `MAKER_STRATEGIES` so breakouts execute immediately as `TAKER`.
+  2. `storage/registry.py`: Updated `RUNTIME_STRATEGY_POLICY["STRAT_SUPERHUMAN_SWING_V1"]` from `PAPER` to `DISCOVERY`.
+  3. `strategies/funding_reversion.py`: Fixed `rejections` -> `rejection_codes` (`NameError`) and replaced hardcoded `89.50` FX rate with `currency_service.get_rate("MARKET")`.
+  4. `scripts/test_audit_2026_12_05_fixes.py`, `scripts/test_strategy_runtime_authority.py`, `scripts/test_cross_desk_mutex.py`, `scripts/test_track1_execution_safety.py`: Added 5 regression tests and updated active Overmind test fixtures to `SH1`.
+- **Verification:** `deploy/run_offline_crypto_tests.py`: **302 passed, 0 failed**; `scripts/test_quant_invariants.py`: **7/7 invariants passed (100%)**.
+- **Deployment Status:** LOCAL ONLY, committed & pushed to GitHub `origin/main`, NOT DEPLOYED to VM2 per `INV-OPS-001`. Upon user `"deploy now"`, deploy to VM2 and reset Quant's tripped circuit breaker (`crypto_circuit_breakers` / equity peak baseline) so `S5` resumes trading cleanly.

@@ -43,7 +43,7 @@ def registry(tmp_path):
     (SH1, "1.0.0", "OVERMIND", "PAPER"),
     (SH2, "1.0.0", "OVERMIND", "DISCOVERY"),
     (SH3, "1.0.0", "OVERMIND", "DISCOVERY"),
-    (SH4, "2.0.0", "OVERMIND", "PAPER"),
+    (SH4, "2.0.0", "OVERMIND", "DISCOVERY"),
 ])
 def test_existing_routes_are_ceiling_not_grant(registry, sid, version, desk, route):
     assert registry.runtime_route(sid, version, desk)[0] == "REJECTED"

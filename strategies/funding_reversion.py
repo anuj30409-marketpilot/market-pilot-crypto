@@ -13,6 +13,7 @@ from typing import Optional, Tuple, List, Any
 from core.contracts import DerivativesState, OrderbookSnapshot, CandidateRecord
 from core.regime import MarketRegime
 from core.clock import now_utc_ms, ms_to_iso
+from config.currency import currency_service
 
 
 STRATEGY_ID = "STRAT_FUNDING_REVERSION_V1"
@@ -86,10 +87,10 @@ def evaluate_funding_reversion(
         ema_slow = _ema(c_15m, EMA_SLOW_15M)
         if ema_fast is not None and ema_slow is not None:
             if is_long and ema_fast < ema_slow:
-                rejections.append("REJECT_OPPOSING_HTF_TREND")
+                rejection_codes.append("REJECT_OPPOSING_HTF_TREND")
                 is_long = False
             elif is_short and ema_fast > ema_slow:
-                rejections.append("REJECT_OPPOSING_HTF_TREND")
+                rejection_codes.append("REJECT_OPPOSING_HTF_TREND")
                 is_short = False
 
     cvd_z = getattr(deriv, "cvd_notional_usd_zscore", 0.0)
@@ -157,7 +158,7 @@ def evaluate_funding_reversion(
         expected_net_edge_bps=expected_net_edge_bps,
         regime=deriv.regime,
         rejection_codes=rejection_codes,
-        conversion_rate_applied=89.50,
+        conversion_rate_applied=currency_service.get_rate("MARKET"),
         research_venue="BINANCE",
         execution_venue="DELTA_INDIA",
         hypothetical_entry=hypothetical_entry,
