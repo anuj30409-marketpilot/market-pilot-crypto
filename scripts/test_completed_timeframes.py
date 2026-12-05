@@ -57,3 +57,47 @@ def test_15m_uses_latest_contiguous_final_buckets_and_ignores_future_receipts():
     assert resample_finalized_15m(tracker, decision)[0] == [100]
     assert resample_finalized_15m(tracker, decision + 1)[0] == [100, 100, 100]
     assert resample_finalized_15m(tracker, hour + HOUR_MS)[0] == []
+
+
+def test_rest_backfill_widens_only_when_recent_durable_finals_have_holes(monkeypatch, tmp_path):
+    from collectors import kline_rest_fallback as rest
+    from storage.sqlite_store import SQLiteStore
+
+    store = SQLiteStore(tmp_path / "audit.db")
+    poller = rest.KlineRestFallback()
+    hour = 12 * HOUR_MS
+    now = hour + 30 * MINUTE_MS + 1
+    monkeypatch.setattr(rest, "sqlite_store", store)
+    monkeypatch.setattr(rest, "now_utc_ms", lambda: now)
+    assert poller._recent_kline_limit("BTCUSDT", "FUTURES") == 31
+    for minute in range(29):
+        assert store.upsert_candle(final_minute(hour, minute), source="BINANCE_WS")
+    assert poller._recent_kline_limit("BTCUSDT", "FUTURES") == 3
+    assert poller._recent_kline_limit("BTCUSDT", "SPOT") == 31
+
+
+async def test_hour_repair_is_throttled_and_skipped_after_contiguous_coverage(monkeypatch):
+    from types import SimpleNamespace
+    from collectors import kline_rest_fallback as rest
+
+    poller = rest.KlineRestFallback()
+    poller.symbols = ["BTCUSDT"]
+    tracker = SymbolDerivativesTracker("BTCUSDT")
+    now = [40 * HOUR_MS + 5_000]
+    refreshes = []
+
+    async def refresh(symbol):
+        refreshes.append(symbol)
+
+    monkeypatch.setattr(rest, "derivatives_engine", SimpleNamespace(
+        trackers={"BTCUSDT": tracker}, refresh_authoritative_closed_hours=refresh,
+    ))
+    monkeypatch.setattr(rest, "now_utc_ms", lambda: now[0])
+    await poller._repair_hour_gaps()
+    await poller._repair_hour_gaps()
+    assert refreshes == ["BTCUSDT"]
+    latest_closed = 39 * HOUR_MS
+    tracker.recent_1h_bars = [{"open_time_ms": latest_closed - index * HOUR_MS} for index in range(26)]
+    now[0] += MINUTE_MS + 1
+    await poller._repair_hour_gaps()
+    assert refreshes == ["BTCUSDT"]
