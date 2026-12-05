@@ -237,3 +237,11 @@ def test_quant_epoch5_drawdown_baseline_unblocks_s5_without_phantom_capital(tmp_
     )
     assert not allowed2
     assert "CIRCUIT_BREAKER_TOTAL_DD" in reason2
+
+
+def test_ml_challenger_profiles_align_sh1_and_s5_taker_costs():
+    from ml.feature_store import _CHALLENGER_PROFILES
+
+    assert "STRAT_QUANT_HTF_SQUEEZE_V1" in _CHALLENGER_PROFILES
+    assert _CHALLENGER_PROFILES["STRAT_QUANT_HTF_SQUEEZE_V1"]["entry_fee_bps"] == 4.0
+    assert _CHALLENGER_PROFILES["STRAT_SUPERHUMAN_MACRO_REGIME_V1"]["entry_fee_bps"] == 4.0

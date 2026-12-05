@@ -311,6 +311,7 @@ class MicrostructuralFeatureStore:
             "STRAT_SWING_MOMENTUM_V1",
             "STRAT_SUPERHUMAN_MACRO_REGIME_V1",
             "STRAT_SUPERHUMAN_SWING_V1",
+            "STRAT_QUANT_HTF_SQUEEZE_V1",
         )
         conn = self._connect_ro()
         try:
@@ -319,6 +320,7 @@ class MicrostructuralFeatureStore:
             disp_expr = "c.dispatch_status" if "dispatch_status" in cols else "NULL"
             dir_expr = "c.direction" if "direction" in cols else "NULL"
 
+            strat_placeholders = ", ".join("?" for _ in eligible_strats)
             has_pos = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='crypto_paper_positions'"
             ).fetchone() is not None
@@ -336,7 +338,7 @@ class MicrostructuralFeatureStore:
                         p.closed_at_ms AS pos_closed_at_ms
                     FROM crypto_candidate_ledger c
                     LEFT JOIN crypto_paper_positions p ON p.candidate_id = c.candidate_id
-                    WHERE c.strategy_id IN (?, ?, ?)
+                    WHERE c.strategy_id IN ({strat_placeholders})
                       AND c.timestamp_ms >= ?
                       AND c.candidate_id NOT LIKE 'TEST-%'
                       AND ({sig_expr} = 'ACCEPT' OR c.decision_reason LIKE '%DISPATCH_REJECT%')
@@ -352,7 +354,7 @@ class MicrostructuralFeatureStore:
                         c.expected_edge_bps, c.estimated_cost_bps, c.expected_net_edge_bps,
                         c.actual_paper_entry, c.actual_paper_exit, c.actual_pnl
                     FROM crypto_candidate_ledger c
-                    WHERE c.strategy_id IN (?, ?, ?)
+                    WHERE c.strategy_id IN ({strat_placeholders})
                       AND c.timestamp_ms >= ?
                       AND c.candidate_id NOT LIKE 'TEST-%'
                       AND ({sig_expr} = 'ACCEPT' OR c.decision_reason LIKE '%DISPATCH_REJECT%')
@@ -1078,9 +1080,10 @@ def _next_modeled_entry_index(ts_arr: np.ndarray, candidate_ts_ms: int) -> Optio
 
 # Strategy-aligned swing profiles matching paper/dispatcher.py & paper/paper_engine.py
 _CHALLENGER_PROFILES = {
-    "STRAT_SWING_MOMENTUM_V1": {"sl_bps": 60.0, "tp_bps": 160.0, "max_hold_ms": 5 * 3600 * 1000, "entry_adverse_bps": 1.0},
-    "STRAT_SUPERHUMAN_SWING_V1": {"sl_bps": 60.0, "tp_bps": 160.0, "max_hold_ms": 5 * 3600 * 1000, "entry_adverse_bps": 1.0},
-    "STRAT_SUPERHUMAN_MACRO_REGIME_V1": {"sl_bps": 75.0, "tp_bps": 200.0, "max_hold_ms": 4 * 3600 * 1000, "entry_adverse_bps": 2.0},
+    "STRAT_SWING_MOMENTUM_V1": {"sl_bps": 60.0, "tp_bps": 160.0, "max_hold_ms": 5 * 3600 * 1000, "entry_fee_bps": 2.0, "entry_adverse_bps": 1.0},
+    "STRAT_SUPERHUMAN_SWING_V1": {"sl_bps": 60.0, "tp_bps": 160.0, "max_hold_ms": 5 * 3600 * 1000, "entry_fee_bps": 2.0, "entry_adverse_bps": 1.0},
+    "STRAT_SUPERHUMAN_MACRO_REGIME_V1": {"sl_bps": 75.0, "tp_bps": 200.0, "max_hold_ms": 4 * 3600 * 1000, "entry_fee_bps": 4.0, "entry_adverse_bps": 2.0},
+    "STRAT_QUANT_HTF_SQUEEZE_V1": {"sl_bps": 75.0, "tp_bps": 180.0, "max_hold_ms": 24 * 3600 * 1000, "entry_fee_bps": 4.0, "entry_adverse_bps": 1.0},
 }
 _RATCHET_TIERS = ((80.0, 35.0), (95.0, 60.0), (140.0, 100.0))
 
@@ -1108,8 +1111,8 @@ def _simulate_ratchet_swing_outcome(
     max_hold_ms = prof["max_hold_ms"]
     ceiling_ms = min(int(max_hold_ms * 2.5), 24 * 3600 * 1000)
 
-    # Maker entry: 2.0 bps fee + modeled adverse selection
-    entry_cost_bps = 2.0 + prof["entry_adverse_bps"]
+    # Strategy-aligned entry cost: Taker (4.0 bps) for breakout strategies (SH1, S5), Maker (2.0 bps) for passive swing
+    entry_cost_bps = prof.get("entry_fee_bps", 2.0) + prof["entry_adverse_bps"]
     stop_bps = -sl_bps
     is_long = direction == "LONG"
 
