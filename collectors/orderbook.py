@@ -3,7 +3,8 @@
 Maintains bounded top-20 bid/ask levels in-memory to keep RAM bounded (<30 MB).
 Computes Microprice, spread bps, and multi-tier depth imbalances.
 """
-from typing import Dict, List, Tuple
+from math import isfinite
+from typing import Dict, List, Optional
 from core.contracts import OrderbookSnapshot
 from core.clock import now_utc_ms
 
@@ -18,18 +19,84 @@ class BoundedOrderbook:
         self.asks: Dict[float, float] = {}
         self.last_update_id: int = 0
         self.last_event_time_ms: int = 0
+        self.last_received_at_ms: int = 0
+        self._verified_exchange_snapshot = False
 
-    def apply_snapshot(self, bids: List[List[str]], asks: List[List[str]], last_update_id: int, event_time_ms: int = 0):
-        """Initializes or resets orderbook from REST/WS full snapshot."""
-        self.bids = {float(p): float(q) for p, q in bids if float(q) > 0}
-        self.asks = {float(p): float(q) for p, q in asks if float(q) > 0}
+    def invalidate(self) -> None:
+        """Drop liquidity, retaining the last accepted clock/ID watermark."""
+        self.bids.clear()
+        self.asks.clear()
+        self.last_received_at_ms = 0
+        self._verified_exchange_snapshot = False
+
+    @staticmethod
+    def _parse_levels(levels: List[List[str]]) -> Dict[float, float]:
+        parsed: Dict[float, float] = {}
+        for raw_price, raw_qty in levels:
+            price, qty = float(raw_price), float(raw_qty)
+            if not isfinite(price) or not isfinite(qty) or price <= 0 or qty < 0:
+                raise ValueError("Invalid book level")
+            if qty > 0:
+                if price in parsed:
+                    raise ValueError("Duplicate price in book side")
+                parsed[price] = qty
+        return parsed
+
+    def apply_snapshot(
+        self, bids: List[List[str]], asks: List[List[str]], last_update_id: int,
+        event_time_ms: int = 0, *, received_at_ms: Optional[int] = None,
+    ) -> bool:
+        """Replace the bounded book atomically; explicit receipt requires exchange evidence."""
+        verified = received_at_ms is not None
+        if verified and (
+            type(event_time_ms) is not int or event_time_ms <= 0
+            or type(received_at_ms) is not int or received_at_ms <= 0
+            or type(last_update_id) is not int or last_update_id <= 0
+        ):
+            self.invalidate()
+            return False
+        received = received_at_ms if verified else now_utc_ms()
+        if last_update_id <= self.last_update_id or (
+            self.last_event_time_ms and event_time_ms < self.last_event_time_ms
+        ):
+            return False
+        if verified and not -1_000 <= received - event_time_ms <= 3_000:
+            self.invalidate()
+            return False
+        try:
+            parsed_bids, parsed_asks = self._parse_levels(bids), self._parse_levels(asks)
+            if not parsed_bids or not parsed_asks or max(parsed_bids) >= min(parsed_asks):
+                raise ValueError("Empty, locked or crossed book")
+        except (TypeError, ValueError, OverflowError):
+            self.invalidate()
+            return False
+
+        self.bids, self.asks = parsed_bids, parsed_asks
         self.last_update_id = last_update_id
-        if event_time_ms > 0:
-            self.last_event_time_ms = event_time_ms
+        self.last_event_time_ms = event_time_ms
+        self.last_received_at_ms = received
+        self._verified_exchange_snapshot = verified
         self._prune()
+        return True
+
+    def get_executable_snapshot(
+        self, *, now_ms: Optional[int] = None, max_age_ms: int = 3_000,
+    ) -> OrderbookSnapshot:
+        """Fail closed when exchange or local receipt time is absent or stale."""
+        current = now_ms if now_ms is not None else now_utc_ms()
+        if not self._verified_exchange_snapshot or not (
+            0 <= current - self.last_received_at_ms <= max_age_ms
+            and -1_000 <= current - self.last_event_time_ms <= max_age_ms
+        ):
+            raise ValueError(f"Orderbook {self.symbol} lacks fresh exchange evidence")
+        return self.get_snapshot()
 
     def apply_diff(self, bids: List[List[str]], asks: List[List[str]], final_update_id: int, event_time_ms: int):
-        """Applies incremental depth update."""
+        """Apply a diagnostic-only incremental update, never executable liquidity."""
+        if final_update_id <= self.last_update_id or event_time_ms < self.last_event_time_ms:
+            return
+        self._verified_exchange_snapshot = False
+        self.last_received_at_ms = now_utc_ms()
         for p_str, q_str in bids:
             price = float(p_str)
             qty = float(q_str)
@@ -60,7 +127,7 @@ class BoundedOrderbook:
             sorted_asks = sorted(self.asks.items(), key=lambda x: x[0])[:self.max_levels]
             self.asks = dict(sorted_asks)
 
-    def get_snapshot(self, received_ms: int = 0) -> OrderbookSnapshot:
+    def get_snapshot(self) -> OrderbookSnapshot:
         """Computes current orderbook metrics including microprice and depth imbalance."""
         if not self.bids or not self.asks:
             raise ValueError(f"Orderbook {self.symbol} is uninitialized")
@@ -70,6 +137,8 @@ class BoundedOrderbook:
 
         best_bid, best_bid_qty = sorted_bids[0]
         best_ask, best_ask_qty = sorted_asks[0]
+        if best_bid >= best_ask:
+            raise ValueError(f"Orderbook {self.symbol} is locked or crossed")
         mid_price = (best_bid + best_ask) / 2.0
         spread = best_ask - best_bid
         spread_bps = (spread / mid_price) * 10000.0 if mid_price > 0 else 0.0
@@ -127,5 +196,5 @@ class BoundedOrderbook:
             imbalance_20=imbalance_20,
             update_id=self.last_update_id,
             event_time_ms=self.last_event_time_ms,
-            received_at_ms=received_ms or now_utc_ms()
+            received_at_ms=self.last_received_at_ms
         )

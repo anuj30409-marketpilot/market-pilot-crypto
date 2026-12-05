@@ -188,14 +188,17 @@ class BinanceStreamCollector:
                     bids = payload.get("b", [])
                     asks = payload.get("a", [])
                     update_id = payload.get("u", 0)
-                    event_time_ms = payload.get("E", received_ms)
-                    self.orderbooks[symbol].apply_snapshot(bids, asks, update_id, event_time_ms)
+                    event_time_ms = payload.get("E")
+                    if not self.orderbooks[symbol].apply_snapshot(
+                        bids, asks, update_id, event_time_ms, received_at_ms=received_ms,
+                    ):
+                        return
                     if symbol in self.feed_statuses:
                         self._record_feed_activity(symbol, event_time_ms, received_ms)
                     # Update Cross-Venue Parity Engine
                     try:
                         from execution.parity import parity_engine
-                        snap = self.orderbooks[symbol].get_snapshot()
+                        snap = self.orderbooks[symbol].get_executable_snapshot()
                         if snap.mid_price > 0:
                             parity_engine.update_binance_price(symbol, snap.mid_price, snap.best_bid, snap.best_ask, event_time_ms)
                     except Exception:
@@ -260,9 +263,15 @@ class BinanceStreamCollector:
                         msg = await ws.recv()
                         await self._handle_message(msg, is_spot=False)
             except Exception as e:
+                # Invalidate before the reconnect delay.
+                for book in self.orderbooks.values():
+                    book.invalidate()
                 if self.running:
                     logger.error(f"Futures WebSocket error: {e}. Reconnecting in 5 seconds...")
                     await asyncio.sleep(5)
+            finally:
+                for book in self.orderbooks.values():
+                    book.invalidate()
 
     async def _run_spot_stream(self):
         url = self._build_spot_stream_url()
