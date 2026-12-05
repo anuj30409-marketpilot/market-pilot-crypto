@@ -129,3 +129,16 @@ def test_restore_fingerprint_catches_changes_in_receipts_but_allows_empty_schema
     with closing(live._get_connection()) as conn, conn:
         conn.execute("UPDATE crypto_paper_funding_receipts SET charge_usdt=.8")
     assert snapshot() != booked
+
+
+def test_vm2_gate_needs_operator_boundary_as_well_as_paper_identity():
+    from deploy.vm2_crypto_readiness import validate_runtime_attestation
+
+    sha = "a" * 40
+    with pytest.raises(SystemExit, match="operator boundary"):
+        validate_runtime_attestation({"revision": sha, "paper_only": True}, sha)
+    with pytest.raises(SystemExit, match="running revision"):
+        validate_runtime_attestation({"revision": "b" * 40, "paper_only": True,
+                                      "operator_auth_configured": True}, sha)
+    validate_runtime_attestation({"revision": sha, "paper_only": True,
+                                  "operator_auth_configured": True}, sha)

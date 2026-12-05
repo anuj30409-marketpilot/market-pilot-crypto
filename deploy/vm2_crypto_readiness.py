@@ -52,6 +52,13 @@ def audit_ledger(path):
     return {"open_or_unclassified_positions": row[0], "live_execution_rows": row[1], "unresolved_recovery": unresolved}
 
 
+def validate_runtime_attestation(runtime, expected):
+    if not isinstance(runtime, dict) or runtime.get("paper_only") is not True or runtime.get("revision") != expected:
+        raise SystemExit("Release held: Paper-only mode and running revision not both proven")
+    if runtime.get("operator_auth_configured") is not True:
+        raise SystemExit("Release held: the running Crypto operator boundary is not configured")
+
+
 def main(expected):
     if not re.fullmatch(r"[0-9a-f]{40}", expected):
         raise SystemExit("Expected an exact 40-character Git pin")
@@ -68,9 +75,9 @@ def main(expected):
     if run("git", "-C", str(APP), "status", "--porcelain", "--untracked-files=no"):
         raise SystemExit("Release held: tracked Crypto checkout is dirty")
     runtime = current_runtime_attestation()
-    if not isinstance(runtime, dict) or runtime.get("paper_only") is not True or runtime.get("revision") != expected:
-        raise SystemExit("Release held: Paper-only mode and running revision not both proven")
-    result = {"service": UNIT, "revision": expected, "paper_only": True, **audit_ledger(APP / "data" / "crypto_research.db")}
+    validate_runtime_attestation(runtime, expected)
+    result = {"service": UNIT, "revision": expected, "paper_only": True,
+              "operator_auth_configured": True, **audit_ledger(APP / "data" / "crypto_research.db")}
     print(json.dumps(result, sort_keys=True))
 
 
