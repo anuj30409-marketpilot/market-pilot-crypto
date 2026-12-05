@@ -12,7 +12,9 @@ Designed for ultra-low memory usage (<150 MB RAM) and CPU efficiency on 1 GB VMs
 """
 import asyncio
 import logging
-from typing import Dict, List, Optional
+from collections import deque
+from itertools import islice
+from typing import Deque, Dict, Optional
 import websockets
 try:
     import orjson
@@ -25,7 +27,7 @@ from core.state_machine import FeedStatus, FeedState
 from collectors.orderbook import BoundedOrderbook
 from collectors.derivatives import derivatives_engine
 from storage.sqlite_store import sqlite_store
-from storage.parquet_store import parquet_store
+from storage.parquet_store import parquet_store, valid_archive_trade
 
 logger = logging.getLogger("binance_ws")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -33,14 +35,22 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 FEED_FLUSH_INTERVAL_SECONDS = 5.0
+RAW_BATCH_SIZE = 256
+RAW_QUEUE_LIMIT = 4_096
+RAW_FLUSH_INTERVAL_SECONDS = 5.0
+RAW_DRAIN_TIMEOUT_SECONDS = 5.0
 
 class BinanceStreamCollector:
     def __init__(self):
         self.running = False
         self.orderbooks: Dict[str, BoundedOrderbook] = {}
         self.feed_statuses: Dict[str, FeedStatus] = {}
-        self.trade_batch: List[AggTrade] = []
-        self._trade_batch_lock: Optional[asyncio.Lock] = None
+        self.trade_batch: Deque[AggTrade] = deque()
+        self._raw_batch_ready: Optional[asyncio.Event] = None
+        self.raw_trade_dropped_count = 0
+        self.raw_trade_invalid_count = 0
+        self.raw_trade_failed_flushes = 0
+        self.raw_trade_last_success_ms = 0
         self._dirty_feeds: set = set()
         self._last_flushed_states: Dict[str, tuple] = {}
         
@@ -55,10 +65,60 @@ class BinanceStreamCollector:
             )
 
     @property
-    def trade_batch_lock(self) -> asyncio.Lock:
-        if self._trade_batch_lock is None:
-            self._trade_batch_lock = asyncio.Lock()
-        return self._trade_batch_lock
+    def raw_batch_ready(self) -> asyncio.Event:
+        if self._raw_batch_ready is None:
+            self._raw_batch_ready = asyncio.Event()
+        return self._raw_batch_ready
+
+    def get_raw_archive_status(self) -> dict:
+        return {
+            "buffered": len(self.trade_batch),
+            "buffer_limit": RAW_QUEUE_LIMIT,
+            "dropped": self.raw_trade_dropped_count,
+            "invalid": self.raw_trade_invalid_count,
+            "failed_flushes": self.raw_trade_failed_flushes,
+            "last_success_ms": self.raw_trade_last_success_ms,
+        }
+
+    def _queue_raw_trade(self, trade: AggTrade) -> None:
+        if not valid_archive_trade(trade):
+            self.raw_trade_invalid_count += 1
+            return
+        if len(self.trade_batch) >= RAW_QUEUE_LIMIT:
+            # Degrade only the raw research archive, not market/risk/control messages.
+            self.raw_trade_dropped_count += 1
+            if self.raw_trade_dropped_count == 1 or self.raw_trade_dropped_count % 1000 == 0:
+                logger.error("Raw archive buffer full; dropped count=%s", self.raw_trade_dropped_count)
+            return
+        self.trade_batch.append(trade)
+        if len(self.trade_batch) >= RAW_BATCH_SIZE:
+            self.raw_batch_ready.set()
+
+    async def _flush_raw_once(self) -> None:
+        if not self.trade_batch:
+            return
+        batch = list(islice(self.trade_batch, RAW_BATCH_SIZE))
+        # A single writer holds the FIFO prefix until the executor acknowledges publication.
+        await asyncio.get_running_loop().run_in_executor(None, parquet_store.write_agg_trades_batch, batch)
+        for _ in batch:
+            self.trade_batch.popleft()
+        self.raw_trade_last_success_ms = now_utc_ms()
+
+    async def _run_raw_archive(self) -> None:
+        while self.running or self.trade_batch:
+            if self.running and len(self.trade_batch) < RAW_BATCH_SIZE:
+                try:
+                    await asyncio.wait_for(self.raw_batch_ready.wait(), RAW_FLUSH_INTERVAL_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
+                self.raw_batch_ready.clear()
+            try:
+                await self._flush_raw_once()
+            except Exception:
+                self.raw_trade_failed_flushes += 1
+                if self.raw_trade_failed_flushes == 1 or self.raw_trade_failed_flushes % 10 == 0:
+                    logger.exception("Raw archive write failed; retaining %s buffered records", len(self.trade_batch))
+                await asyncio.sleep(1)
 
     def _record_feed_activity(self, symbol: str, event_time_ms: int, received_ms: int) -> None:
         """Update in-memory feed status every tick; flush SQLite on transition or batch cadence."""
@@ -179,16 +239,10 @@ class BinanceStreamCollector:
                     price=float(payload.get("p")),
                     quantity=float(payload.get("q")),
                     is_buyer_maker=bool(payload.get("m")),
-                    event_time_ms=payload.get("E", received_ms),
+                    event_time_ms=payload.get("E", 0),
                     received_at_ms=received_ms
                 )
-                async with self.trade_batch_lock:
-                    self.trade_batch.append(trade)
-                    if len(self.trade_batch) >= 200:
-                        batch_to_write = list(self.trade_batch)
-                        self.trade_batch.clear()
-                        # Non-blocking parquet write offloaded to executor
-                        asyncio.get_running_loop().run_in_executor(None, parquet_store.write_agg_trades_batch, batch_to_write)
+                self._queue_raw_trade(trade)
 
             # 3. Depth snapshot / diff
             elif "@depth" in stream_lower:
@@ -237,23 +291,15 @@ class BinanceStreamCollector:
             logger.error(f"Error handling message: {e}")
 
     async def _flush_periodically(self):
-        """Flushes dirty feed statuses every 5s and buffered agg trades every 30s."""
-        ticks = 0
+        """Flush dirty feed statuses independently of the raw archive writer."""
         while self.running:
             await asyncio.sleep(FEED_FLUSH_INTERVAL_SECONDS)
-            ticks += 1
             loop = asyncio.get_running_loop()
             if self._dirty_feeds:
                 try:
                     await loop.run_in_executor(None, self.flush_feed_statuses_sync)
                 except Exception as e:
                     logger.warning(f"Feed status batch flush error: {e}")
-            if ticks % 6 == 0:
-                async with self.trade_batch_lock:
-                    if self.trade_batch:
-                        batch_to_write = list(self.trade_batch)
-                        self.trade_batch.clear()
-                        await loop.run_in_executor(None, parquet_store.write_agg_trades_batch, batch_to_write)
 
     async def _run_futures_stream(self):
         url = self._build_futures_stream_url()
@@ -305,13 +351,23 @@ class BinanceStreamCollector:
     async def run(self):
         self.running = True
         flush_task = asyncio.create_task(self._flush_periodically())
+        raw_task = asyncio.create_task(self._run_raw_archive())
         try:
             await asyncio.gather(
                 self._run_futures_stream(),
                 self._run_spot_stream(),
             )
         finally:
+            self.running = False
+            self.raw_batch_ready.set()
             flush_task.cancel()
+            await asyncio.gather(flush_task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.shield(raw_task), RAW_DRAIN_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                logger.error("Raw archive drain timed out; %s records not acknowledged", len(self.trade_batch))
+                raw_task.cancel()
+                await asyncio.gather(raw_task, return_exceptions=True)
             self.flush_feed_statuses_sync()
 
 collector = BinanceStreamCollector()
