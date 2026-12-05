@@ -383,6 +383,16 @@ class SQLiteStore:
 
             conn.commit()
 
+    def count_finalized_minutes(self, symbol: str, market_type: str, start_ms: int, end_ms: int) -> int:
+        """Count durably finalized canonical minutes on a bounded UTC interval."""
+        with self._get_connection() as conn:
+            row = conn.execute("""
+                SELECT COUNT(*) FROM crypto_candle_provenance
+                WHERE symbol = ? AND market_type = ? AND is_closed = 1
+                AND open_time_ms >= ? AND open_time_ms < ?
+            """, (symbol, market_type, start_ms, end_ms)).fetchone()
+            return int(row[0])
+
     def upsert_candle(self, c: Candle1m, *, source: str) -> bool:
         """Store one canonical observation. Only accepted observations may update live features."""
         values = (c.open, c.high, c.low, c.close, c.volume, c.quote_volume,

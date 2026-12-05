@@ -173,13 +173,13 @@ def test_1h_bar_aggregation_and_intra_minute_volume_replacement():
             trades_count=100,
             taker_buy_base_volume=cum_vol * 0.55,
             taker_buy_quote_volume=cum_vol * 0.55 * cl,
-            event_time_ms=base_hour_ms + 30_000,
-            received_at_ms=base_hour_ms + 30_001,
+            event_time_ms=base_hour_ms + (59_999 if closed else 30_000),
+            received_at_ms=base_hour_ms + (60_000 if closed else 30_001),
             is_closed=closed,
         ))
 
     # Minute 1 and Minute 59 (closed): verify intra-minute replacement didn't double-count Minute 0
-    for m_idx, vol, cl, closed in [(1, 5.0, 80_050.0, True), (59, 8.0, 80_100.0, True)]:
+    for m_idx, vol, cl, closed in [(1, 5.0, 80_050.0, True)] + [(m, 0.0, 80_050.0, True) for m in range(2, 59)] + [(59, 8.0, 80_100.0, True)]:
         om = base_hour_ms + (m_idx * 60_000)
         tracker.update_from_candle(Candle1m(
             symbol="BTCUSDT",

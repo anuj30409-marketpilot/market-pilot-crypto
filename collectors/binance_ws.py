@@ -156,6 +156,8 @@ class BinanceStreamCollector:
                 last_open = (tracker.last_spot_candle_time_ms if is_spot else tracker.last_candle_time_ms) if tracker else 0
                 # Retain a late final in storage, but never rewind the live indicators.
                 if candle.open_time_ms < last_open:
+                    if not is_spot:
+                        derivatives_engine.handle_late_candle_final(candle)
                     return
 
                 if is_spot:

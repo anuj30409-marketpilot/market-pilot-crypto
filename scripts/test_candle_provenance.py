@@ -51,10 +51,12 @@ async def test_rest_fetch_stamps_receipt_and_does_not_finalize_cross_boundary(mo
     poller = rest.KlineRestFallback()
     poller.symbols, poller.spot_symbols = ["BTCUSDT"], []
     captured = []
+    late = []
     tracker = SimpleNamespace(last_candle_time_ms=180_000)
     monkeypatch.setattr(rest, "sqlite_store", store)
     monkeypatch.setattr(rest, "derivatives_engine", SimpleNamespace(
         trackers={"BTCUSDT": tracker}, handle_candle_update=lambda *args: captured.append(args),
+        handle_late_candle_final=late.append,
     ))
     clocks = iter((179_998, 180_020, 180_022, 180_053))
     monkeypatch.setattr(rest, "now_utc_ms", lambda: next(clocks))
@@ -73,3 +75,4 @@ async def test_rest_fetch_stamps_receipt_and_does_not_finalize_cross_boundary(mo
             "SELECT is_closed, received_at_ms FROM crypto_candle_provenance"
         ).fetchone()) == (1, 180_053)
     assert captured == []  # Persist late final, but don't rewind current flow state.
+    assert len(late) == 1 and late[0].open_time_ms == 120_000

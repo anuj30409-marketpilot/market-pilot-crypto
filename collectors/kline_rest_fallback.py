@@ -27,6 +27,9 @@ logger = logging.getLogger("crypto_kline_rest")
 
 POLL_INTERVAL_SECONDS = 20
 KLINE_LIMIT = 3
+BACKFILL_LIMIT = 30
+MINUTE_MS = 60_000
+HOUR_MS = 60 * MINUTE_MS
 
 
 class KlineRestFallback:
@@ -35,6 +38,7 @@ class KlineRestFallback:
         self.spot_symbols = [s.upper() for s in settings.SYMBOLS_SPOT]
         self._http_client = None
         self._http_client_loop = None
+        self._hourly_retry_after = {}
 
     def _get_http_client(self) -> httpx.AsyncClient:
         loop = asyncio.get_running_loop()
@@ -56,9 +60,32 @@ class KlineRestFallback:
         self._http_client = None
         self._http_client_loop = None
 
+    def _recent_kline_limit(self, symbol: str, market_type: str) -> int:
+        # The latest row is usually provisional. Check for missing finals just before it.
+        end = now_utc_ms() // MINUTE_MS * MINUTE_MS
+        start = end - BACKFILL_LIMIT * MINUTE_MS
+        count = sqlite_store.count_finalized_minutes(symbol, market_type, start, end - MINUTE_MS)
+        return KLINE_LIMIT if count == BACKFILL_LIMIT - 1 else BACKFILL_LIMIT + 1
+
+    async def _repair_hour_gaps(self) -> None:
+        now = now_utc_ms()
+        latest_closed = now // HOUR_MS * HOUR_MS - HOUR_MS
+        expected = {latest_closed - offset * HOUR_MS for offset in range(26)}
+        for symbol in self.symbols:
+            tracker = derivatives_engine.trackers.get(symbol)
+            if not tracker or now < self._hourly_retry_after.get(symbol, 0):
+                continue
+            if expected <= {bar["open_time_ms"] for bar in tracker.recent_1h_bars}:
+                continue
+            self._hourly_retry_after[symbol] = now + MINUTE_MS
+            try:
+                await derivatives_engine.refresh_authoritative_closed_hours(symbol)
+            except Exception as exc:
+                logger.warning("Could not repair closed 1h gaps for %s: %s", symbol, exc)
+
     async def _fetch(self, symbol: str):
         url = f"{settings.BINANCE_FUTURES_REST}/fapi/v1/klines"
-        params = {"symbol": symbol, "interval": "1m", "limit": KLINE_LIMIT}
+        params = {"symbol": symbol, "interval": "1m", "limit": self._recent_kline_limit(symbol, "FUTURES")}
         try:
             client = self._get_http_client()
             resp = await client.get(url, params=params)
@@ -71,7 +98,7 @@ class KlineRestFallback:
 
     async def _fetch_spot(self, symbol: str):
         url = f"{settings.BINANCE_SPOT_REST}/api/v3/klines"
-        params = {"symbol": symbol, "interval": "1m", "limit": KLINE_LIMIT}
+        params = {"symbol": symbol, "interval": "1m", "limit": self._recent_kline_limit(symbol, "SPOT")}
         try:
             client = self._get_http_client()
             resp = await client.get(url, params=params)
@@ -116,10 +143,11 @@ class KlineRestFallback:
                 except Exception as e:
                     logger.warning(f"Bad kline row {symbol}: {e}")
                     continue
-                if sqlite_store.upsert_candle(candle, source="BINANCE_REST") and (
-                    not tracker or candle.open_time_ms >= tracker.last_candle_time_ms
-                ):
-                    derivatives_engine.handle_candle_update(candle, "NORMAL")
+                if sqlite_store.upsert_candle(candle, source="BINANCE_REST"):
+                    if tracker and candle.open_time_ms < tracker.last_candle_time_ms:
+                        derivatives_engine.handle_late_candle_final(candle)
+                    else:
+                        derivatives_engine.handle_candle_update(candle, "NORMAL")
 
         # Spot klines poll (Amendment 4: fail-safe freshness for Spot CVD)
         for symbol in self.spot_symbols:
@@ -168,6 +196,7 @@ class KlineRestFallback:
         while True:
             try:
                 await self._poll_once()
+                await self._repair_hour_gaps()
             except Exception as e:
                 logger.error(f"REST kline poller cycle error: {e}")
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
