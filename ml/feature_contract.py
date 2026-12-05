@@ -1,7 +1,7 @@
 """Causal Shared Feature Contract for Market Pilot Crypto ML Meta-Labeling.
 
-Guarantees exact train-serve parity across batch SQLite training and online
-tracker inference:
+Shares feature formulas across training and online tracker inference. Training
+requires receipt provenance; legacy in-memory inference remains advisory:
 1. Completed 1-minute Futures bars only (open_time_ms + 60_000 <= eval_ts_ms).
 2. Explicit gap detection (dt == 60_000 ms for 1m returns/diffs; 300_000 ms for 5m).
 3. Unified sample standard deviation convention (ddof=1) in both training and inference.
@@ -17,6 +17,7 @@ import pandas as pd
 
 FEATURE_SCHEMA_VERSION = "v2.1-REGIME-AWARE"
 CANDLE_STEP_MS = 60_000
+PIT_FEATURE_WINDOW_BARS = 300
 DERIV_MAX_STALE_MS = 180_000  # 3 minutes max lag for as-of derivatives join
 
 # Legacy V2 11-feature contract preserved for backwards compatibility
@@ -99,6 +100,47 @@ def direction_to_sign(direction: Optional[str]) -> float:
     if d == "SHORT":
         return -1.0
     return float("nan")
+
+
+def point_in_time_feature_clock(candles_df: pd.DataFrame) -> pd.DataFrame:
+    """Return completion and availability clocks for contiguous feature windows.
+
+    A late-arriving older candle can affect a feature calculated for a newer
+    bar. The entire rolling window must be known, not only the newest close.
+    Missing provenance is never inferred from a candle's close timestamp.
+    """
+    required = {"timestamp_ms", "available_at_ms"}
+    if not required.issubset(candles_df.columns):
+        return pd.DataFrame(columns=["timestamp_ms", "completed_at_ms", "feature_available_at_ms"])
+    df = candles_df[["timestamp_ms", "available_at_ms"]].sort_values("timestamp_ms").copy()
+    df["completed_at_ms"] = df["timestamp_ms"] + CANDLE_STEP_MS
+    span = df["timestamp_ms"] - df["timestamp_ms"].shift(PIT_FEATURE_WINDOW_BARS - 1)
+    distinct = ~df["timestamp_ms"].duplicated(keep=False)
+    available = df["available_at_ms"].where(
+        distinct & (df["available_at_ms"] >= df["completed_at_ms"])
+    )
+    df["feature_available_at_ms"] = available.rolling(PIT_FEATURE_WINDOW_BARS).max().where(
+        span == (PIT_FEATURE_WINDOW_BARS - 1) * CANDLE_STEP_MS
+    )
+    return df[["timestamp_ms", "completed_at_ms", "feature_available_at_ms"]].dropna()
+
+
+def _derivatives_asof_clock(deriv_df: pd.DataFrame) -> pd.DataFrame:
+    ddf = deriv_df.copy()
+    if "timestamp_ms" not in ddf.columns:
+        ddf["timestamp_ms"] = ddf["state_time_ms"]
+    if "available_at_ms" in ddf.columns:
+        # A snapshot keyed to the candle open is not known at that open.
+        # Drop snapshots that arrived too late to represent that market state.
+        recorded = pd.to_numeric(ddf["available_at_ms"], errors="coerce")
+        state_closed = pd.to_numeric(ddf["timestamp_ms"], errors="coerce") + CANDLE_STEP_MS
+        valid = recorded.notna() & state_closed.notna() & (recorded >= state_closed) & (
+            recorded - state_closed <= DERIV_MAX_STALE_MS
+        )
+        ddf = ddf.loc[valid].copy()
+        ddf["timestamp_ms"] = recorded.loc[valid]
+    ddf["timestamp_ms"] = ddf["timestamp_ms"].astype("int64")
+    return ddf.sort_values("timestamp_ms", kind="stable").drop_duplicates(subset=["timestamp_ms"], keep="last")
 
 
 def compute_causal_features_df(
@@ -227,13 +269,10 @@ def compute_causal_features_df(
     funding_z = np.full(n, np.nan, dtype=float)
 
     if ddf_in_valid(deriv_df):
-        ddf = deriv_df.copy()
-        if "timestamp_ms" not in ddf.columns and "state_time_ms" in ddf.columns:
-            ddf["timestamp_ms"] = ddf["state_time_ms"]
-        ddf["timestamp_ms"] = ddf["timestamp_ms"].astype("int64")
-        ddf = ddf.sort_values("timestamp_ms").drop_duplicates(subset=["timestamp_ms"], keep="last").reset_index(drop=True)
+        ddf = _derivatives_asof_clock(deriv_df)
 
-        # Match candle bar timestamp (open_time_ms) against latest deriv snapshot <= open_time_ms within 180s
+        # Match only snapshots available by this candle's open. Legacy
+        # diagnostic callers without receipts retain the old alignment.
         joined = pd.merge_asof(
             pd.DataFrame({"timestamp_ms": ts}),
             ddf[[c for c in ("timestamp_ms", "basis_bps", "funding_rate") if c in ddf.columns]],
@@ -331,12 +370,15 @@ def compute_inference_feature_vector(
     if eval_ts_ms is not None:
         cutoff = int(eval_ts_ms) - CANDLE_STEP_MS
         df = df[df["timestamp_ms"].astype("int64") <= cutoff]
+        if "available_at_ms" in df.columns:
+            df = df[(df["available_at_ms"] <= int(eval_ts_ms)) &
+                    (df["available_at_ms"] >= df["timestamp_ms"] + CANDLE_STEP_MS)]
 
     if len(df) < 20:
         return {}, target_cols, "INVALID"
 
     # Tail window of 300 bars guarantees exact parity for 240-bar funding and 60-bar rolling stats
-    df = df.sort_values("timestamp_ms").tail(300).reset_index(drop=True)
+    df = df.sort_values("timestamp_ms").tail(PIT_FEATURE_WINDOW_BARS).reset_index(drop=True)
 
     ddf = None
     if ddf_in_valid(deriv_df):

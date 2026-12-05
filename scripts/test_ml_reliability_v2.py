@@ -214,7 +214,8 @@ class TestMLReliabilityV2(unittest.TestCase):
             store.init_paper_tables()
 
             # Seed 2500 Futures bars + derivs + 50 candidate events (N_eff < 150 -> Gate 1 fails)
-            c_df, d_df = _build_synthetic_market(n_bars=2500, t0=now_utc_ms() - 2600 * 60_000)
+            t0 = ((now_utc_ms() // CANDLE_STEP_MS) - 2600) * CANDLE_STEP_MS
+            c_df, d_df = _build_synthetic_market(n_bars=2500, t0=t0)
             with store._get_connection() as conn:
                 conn.executemany(
                     "INSERT INTO crypto_candles_1m VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -226,12 +227,19 @@ class TestMLReliabilityV2(unittest.TestCase):
                         for _, r in c_df.iterrows()
                     ],
                 )
+                from scripts.test_ml_point_in_time_labels import PROVENANCE_SCHEMA
+                conn.execute(PROVENANCE_SCHEMA)
+                conn.execute(
+                    """INSERT INTO crypto_candle_provenance
+                    SELECT symbol, market_type, open_time_ms, 'BINANCE_WS', 1, event_time_ms, received_at_ms
+                    FROM crypto_candles_1m"""
+                )
                 conn.executemany(
                     "INSERT INTO crypto_derivatives_state (symbol, mark_price, index_price, basis_bps, open_interest, funding_rate, cvd_1m, taker_buy_ratio_1m, quarantine_state, state_time_ms, created_at_iso) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     [
                         ("BTCUSDT", float(r["mark_price"]), float(r["index_price"]), float(r["basis_bps"]), 1000.0,
                          float(r["funding_rate"]), float(r["cvd_1m"]), float(r["taker_buy_ratio_1m"]), "NORMAL",
-                         int(r["timestamp_ms"]), "2026-11-10T00:00:00Z")
+                         int(r["timestamp_ms"]), ms_to_iso(int(r["timestamp_ms"]) + CANDLE_STEP_MS))
                         for _, r in d_df.iterrows()
                     ],
                 )
@@ -239,9 +247,9 @@ class TestMLReliabilityV2(unittest.TestCase):
                     ts = int(c_df.iloc[idx]["timestamp_ms"]) + 60_000
                     direction = "LONG" if (idx // 30) % 2 == 0 else "SHORT"
                     conn.execute(
-                        "INSERT INTO crypto_candidate_ledger (candidate_id, timestamp_ms, symbol, origin, strategy_id, engine_version, model_version, signal_version, decision, decision_reason, created_at_iso, signal_decision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT INTO crypto_candidate_ledger (candidate_id, timestamp_ms, symbol, origin, strategy_id, engine_version, model_version, signal_version, decision, decision_reason, created_at_iso, signal_decision, direction) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (f"CAND-CH-{idx}", ts, "BTCUSDT", "QUANT", "STRAT_SWING_MOMENTUM_V1", "v2", "m", "v2",
-                         "ACCEPT", f"S4 15m {direction} EMA-pullback", "2026-11-10T00:00:00Z", "ACCEPT"),
+                         "ACCEPT", f"S4 15m {direction} EMA-pullback", ms_to_iso(ts), "ACCEPT", direction),
                     )
                 conn.commit()
 

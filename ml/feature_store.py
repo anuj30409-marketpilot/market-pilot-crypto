@@ -35,6 +35,7 @@ from ml.feature_contract import (
     compute_causal_features_df,
     compute_roc_auc_fast,
     direction_to_sign,
+    point_in_time_feature_clock,
 )
 
 logger = logging.getLogger("crypto_feature_store")
@@ -49,6 +50,9 @@ DEFAULT_MAX_CANDLE_ROWS_PER_SYMBOL = 45_000
 DEFAULT_MAX_CANDIDATE_ROWS = 15_000
 DEFAULT_VM2_IP = "129.154.244.236"
 DEFAULT_REMOTE_DB = "/home/ubuntu/market-pilot-crypto/data/crypto_research.db"
+MODELED_LABEL_BASIS = "CANDLE_MODELED_NEXT_MINUTE_OPEN"
+MODELED_VALIDATION_BASIS = "RETROSPECTIVE_PURGED_CV_DIAGNOSTIC"
+PROMOTION_EVIDENCE_HOLD = "UNVERIFIED_FORWARD_EXECUTION_EVIDENCE: modeled candle labels and retrospective validation only"
 
 
 class MicrostructuralFeatureStore:
@@ -58,13 +62,71 @@ class MicrostructuralFeatureStore:
         self.db_path = db_path
 
     def _connect_ro(self) -> sqlite3.Connection:
-        abs_path = os.path.abspath(self.db_path).replace("\\", "/")
-        try:
-            conn = sqlite3.connect(f"file:{abs_path}?mode=ro", uri=True, timeout=60.0)
-        except Exception:
-            conn = sqlite3.connect(self.db_path, timeout=60.0)
+        uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=60.0)
+        conn.execute("PRAGMA query_only = ON;")
         conn.execute("PRAGMA busy_timeout = 60000;")
         return conn
+
+    def load_verified_symbol_data(
+        self, symbol: str, min_timestamp_ms: int, max_timestamp_ms: int,
+        evaluation_cutoff_ms: int, max_rows: int = DEFAULT_MAX_CANDLE_ROWS_PER_SYMBOL,
+    ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Use only canonical finalized Futures candles for scheduled challenger research.
+
+        Candles missing the separate atomic provenance row are legacy/unknown,
+        even if an old storage row happens to look complete. Derivative
+        snapshots use actual persistence clocks, not their bar-open keys.
+        """
+        conn = self._connect_ro()
+        try:
+            has_receipts = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='crypto_candle_provenance'"
+            ).fetchone()
+            if not has_receipts:
+                return pd.DataFrame(), pd.DataFrame()
+            candles = pd.read_sql_query(
+                """
+                SELECT c.open_time_ms AS timestamp_ms, c.open, c.high, c.low, c.close,
+                       c.volume, c.taker_buy_base_volume,
+                       MAX(c.open_time_ms + 60000, p.received_at_ms, p.event_time_ms) AS available_at_ms
+                FROM crypto_candles_1m c
+                JOIN crypto_candle_provenance p USING (symbol, market_type, open_time_ms)
+                WHERE c.symbol = ? AND c.market_type = 'FUTURES'
+                  AND c.open_time_ms BETWEEN ? AND ?
+                  AND c.open_time_ms % 60000 = 0
+                  AND c.close_time_ms = c.open_time_ms + 59999
+                  AND p.is_closed = 1 AND p.source IN ('BINANCE_WS', 'BINANCE_REST')
+                  AND p.event_time_ms = c.event_time_ms AND p.received_at_ms = c.received_at_ms
+                  AND p.event_time_ms >= c.close_time_ms AND p.received_at_ms >= c.close_time_ms
+                  AND MAX(c.open_time_ms + 60000, p.received_at_ms, p.event_time_ms) <= ?
+                ORDER BY c.open_time_ms DESC LIMIT ?
+                """,
+                conn, params=(symbol.upper(), min_timestamp_ms, max_timestamp_ms, evaluation_cutoff_ms, max_rows),
+            )
+            if candles.empty:
+                return candles, pd.DataFrame()
+            deriv = pd.read_sql_query(
+                """
+                SELECT state_time_ms AS timestamp_ms, basis_bps, funding_rate, created_at_iso
+                FROM crypto_derivatives_state
+                WHERE symbol = ? AND state_time_ms BETWEEN ? AND ?
+                  AND quarantine_state = 'NORMAL'
+                  AND mark_price > 0 AND index_price > 0
+                ORDER BY state_time_ms DESC LIMIT ?
+                """,
+                conn, params=(symbol.upper(), min_timestamp_ms - 180_000, max_timestamp_ms, max_rows + 3),
+            )
+            if not deriv.empty:
+                clock = deriv["created_at_iso"].astype("string")
+                utc_clock = clock.str.endswith(("Z", "+00:00"), na=False)
+                parsed = pd.to_datetime(clock.where(utc_clock), format="ISO8601", utc=True, errors="coerce")
+                available = (parsed - pd.Timestamp("1970-01-01T00:00:00Z")) // pd.Timedelta(milliseconds=1)
+                deriv["available_at_ms"] = available
+                deriv = deriv.loc[available.notna() & (available <= evaluation_cutoff_ms)]
+            return candles.iloc[::-1].reset_index(drop=True), deriv
+        finally:
+            conn.close()
 
     def load_symbol_data(
         self,
@@ -255,6 +317,7 @@ class MicrostructuralFeatureStore:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(crypto_candidate_ledger)").fetchall()}
             sig_expr = "COALESCE(c.signal_decision, c.decision)" if "signal_decision" in cols else "c.decision"
             disp_expr = "c.dispatch_status" if "dispatch_status" in cols else "NULL"
+            dir_expr = "c.direction" if "direction" in cols else "NULL"
 
             has_pos = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='crypto_paper_positions'"
@@ -265,7 +328,7 @@ class MicrostructuralFeatureStore:
                     SELECT
                         c.candidate_id, c.timestamp_ms, c.symbol, c.origin, c.strategy_id,
                         {sig_expr} AS signal_decision, c.decision, c.decision_reason,
-                        {disp_expr} AS dispatch_status, c.regime,
+                        {disp_expr} AS dispatch_status, {dir_expr} AS direction, c.regime,
                         c.expected_edge_bps, c.estimated_cost_bps, c.expected_net_edge_bps,
                         c.actual_paper_entry, c.actual_paper_exit, c.actual_pnl,
                         p.position_id, p.realised_pnl AS pos_realised_pnl,
@@ -285,7 +348,7 @@ class MicrostructuralFeatureStore:
                     SELECT
                         c.candidate_id, c.timestamp_ms, c.symbol, c.origin, c.strategy_id,
                         {sig_expr} AS signal_decision, c.decision, c.decision_reason,
-                        {disp_expr} AS dispatch_status, c.regime,
+                        {disp_expr} AS dispatch_status, {dir_expr} AS direction, c.regime,
                         c.expected_edge_bps, c.estimated_cost_bps, c.expected_net_edge_bps,
                         c.actual_paper_entry, c.actual_paper_exit, c.actual_pnl
                     FROM crypto_candidate_ledger c
@@ -1006,16 +1069,11 @@ def train_and_validate_meta_model(
     return res
 
 
-def _infer_candidate_direction(strategy_id: str, decision_reason: str) -> Optional[str]:
-    reason = (decision_reason or "").upper()
-    padded = f" {reason} "
-    if " SHORT " in padded or reason.startswith("SHORT") or "SHORT:" in reason or "SHORT " in reason:
-        return "SHORT"
-    if " LONG " in padded or reason.startswith("LONG") or "LONG:" in reason or "LONG " in reason:
-        return "LONG"
-    if "MACRO" in strategy_id.upper():
-        return "SHORT" if ("BEARISH" in reason or "NEGATIVE" in reason or "-" in reason) else "LONG"
-    return None
+def _next_modeled_entry_index(ts_arr: np.ndarray, candidate_ts_ms: int) -> Optional[int]:
+    """Start no earlier than the next clock boundary; missing entry bar is unknown."""
+    expected_open = (int(candidate_ts_ms) // CANDLE_STEP_MS + 1) * CANDLE_STEP_MS
+    idx = int(np.searchsorted(ts_arr, expected_open))
+    return idx if idx < len(ts_arr) and int(ts_arr[idx]) == expected_open else None
 
 
 # Strategy-aligned swing profiles matching paper/dispatcher.py & paper/paper_engine.py
@@ -1036,10 +1094,12 @@ def _simulate_ratchet_swing_outcome(
     entry_price: float,
     direction: str,
     strategy_id: str,
+    available_at_ms: Optional[np.ndarray] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Simulates conservative stop-first path with active ratchets, floating time-stop, and 2x friction stress."""
+    """Retrospective OHLC path only, with stop-first ordering and cost stress."""
     prof = _CHALLENGER_PROFILES.get(strategy_id)
-    if prof is None or entry_price <= 0 or start_idx >= len(ts_arr):
+    if (prof is None or not np.isfinite(entry_price) or entry_price <= 0
+            or start_idx < 0 or start_idx >= len(ts_arr) or direction not in ("LONG", "SHORT")):
         return None
 
     t0_ms = int(ts_arr[start_idx])
@@ -1060,6 +1120,7 @@ def _simulate_ratchet_swing_outcome(
         net_2x = gross_bps - total_2x
         return {
             "t1_ms": int(exit_ts),
+            "label_basis": MODELED_LABEL_BASIS,
             "gross_bps": float(gross_bps),
             "net_edge_bps": float(net_1x),
             "net_edge_stress_2x_bps": float(net_2x),
@@ -1067,10 +1128,21 @@ def _simulate_ratchet_swing_outcome(
             "sim_exit_reason": exit_reason,
         }
 
+    outcome_available_ms = t0_ms
     for k in range(start_idx, len(ts_arr)):
         ts_k = int(ts_arr[k])
         elapsed = ts_k - t0_ms
+        if elapsed != (k - start_idx) * CANDLE_STEP_MS:
+            return None  # Cannot simulate through a missing/unknown bar.
+        bar_available = (
+            int(available_at_ms[k]) if available_at_ms is not None else ts_k + CANDLE_STEP_MS
+        )
+        if bar_available < ts_k + CANDLE_STEP_MS:
+            return None
+        outcome_available_ms = max(outcome_available_ms, bar_available)
         h_p, l_p, c_p = float(high_arr[k]), float(low_arr[k]), float(close_arr[k])
+        if not (np.isfinite(h_p) and np.isfinite(l_p) and np.isfinite(c_p) and 0 < l_p <= c_p <= h_p):
+            return None
         if is_long:
             best = (h_p - entry_price) / entry_price * 10_000.0
             worst = (l_p - entry_price) / entry_price * 10_000.0
@@ -1083,11 +1155,11 @@ def _simulate_ratchet_swing_outcome(
         # 1. Conservative stop-first ordering (Taker 4.0 bps + 2.0 bps gap/overshoot modeled)
         if worst <= stop_bps:
             reason = "RATCHET_PROFIT_LOCK" if stop_bps > 0 else "STOP_LOSS"
-            return _finalize(stop_bps, 6.0, ts_k, reason)
+            return _finalize(stop_bps, 6.0, outcome_available_ms, reason)
 
         # 2. Resting Maker Take-Profit (2.0 bps fee, 0 slippage)
         if best >= tp_bps:
-            return _finalize(tp_bps, 2.0, ts_k, "TAKE_PROFIT")
+            return _finalize(tp_bps, 2.0, outcome_available_ms, "TAKE_PROFIT")
 
         # 3. Tier 1/2/3 profit ratchets
         for trig, lock in _RATCHET_TIERS:
@@ -1101,9 +1173,9 @@ def _simulate_ratchet_swing_outcome(
                 if stop_bps < 20.0:
                     stop_bps = 20.0
                 if elapsed >= ceiling_ms:
-                    return _finalize(fl, 5.0, ts_k, "RUNNER_MAX_HOLD_CEILING")
+                    return _finalize(fl, 5.0, outcome_available_ms, "RUNNER_MAX_HOLD_CEILING")
             else:
-                return _finalize(fl, 5.0, ts_k, "TIME_STOP")
+                return _finalize(fl, 5.0, outcome_available_ms, "TIME_STOP")
 
     return None  # Horizon incomplete at end of available candle history
 
@@ -1157,15 +1229,29 @@ def evaluate_and_train_candidate_challenger(
     safely within VM2's 600 MB systemd memory ceiling.
     """
     import gc
-    cands_df = store.load_eligible_candidates(lookback_days=lookback_days)
+    # Outcomes are allowed after the signal, but must already have been
+    # observed at this training run's evaluation cutoff. This bounded
+    # training path does not fall back to older research snapshots.
+    evaluation_cutoff_ms = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
+    cands_df = store.load_eligible_candidates(
+        lookback_days=lookback_days,
+        min_timestamp_ms=evaluation_cutoff_ms - lookback_days * 86_400_000,
+    )
+    if not cands_df.empty:
+        cands_df = cands_df.loc[
+            (cands_df["timestamp_ms"] <= evaluation_cutoff_ms)
+            & (cands_df["signal_decision"] == "ACCEPT")
+            & cands_df["direction"].isin(("LONG", "SHORT"))
+            & ~cands_df["candidate_id"].duplicated(keep=False)
+        ]
 
     if cands_df.empty:
-        return {"status": "INSUFFICIENT_DATA", "reason": "Empty candidate events", "n_raw": 0, "n_eff": 0.0}
+        return {"status": "INSUFFICIENT_DATA", "reason": "No eligible unambiguous candidate events with a recorded direction", "n_raw": 0, "n_eff": 0.0}
 
     rows_out: List[Dict[str, Any]] = []
-    chunk_span_ms = 25 * 86_400_000  # 25d + 48h pre + 12h post = 27.5d (39.6k 1m bars < 45k limit)
+    chunk_span_ms = 25 * 86_400_000  # 25d + 48h pre + 13h post < 28d (39.6k 1m bars < 45k limit)
     pre_overlap_ms = 48 * 3600 * 1000
-    post_overlap_ms = 12 * 3600 * 1000
+    post_overlap_ms = 13 * 3600 * 1000
     base_merge_cols = [c for c in FEATURE_COLS_V2_1 if c not in ("direction_sign", "range_position_aligned")]
 
     # Process one symbol (and bounded window chunks when span exceeds 25d) to cap VM2 RAM & prevent 45k truncation
@@ -1190,55 +1276,59 @@ def evaluate_and_train_candidate_challenger(
             if sc_sorted.empty:
                 continue
 
-            sym_c, sym_d = store.load_symbol_data(
+            sym_c, sym_d = store.load_verified_symbol_data(
                 symbol=str(sym),
-                market_type="FUTURES",
-                lookback_days=lookback_days,
                 max_rows=max_candle_rows_per_symbol,
                 min_timestamp_ms=ch_start - pre_overlap_ms,
                 max_timestamp_ms=ch_end + post_overlap_ms,
+                evaluation_cutoff_ms=evaluation_cutoff_ms,
             )
             if sym_c.empty:
                 continue
 
+            feature_clock = point_in_time_feature_clock(sym_c)
+            if feature_clock.empty:
+                continue
             fdf = compute_causal_features_df(sym_c, sym_d, direction=None)
-            fdf["completed_at_ms"] = fdf["timestamp_ms"].astype("int64") + CANDLE_STEP_MS
+            fdf = fdf.merge(feature_clock, on="timestamp_ms", validate="one_to_one")
             fdf = fdf.sort_values("completed_at_ms").reset_index(drop=True)
 
             sc = sym_c.sort_values("timestamp_ms").drop_duplicates(subset=["timestamp_ms"], keep="last").reset_index(drop=True)
             ts_arr = sc["timestamp_ms"].to_numpy(dtype=np.int64)
+            open_arr = sc["open"].to_numpy(dtype=float)
+            available_arr = sc["available_at_ms"].to_numpy(dtype=np.int64)
             high_arr = sc["high"].to_numpy(dtype=float)
             low_arr = sc["low"].to_numpy(dtype=float)
             close_arr = sc["close"].to_numpy(dtype=float)
 
             joined = pd.merge_asof(
                 sc_sorted,
-                fdf[["completed_at_ms"] + [c for c in base_merge_cols if c in fdf.columns]],
+                fdf[["completed_at_ms", "feature_available_at_ms"] + [c for c in base_merge_cols if c in fdf.columns]],
                 left_on="timestamp_ms",
                 right_on="completed_at_ms",
                 direction="backward",
                 tolerance=3 * CANDLE_STEP_MS,
             )
 
-            del sym_c, sym_d, fdf, sc
+            del sym_c, sym_d, fdf, sc, feature_clock
             gc.collect()
 
             for _, row in joined.iterrows():
-                direction = _infer_candidate_direction(str(row["strategy_id"]), str(row["decision_reason"]))
-                if direction is None:
-                    continue
+                direction = str(row["direction"])
                 d_sign = direction_to_sign(direction)
                 ts_cand = int(row["timestamp_ms"])
+                feature_available = row["feature_available_at_ms"]
+                if not np.isfinite(feature_available) or feature_available > ts_cand:
+                    continue
 
                 feat_vals = {c: row.get(c) for c in base_merge_cols}
                 if any(v is None or not np.isfinite(float(v)) for v in feat_vals.values()):
                     continue
 
-                start_idx = int(np.searchsorted(ts_arr, ts_cand, side="right"))
-                if start_idx >= len(ts_arr):
+                start_idx = _next_modeled_entry_index(ts_arr, ts_cand)
+                if start_idx is None:
                     continue
-                pre_idx = max(0, start_idx - 1)
-                entry_p = float(close_arr[pre_idx])
+                entry_p = float(open_arr[start_idx])
 
                 outcome = _simulate_ratchet_swing_outcome(
                     ts_arr, high_arr, low_arr, close_arr,
@@ -1246,6 +1336,7 @@ def evaluate_and_train_candidate_challenger(
                     entry_price=entry_p,
                     direction=direction,
                     strategy_id=str(row["strategy_id"]),
+                    available_at_ms=available_arr,
                 )
                 if outcome is None:
                     continue
@@ -1262,16 +1353,21 @@ def evaluate_and_train_candidate_challenger(
                 rec["meta_label"] = outcome["meta_label"]
                 rec["net_edge_bps"] = outcome["net_edge_bps"]
                 rec["net_edge_stress_2x_bps"] = outcome["net_edge_stress_2x_bps"]
-                rec["actual_pnl"] = row.get("pos_realised_pnl") if pd.notna(row.get("pos_realised_pnl")) else row.get("actual_pnl")
+                rec["label_basis"] = outcome["label_basis"]
+                rec["modeled_entry_time_ms"] = int(ts_arr[start_idx])
+                rec["modeled_entry_price"] = entry_p
+                # Historical booked (paper) P&L is not an independently
+                # verified fill and is never substituted into the label.
+                rec["recorded_ledger_pnl"] = row.get("pos_realised_pnl") if pd.notna(row.get("pos_realised_pnl")) else row.get("actual_pnl")
                 rows_out.append(rec)
 
-            del ts_arr, high_arr, low_arr, close_arr, joined
+            del ts_arr, open_arr, available_arr, high_arr, low_arr, close_arr, joined
             gc.collect()
 
     if len(rows_out) < min_events:
         return {
             "status": "INSUFFICIENT_DATA",
-            "reason": f"Only {len(rows_out)} valid candidate events (< {min_events} minimum)",
+            "reason": f"Only {len(rows_out)} point-in-time modeled outcomes (< {min_events} minimum)",
             "n_raw": len(rows_out),
             "n_eff": 0.0,
         }
@@ -1296,7 +1392,18 @@ def evaluate_and_train_candidate_challenger(
     )
 
     # Gate 1 checks (strictly shadow-only promotion criteria; never grants blocking permission)
-    gate1_reasons: List[str] = []
+    evidence = {
+        "label_basis": MODELED_LABEL_BASIS,
+        "validation_basis": MODELED_VALIDATION_BASIS,
+        "observed_execution_rows": 0,
+        "recorded_ledger_rows": int(cand_dataset["recorded_ledger_pnl"].notna().sum()),
+        "verified_forward_performance": False,
+    }
+    cv_res.update(evidence)
+    cv_res["model"].validation_metrics.update(evidence)
+    # Numeric thresholds are unchanged; retrospectively tuned simulation
+    # cannot replace an existing champion as if independently proven.
+    gate1_reasons: List[str] = [PROMOTION_EVIDENCE_HOLD]
     if n_eff < 150.0:
         gate1_reasons.append(f"N_eff={n_eff:.1f} < 150")
     if cv_res["mean_oos_roc_auc"] < 0.55:
@@ -1323,7 +1430,7 @@ def evaluate_and_train_candidate_challenger(
         },
         "n_raw": int(len(cand_dataset)),
         "n_eff": round(float(n_eff), 2),
-        "training_cutoff_ms": int(cand_dataset["timestamp_ms"].max()),
+        "training_cutoff_ms": int(cand_dataset["t1_ms"].max()),
         "gate1_passed": len(gate1_reasons) == 0,
         "gate1_reasons": gate1_reasons,
     }
