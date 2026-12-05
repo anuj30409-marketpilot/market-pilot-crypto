@@ -95,3 +95,37 @@ def test_economic_fingerprint_changes_when_booked_trade_is_rewritten(tmp_path):
         conn.execute("UPDATE crypto_paper_positions SET realised_pnl=50")
     count, new = paper_economic_fingerprint(db)
     assert count == 1 and new != original
+
+
+def test_restore_fingerprint_catches_changes_in_receipts_but_allows_empty_schema(tmp_path):
+    from deploy.rehearse_crypto_restore import paper_economic_fingerprint
+    from storage.sqlite_store import SQLiteStore
+    from contextlib import closing
+
+    live = SQLiteStore(tmp_path / "temporary.db")
+    live.init_paper_tables()
+    backup = tmp_path / "standalone.db"
+
+    def snapshot():
+        with closing(live._get_connection()) as src, closing(sqlite3.connect(backup)) as dst:
+            src.backup(dst)
+        return paper_economic_fingerprint(backup)
+
+    baseline = snapshot()
+    with closing(live._get_connection()) as conn, conn:
+        conn.execute("DROP TABLE crypto_paper_funding_receipts")
+    assert snapshot() == baseline  # legacy lacks the additive table
+    # Restore the empty schema in the same isolated fixture, then add receipt evidence.
+    with closing(live._get_connection()) as conn, conn:
+        conn.execute("""
+            CREATE TABLE crypto_paper_funding_receipts (
+                position_id, funding_time_ms, symbol, qty_base, mark_price, funding_rate, charge_usdt
+            )
+        """)
+        conn.execute("INSERT INTO crypto_paper_funding_receipts VALUES (?,?,?,?,?,?,?)",
+                     ("p", 10, "BTCUSDT", 4, 100, .001, .4))
+    booked = snapshot()
+    assert booked != baseline
+    with closing(live._get_connection()) as conn, conn:
+        conn.execute("UPDATE crypto_paper_funding_receipts SET charge_usdt=.8")
+    assert snapshot() != booked

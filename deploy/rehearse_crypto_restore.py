@@ -50,6 +50,21 @@ def paper_economic_fingerprint(path, *, standalone=True):
         for row in rows:
             checksum.update(json.dumps(row, separators=(",", ":"), allow_nan=False).encode() + b"\n")
             count += 1
+        # Forward or reverse startup may create empty additive tables. Empty and
+        # absent are equivalent; loss or alteration of any booked receipt is not.
+        ledgers = {
+            "crypto_paper_entry_receipts": ("intent_id, fingerprint, position_id, receipt_json", "intent_id"),
+            "crypto_paper_exit_intents": ("position_id, reason", "position_id"),
+            "crypto_paper_exit_receipts": ("position_id, event_ms, update_id, received_ms, qty, notional, fee, levels_json",
+                                           "position_id, event_ms, update_id"),
+            "crypto_paper_funding_receipts": ("position_id, funding_time_ms, symbol, qty_base, mark_price, funding_rate, charge_usdt",
+                                              "position_id, funding_time_ms"),
+        }
+        for table, (columns, order) in ledgers.items():
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                continue
+            for row in conn.execute(f"SELECT {columns} FROM {table} ORDER BY {order}"):
+                checksum.update(json.dumps((table, *row), separators=(",", ":"), allow_nan=False).encode() + b"\n")
     return count, checksum.hexdigest()
 
 
@@ -80,4 +95,6 @@ def exercise_restore(extract, prior_archive, candidate_archive, backup, python_b
         if paper_economic_fingerprint(prior_db, standalone=False) != before:
             raise ValueError("Prior startup cannot preserve the migrated ledger")
         return {"verified_startups": ["candidate", "prior_on_migrated_copy"],
-                "position_rows": before[0], "position_economic_sha256": before[1]}
+                "position_rows": before[0], "position_economic_sha256": before[1],
+                "verified_evidence": ["position_economics", "entry_receipts", "exit_intents",
+                                      "partial_exit_receipts", "funding_receipts"]}
