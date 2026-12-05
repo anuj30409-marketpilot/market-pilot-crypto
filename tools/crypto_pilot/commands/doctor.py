@@ -9,6 +9,8 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
+from tools.crypto_pilot.git_utils import hooks_path
+
 CORE_MODULES = (
     "websockets",
     "httpx",
@@ -72,6 +74,12 @@ def run(root: Path) -> int:
     missing_modules = [mod for mod in CORE_MODULES if importlib.util.find_spec(mod) is None]
     missing_tools = [rel for rel in REQUIRED_TOOLS if not (root / rel).is_file()]
     paper_ok = is_paper_runtime()
+    active_hooks = hooks_path(root)
+    hooks_ok = (
+        active_hooks == ".githooks"
+        and (root / ".githooks" / "pre-commit").is_file()
+        and (root / ".githooks" / "pre-push").is_file()
+    )
 
     print("Market Pilot Crypto doctor")
     print("--------------------------")
@@ -80,6 +88,7 @@ def run(root: Path) -> int:
     print("Python      :", f"{sys.executable} ({platform.python_version()})")
     print("Virtualenv  :", str(venv_python) if venv_python.exists() else "missing")
     print("Git         :", git_bin or "missing")
+    print("Git hooks   :", "active (.githooks)" if hooks_ok else "INACTIVE (run: ./mpc install-hooks)")
     print("pytest      :", "available" if pytest_spec else "missing")
     print("ruff        :", "available" if ruff_spec else "optional/not installed")
     print("Core deps   :", "all present" if not missing_modules else f"missing: {', '.join(missing_modules)}")
@@ -87,7 +96,7 @@ def run(root: Path) -> int:
     print("Release kit :", "all present" if not missing_tools else f"missing: {', '.join(missing_tools)}")
     print("Database    :", _size(database))
 
-    if not git_bin or pytest_spec is None or missing_modules or missing_tools or not paper_ok:
+    if not git_bin or not hooks_ok or pytest_spec is None or missing_modules or missing_tools or not paper_ok:
         ok = False
 
     if database.exists():

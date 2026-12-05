@@ -1340,3 +1340,14 @@ ow Forward-Walk Discovery Analytics Engine (Audited & Shipped)
   4. `README.md`: Documented CLI commands and optional `.githooks` activation.
 - **Verification:** Verified `./mpc status`, `./mpc doctor`, `./mpc check`, `./mpc check --full` (full `deploy/run_offline_crypto_tests.py` + `scripts/test_quant_invariants.py` 7/7), and `./mpc preflight --local-only` (`LOCAL_ARCHIVE_PREFLIGHT_PASSED_NOT_DEPLOYED`).
 - **Deployment Status:** LOCAL ONLY, NOT DEPLOYED per `INV-OPS-001`.
+
+### 2026-12-05 (Part 2): 3-Layer Automated Blocking Gates (`pre-commit`, `pre-push` + `core.hooksPath`, and GitHub Actions CI) (Approved by User; FM-5 & INV-OPS-001 compliant)
+- **Context:** User requested fully automated blocking so failing commits, dirty pushes, or broken archive builds are automatically blocked before reaching remote/VM 2.
+- **Changes Applied:**
+  1. `.githooks/pre-commit`: Blocks staged `.env` or `data/*.db*` files and runs `./mpc check` automatically on every `git commit`.
+  2. `.githooks/pre-push`: Blocks dirty tracked trees and runs `./mpc check --full` + `./mpc preflight --local-only` automatically on every `git push`.
+  3. `.github/workflows/ci.yml`: Automated GitHub Actions workflow running `ruff` static safety checks (`E9,F821,F822,F823`), `./mpc install-hooks`, `./mpc doctor`, `./mpc check --full`, and `./mpc preflight --local-only` on pushes/PRs.
+  4. `tools/crypto_pilot/{git_utils.py,cli.py,commands/doctor.py}`: Added `./mpc install-hooks` and made `./mpc doctor` fail if `core.hooksPath != .githooks`.
+  5. `scripts/test_crypto_pilot_cli.py` & `README.md`: Added offline-safe contract tests and updated CLI docs.
+- **Verification:** Enabled local `core.hooksPath=.githooks` via `./mpc install-hooks`, verified `./mpc doctor`, exercised `.githooks/pre-commit` live during local commit, and verified `.githooks/pre-push` end-to-end (`./mpc check --full` + `./mpc preflight --local-only`).
+- **Deployment Status:** LOCAL ONLY, NOT DEPLOYED per `INV-OPS-001`.

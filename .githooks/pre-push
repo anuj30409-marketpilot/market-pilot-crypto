@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Market Pilot Crypto Pre-Push Gatekeeper (Paper-Only Offline Verification)
+# Market Pilot Crypto Pre-Push Gatekeeper (Full Offline + Archive Preflight)
 set -Eeuo pipefail
 
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -7,8 +7,14 @@ PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export CRYPTO_EXECUTION_MODE="PAPER"
 export ALLOW_LIVE_CRYPTO_EXECUTION="0"
 
+if [[ -n "$(git -C "${PROJECT_ROOT}" status --porcelain --untracked-files=no)" ]]; then
+    echo "Blocked push: tracked files have uncommitted changes. Commit or stash before pushing." >&2
+    exit 1
+fi
+
 echo "=========================================================="
 echo "Market Pilot Crypto Pre-Push Quality Gatekeeper"
 echo "=========================================================="
 
-exec "${PROJECT_ROOT}/mpc" check --full
+"${PROJECT_ROOT}/mpc" check --full
+exec "${PROJECT_ROOT}/mpc" preflight --local-only

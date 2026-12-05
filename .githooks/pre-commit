@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Market Pilot Crypto Pre-Commit Gatekeeper (Paper-Only Local Verification)
+set -Eeuo pipefail
+
+PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+
+export CRYPTO_EXECUTION_MODE="PAPER"
+export ALLOW_LIVE_CRYPTO_EXECUTION="0"
+
+while IFS= read -r staged_path; do
+    [[ -z "${staged_path}" ]] && continue
+    if [[ "${staged_path}" != ".env.example" ]] && [[ "${staged_path}" =~ (^|/)\.env($|\.) ]]; then
+        echo "Blocked commit: staged secret env file (${staged_path})" >&2
+        exit 1
+    fi
+    if [[ "${staged_path}" =~ ^data/.*\.db(-wal|-shm|-journal)?$ ]]; then
+        echo "Blocked commit: staged SQLite database artifact (${staged_path})" >&2
+        exit 1
+    fi
+done < <(git -C "${PROJECT_ROOT}" diff --cached --name-only --diff-filter=ACM)
+
+echo "=========================================================="
+echo "Market Pilot Crypto Pre-Commit Gatekeeper"
+echo "=========================================================="
+
+exec "${PROJECT_ROOT}/mpc" check

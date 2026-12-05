@@ -35,3 +35,23 @@ def working_tree_is_clean(root: Path, *, tracked_only: bool = False) -> bool:
     if tracked_only:
         args.append("--untracked-files=no")
     return not run_git(root, *args)
+
+
+def hooks_path(root: Path) -> str:
+    """Return configured ``core.hooksPath``, or empty string if unset."""
+    result = subprocess.run(
+        ["git", "config", "--get", "core.hooksPath"],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def install_hooks(root: Path) -> str:
+    """Enable repository blocking hooks by setting ``core.hooksPath=.githooks``."""
+    run_git(root, "config", "core.hooksPath", ".githooks")
+    return ".githooks"

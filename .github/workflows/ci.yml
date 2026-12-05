@@ -1,0 +1,51 @@
+name: Market Pilot Crypto CI
+
+on:
+  push:
+    branches: [ "main", "fix/**", "feature/**", "deploy/**" ]
+  pull_request:
+    branches: [ "main" ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  crypto-quality-gate:
+    name: Crypto Quality Gate (Python 3.12)
+    runs-on: ubuntu-latest
+    env:
+      CRYPTO_EXECUTION_MODE: "PAPER"
+      ALLOW_LIVE_CRYPTO_EXECUTION: "0"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio ruff
+
+      - name: Static Code Analysis (Ruff - Runtime & Variable Safety)
+        run: python -m ruff check --select=E9,F821,F822,F823 .
+
+      - name: Enable Hooks and Run Doctor
+        run: |
+          chmod +x mpc .githooks/pre-commit .githooks/pre-push
+          ./mpc install-hooks
+          ./mpc doctor
+
+      - name: Full Offline Test Suite and Quantitative Invariants
+        run: ./mpc check --full
+
+      - name: Exact-Commit Archive Preflight (No VM2 Write)
+        run: ./mpc preflight --local-only

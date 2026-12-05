@@ -7,8 +7,9 @@ from unittest.mock import patch
 
 import pytest
 
+from tools.crypto_pilot import git_utils
 from tools.crypto_pilot.cli import build_parser, main
-from tools.crypto_pilot.commands import checks, preflight, runtime, status
+from tools.crypto_pilot.commands import checks, doctor, preflight, runtime, status
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -27,6 +28,7 @@ def test_all_subcommands_parse() -> None:
         ["api", "--reload"],
         ["run"],
         ["daemon"],
+        ["install-hooks"],
     )
     for command in commands:
         arguments = parser.parse_args(command)
@@ -112,16 +114,56 @@ def test_main_normalizes_errors() -> None:
 def test_wrappers_are_portable() -> None:
     bash_wrapper = (REPO_ROOT / "mpc").read_text(encoding="utf-8")
     ps_wrapper = (REPO_ROOT / "mpc.ps1").read_text(encoding="utf-8")
+    pre_commit = (REPO_ROOT / ".githooks" / "pre-commit").read_text(encoding="utf-8")
     pre_push = (REPO_ROOT / ".githooks" / "pre-push").read_text(encoding="utf-8")
+    ci_workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 
     assert "-m tools.crypto_pilot" in bash_wrapper
     assert "-m tools.crypto_pilot" in ps_wrapper
     assert ".venv\\Scripts\\python.exe" in ps_wrapper
+    assert "mpc\" check" in pre_commit
+    assert "CRYPTO_EXECUTION_MODE=\"PAPER\"" in pre_commit
     assert "check --full" in pre_push
+    assert "preflight --local-only" in pre_push
     assert "CRYPTO_EXECUTION_MODE=\"PAPER\"" in pre_push
+    assert "ruff check --select=E9,F821,F822,F823" in ci_workflow
+    assert "./mpc check --full" in ci_workflow
+    assert "./mpc preflight --local-only" in ci_workflow
 
-    for content in (bash_wrapper, ps_wrapper, pre_push):
+    for content in (bash_wrapper, ps_wrapper, pre_commit, pre_push, ci_workflow):
         assert "/Users/" not in content
         assert "C:\\Users" not in content
         assert "AppData" not in content
         assert "/home/ubuntu" not in content
+
+
+def test_install_hooks_configures_githooks(capsys: pytest.CaptureFixture[str]) -> None:
+    with patch("tools.crypto_pilot.git_utils.run_git", return_value="") as mock_git:
+        assert main(["install-hooks"]) == 0
+    mock_git.assert_called_once_with(REPO_ROOT, "config", "core.hooksPath", ".githooks")
+    assert "core.hooksPath=.githooks" in capsys.readouterr().out
+
+
+def test_doctor_requires_active_git_hooks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / ".githooks").mkdir()
+    (tmp_path / ".githooks" / "pre-commit").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    (tmp_path / ".githooks" / "pre-push").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    (tmp_path / "deploy").mkdir()
+    (tmp_path / "scripts").mkdir()
+    for rel in (
+        "deploy/run_offline_crypto_tests.py",
+        "deploy/verify_crypto_release.py",
+        "scripts/test_quant_invariants.py",
+    ):
+        (tmp_path / rel).write_text("", encoding="utf-8")
+
+    with patch("tools.crypto_pilot.commands.doctor.shutil.which", return_value="/usr/bin/git"):
+        with patch("tools.crypto_pilot.commands.doctor.hooks_path", return_value=""):
+            assert doctor.run(tmp_path) == 1
+        assert "INACTIVE" in capsys.readouterr().out
+
+        with patch("tools.crypto_pilot.commands.doctor.hooks_path", return_value=".githooks"):
+            assert doctor.run(tmp_path) == 0
+        assert "active (.githooks)" in capsys.readouterr().out

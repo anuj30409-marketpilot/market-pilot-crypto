@@ -58,13 +58,19 @@ Run local verification checks and exact-commit preflight before staging or deplo
 | `./mpc preflight --local-only` | `.\mpc.ps1 preflight --local-only` | Archive `HEAD` into a clean temp dir and run the VM 2 offline release gate locally. |
 | `./mpc preflight --expect-current <40-sha>` | `.\mpc.ps1 preflight --expect-current <40-sha>` | Run `deploy/verify_crypto_release.py` (read-only preflight, `PREFLIGHT_ONLY_NOT_DEPLOYED`). |
 | `./mpc api` / `./mpc run` | `.\mpc.ps1 api` / `.\mpc.ps1 run` | Start local FastAPI server or paper daemon with enforced paper-only environment variables. |
+| `./mpc install-hooks` | `.\mpc.ps1 install-hooks` | Enable automatic `pre-commit` and `pre-push` blocking hooks (`core.hooksPath=.githooks`). |
 
 You can also run directly with:
 ```bash
 python -m tools.crypto_pilot <command>
 ```
 
-To automatically run `./mpc check --full` before any `git push`, enable the repository pre-push hook once locally:
+### Automatic Blocking Gates
+- **Local `pre-commit` (`.githooks/pre-commit`):** Automatically blocks staged `.env`/SQLite DB files and runs `./mpc check` on every `git commit`.
+- **Local `pre-push` (`.githooks/pre-push`):** Automatically blocks dirty tracked trees and runs `./mpc check --full` + `./mpc preflight --local-only` on every `git push`.
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** Automatically runs `ruff`, `./mpc doctor`, `./mpc check --full`, and `./mpc preflight --local-only` on pushes and PRs.
+
+Enable local hooks once per clone via:
 ```bash
-git config core.hooksPath .githooks
+./mpc install-hooks
 ```

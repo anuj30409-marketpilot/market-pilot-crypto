@@ -8,8 +8,15 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from tools.crypto_pilot.commands import checks, doctor, preflight, runtime, status
+from tools.crypto_pilot.git_utils import install_hooks
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _install_hooks_handler(_args: argparse.Namespace) -> int:
+    install_hooks(ROOT)
+    print("Enabled Git blocking hooks: core.hooksPath=.githooks (pre-commit + pre-push active)")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -107,6 +114,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the local Crypto paper research daemon (main.py) in paper-only mode.",
     )
     run_parser.set_defaults(handler=lambda _: runtime.daemon(ROOT))
+
+    hooks_parser = commands.add_parser(
+        "install-hooks",
+        help="Enable repository pre-commit and pre-push blocking hooks via core.hooksPath.",
+    )
+    hooks_parser.set_defaults(handler=_install_hooks_handler)
 
     return parser
 
