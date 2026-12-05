@@ -61,6 +61,10 @@ class ReconciliationEngine:
     def __init__(self, size_tolerance_pct: float = 0.01):
         self.size_tolerance_pct = size_tolerance_pct
         self.last_reconciled_ms = 0
+        self.last_attempt_ms = 0
+        self.last_attempt_status = "NOT_CHECKED"
+        self.evidence_scope = "UNVERIFIED"
+        self._active_discrepancies: List[DiscrepancyReport] = []
         self.discrepancies: List[DiscrepancyReport] = []
 
     @property
@@ -73,7 +77,6 @@ class ReconciliationEngine:
         exchange_positions: List[dict],
     ) -> List[dict]:
         """Compares internal open positions against exchange open positions."""
-        self.last_reconciled_ms = now_utc_ms()
         found_discrepancies = []
 
         # Index internal positions grouped by canonical symbol (supports twin positions across desks)
@@ -166,7 +169,12 @@ class ReconciliationEngine:
                 found_discrepancies.append(disc)
                 logger.critical("RECONCILIATION CRITICAL: %s exists on exchange but NOT tracked internally!", sym)
 
-        self.discrepancies.extend(found_discrepancies)
+        self._active_discrepancies = found_discrepancies
+        self.discrepancies = (self.discrepancies + found_discrepancies)[-200:]
+        self.last_reconciled_ms = now_utc_ms()
+        self.last_attempt_ms = self.last_reconciled_ms
+        self.last_attempt_status = "COMPLETED"
+        self.evidence_scope = "CALLER_SUPPLIED_COMPARISON"
         return [d.to_dict() for d in found_discrepancies]
 
     def reconcile_shadow_positions(
@@ -207,24 +215,33 @@ class ReconciliationEngine:
 
     async def reconcile_once(self, external_positions: Optional[List[Any]] = None) -> List[dict]:
         """Runs a single reconciliation pass comparing internal ledger to active broker."""
+        self.last_attempt_ms = now_utc_ms()
+        self.last_attempt_status = "IN_PROGRESS"
         try:
             from execution.factory import get_crypto_broker
             from storage.sqlite_store import sqlite_store
 
-            internal_positions = sqlite_store.get_paper_positions(status="OPEN", execution_mode="ALL", exclude_test=True)
+            internal_positions = sqlite_store.get_paper_positions(status="OPEN", execution_mode="LIVE_PAPER", exclude_test=True)
             if external_positions is None:
                 broker = get_crypto_broker()
-                broker_positions = await broker.get_positions(execution_mode="ALL")
+                broker_positions = await broker.get_positions(execution_mode="LIVE_PAPER")
             else:
                 broker_positions = external_positions
 
+            if broker_positions is None or internal_positions is None:
+                raise ValueError("Missing reconciliation snapshot")
             exchange_positions = [
                 p.to_dict() if hasattr(p, "to_dict") else (p if isinstance(p, dict) else vars(p))
                 for p in broker_positions
             ]
 
-            return self.reconcile_positions(internal_positions, exchange_positions)
+            discrepancies = self.reconcile_positions(internal_positions, exchange_positions)
+            if external_positions is None:
+                self.evidence_scope = "INTERNAL_PAPER_COMPARISON_ONLY"
+            return discrepancies
         except Exception as e:
+            self.last_attempt_status = "FAILED"
+            self.evidence_scope = "UNVERIFIED"
             logger.error("Error running reconciliation pass: %s", e)
             return []
 
@@ -241,12 +258,26 @@ class ReconciliationEngine:
     def get_summary(self) -> dict:
         """Returns reconciliation audit status and recent discrepancies."""
         recent = [d.to_dict() for d in self.discrepancies[-20:]]
-        critical_count = sum(1 for d in self.discrepancies if d.severity == "CRITICAL")
+        critical_count = sum(1 for d in self._active_discrepancies if d.severity == "CRITICAL")
+        age_ms = now_utc_ms() - self.last_reconciled_ms
+        if self.last_attempt_status != "COMPLETED" or not self.last_reconciled_ms:
+            status = "UNVERIFIED"
+        elif age_ms < 0 or age_ms > 60_000:
+            status = "STALE"
+        elif critical_count:
+            status = "CRITICAL"
+        elif self._active_discrepancies:
+            status = "WARNING"
+        else:
+            status = "HEALTHY"
         return {
             "last_reconciled_ms": self.last_reconciled_ms,
-            "total_discrepancies": len(self.discrepancies),
+            "last_attempt_ms": self.last_attempt_ms,
+            "last_attempt_status": self.last_attempt_status,
+            "evidence_scope": self.evidence_scope,
+            "total_discrepancies": len(self._active_discrepancies),
             "critical_discrepancies": critical_count,
-            "status": "CRITICAL" if critical_count > 0 else ("WARNING" if self.discrepancies else "HEALTHY"),
+            "status": status,
             "recent_discrepancies": recent,
         }
 

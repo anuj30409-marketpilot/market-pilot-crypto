@@ -43,9 +43,8 @@ async def run_services():
     from reconciliation.engine import reconciliation_engine
     recon_task = asyncio.create_task(reconciliation_engine.run_reconciliation_loop(interval_seconds=15.0))
 
-    # 4d. Start Autonomous Order Recovery Supervisor Worker (recovers in-flight / unknown orders)
-    from execution.recovery import order_recovery_engine
-    recovery_task = asyncio.create_task(order_recovery_engine.run_recovery_worker())
+    # Exchange recovery is intentionally not started in this paper-only build.
+    # A paper snapshot is not evidence about outstanding exchange orders.
 
     # 5. Continuous Alpha Strategy Evaluator (evaluates S1, S2, S3 every 60s)
     evaluator_task = asyncio.create_task(strategy_evaluator.run_loop())
@@ -78,7 +77,6 @@ async def run_services():
         oi_task,
         parity_task,
         recon_task,
-        recovery_task,
         paper_mark_task,
         paper_funding_task,
         evaluator_task,

@@ -702,6 +702,8 @@ async def trigger_reconciliation():
     """Triggers an on-demand reconciliation audit between internal ledger and active broker."""
     from reconciliation.engine import reconciliation_engine
     discrepancies = await reconciliation_engine.reconcile_once()
+    if reconciliation_engine.get_summary()["last_attempt_status"] != "COMPLETED":
+        raise HTTPException(status_code=503, detail="Paper reconciliation evidence unavailable.")
     return {
         "status": "COMPLETED",
         "discrepancies_count": len(discrepancies),
