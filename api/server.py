@@ -7,6 +7,9 @@ import hmac
 import json
 import logging
 import os
+import tempfile
+from pathlib import Path
+from threading import Lock
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from typing import List, Optional, Literal
@@ -31,6 +34,7 @@ app = FastAPI(
 )
 
 logger = logging.getLogger("crypto.api")
+_copilot_mode_lock = Lock()
 
 # The dashboard uses its same-origin gateway. Do not grant wildcard browser
 # access or treat source IP and forwarded headers as operator credentials.
@@ -576,31 +580,51 @@ class CopilotModeRequest(BaseModel):
     mode: str  # "ADVISORY" or "ACTIVE_DEFENSE"
 
 
+def _persist_copilot_mode(config_file: Path, mode: str) -> None:
+    """Stage complete JSON beside the destination, then publish atomically."""
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=config_file.parent, prefix=".copilot-", encoding="utf-8", delete=False,
+        ) as stream:
+            staged = Path(stream.name)
+            json.dump({"mode": mode, "updated_at_utc": now_utc_iso()}, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staged, config_file)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+
+
 @app.get("/paper/copilot/mode")
 def get_copilot_mode():
     """Returns the current Crypto Copilot execution mode (ADVISORY or ACTIVE_DEFENSE)."""
-    from config.settings import settings
+    with _copilot_mode_lock:
+        mode = getattr(settings, "COPILOT_EXECUTION_MODE", "ADVISORY")
     return {
-        "mode": getattr(settings, "COPILOT_EXECUTION_MODE", "ADVISORY"),
+        "mode": mode,
         "description": "ADVISORY: Real-time situational telemetry only | ACTIVE_DEFENSE: Automated soft SL tighten and defensive scratch exits",
     }
 
 
 @app.post("/paper/copilot/mode", dependencies=[Depends(_authorize_crypto_operator)])
 def set_copilot_mode(req: CopilotModeRequest):
-    """Sets and persists the Crypto Copilot execution mode across service restarts."""
-    import json
-    from config.settings import settings, COPILOT_CONFIG_FILE
+    """Publish the persistent setting before changing the running paper desk."""
+    from config.settings import COPILOT_CONFIG_FILE
+
     target_mode = req.mode.upper().strip()
     if target_mode not in ("ADVISORY", "ACTIVE_DEFENSE"):
         raise HTTPException(status_code=400, detail="Invalid mode. Must be 'ADVISORY' or 'ACTIVE_DEFENSE'.")
-    settings.COPILOT_EXECUTION_MODE = target_mode
-    try:
-        with open(COPILOT_CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump({"mode": target_mode, "updated_at_utc": now_utc_iso()}, f, indent=2)
-    except Exception as e:
-        logger.warning("Could not persist copilot_config.json: %s", e)
-    logger.info("Updated and persisted COPILOT_EXECUTION_MODE to %s", target_mode)
+    with _copilot_mode_lock:
+        try:
+            _persist_copilot_mode(Path(COPILOT_CONFIG_FILE), target_mode)
+        except OSError:
+            logger.exception("Could not persist Crypto Copilot mode; active setting unchanged.")
+            raise HTTPException(status_code=503, detail="Could not save the Crypto Copilot mode.") from None
+        settings.COPILOT_EXECUTION_MODE = target_mode
+        logger.info("Updated and persisted Crypto Copilot mode=%s", target_mode)
     return {"status": "UPDATED", "mode": target_mode}
 
 
