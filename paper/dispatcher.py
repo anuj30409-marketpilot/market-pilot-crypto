@@ -200,10 +200,10 @@ class PortfolioRiskController:
         # 2. Cross-Desk Asset Mutex (MAX_POSITIONS_PER_SYMBOL = 1 across ALL desks)
         merged_open: Dict[str, dict] = {}
         try:
-            from storage.sqlite_store import sqlite_store
             db_open = sqlite_store.get_paper_positions(status="OPEN", desk="ALL", execution_mode="ALL", exclude_test=True)
         except Exception:
-            db_open = []
+            logger.exception("Cross-desk paper exposure is unverified")
+            return False, "RISK_REJECT_UNVERIFIED_CROSS_DESK_EXPOSURE"
         for idx, p in enumerate(list(db_open) + list(open_positions)):
             pid = p.get("position_id") or f"__anon_{idx}_{p.get('symbol')}_{p.get('desk')}_{p.get('direction')}"
             merged_open[pid] = p
@@ -219,7 +219,7 @@ class PortfolioRiskController:
         if symbol.upper() in ("BTCUSDT", "ETHUSDT"):
             other_sym = "ETHUSDT" if symbol.upper() == "BTCUSDT" else "BTCUSDT"
             correlated_same_dir = [
-                p for p in open_positions
+                p for p in all_open
                 if p.get("symbol") == other_sym and p.get("direction") == direction
             ]
             if correlated_same_dir:
@@ -279,7 +279,7 @@ class PortfolioRiskController:
         ]
         chronological_closed = sorted(
             valid_closed,
-            key=lambda x: int(x.get("opened_at_ms") or 0)
+            key=lambda x: (int(x.get("closed_at_ms") or 0), str(x.get("position_id") or ""))
         )
 
         running_equity = desk_initial_capital
@@ -732,6 +732,10 @@ class PaperDispatcher:
                         "side": direction,
                         "candidate_id": candidate.candidate_id,
                     }
+                if res.status == OrderStatus.EXPIRED:
+                    reason = res.error or "PAPER_LIMIT_EXPIRED_NO_EXECUTABLE_FILL"
+                    self._record_dispatch_status(candidate.candidate_id, "EXPIRED", reason)
+                    return {"status": "EXPIRED", "reason": reason, "candidate_id": candidate.candidate_id}
                 err_msg = res.error or f"Order status {res.status}"
                 logger.error("Broker execution error for %s: %s", candidate.candidate_id, err_msg)
                 self._record_dispatch_status(candidate.candidate_id, "FAILED", err_msg)
@@ -789,12 +793,7 @@ class PaperDispatcher:
                 position_id=exec_result.get("position_id"),
             )
 
-            # Trigger asynchronous, non-blocking shadow dispatch to Delta Testnet (Phase 2)
-            try:
-                from execution.shadow_bridge import shadow_bridge
-                shadow_bridge.dispatch_shadow_order(order_req)
-            except Exception as e:
-                logger.debug("Shadow bridge dispatch notice: %s", e)
+            # Paper execution never forwards another order to an external venue.
 
             return {
                 "status": "EXECUTED",

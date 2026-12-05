@@ -300,7 +300,7 @@ def test_s5_end_to_end_maker_dispatch_and_profile():
             ob = BoundedOrderbook("BTCUSDT", market_type="FUTURES", max_levels=20)
             bids = [[str(80_000.0 - i * 5.0), "2.0"] for i in range(10)]
             asks = [[str(80_001.0 + i * 5.0), "2.0"] for i in range(10)]
-            ob.apply_snapshot(bids, asks, last_update_id=1)
+            assert ob.apply_snapshot(bids, asks, last_update_id=1, event_time_ms=now_ms, received_at_ms=now_ms)
             orderbooks = {"BTCUSDT": ob}
 
             tracker = SymbolDerivativesTracker("BTCUSDT")
@@ -315,17 +315,20 @@ def test_s5_end_to_end_maker_dispatch_and_profile():
                 patch("collectors.derivatives.SymbolDerivativesTracker.is_spot_telemetry_stale", return_value=False),
             ):
                 from scripts._strategy_test_fixtures import authorized_runtime_fixture
+                from scripts.paper_test_fixtures import publish_cross_after_post
                 with authorized_runtime_fixture():
+                    cross = asyncio.create_task(publish_cross_after_post(ob, 80_000))
                     res = await paper_dispatcher.dispatch_candidate(cand, orderbooks)
+                    await cross
 
             assert res["status"] == "EXECUTED", f"Expected EXECUTED dispatch for S5, got {res}"
             pos = res["position"]
             assert pos["desk"] == "QUANT"
             assert pos["strategy_id"] == STRATEGY_ID
             assert pos["max_hold_ms"] == 24 * 3600 * 1000
-            # Verify passive MAKER fee (~2.0 bps = 0.0002 * notional, well below Taker 0.0004)
-            expected_maker_fee = round(pos["notional_usdt"] * 0.0002, 4)
-            assert abs(pos["entry_fee_usdt"] - expected_maker_fee) < 1e-2
+            # Later book crossing does not prove maker priority; budget a taker fee.
+            conservative_fee = round(pos["notional_usdt"] * 0.0004, 4)
+            assert abs(pos["entry_fee_usdt"] - conservative_fee) < 1e-2
             # Verify 0.75% SL and 1.80% TP distance alignment
             sl_dist_pct = abs(pos["entry_price"] - pos["stop_loss_price"]) / pos["entry_price"] * 100.0
             tp_dist_pct = abs(pos["take_profit_price"] - pos["entry_price"]) / pos["entry_price"] * 100.0

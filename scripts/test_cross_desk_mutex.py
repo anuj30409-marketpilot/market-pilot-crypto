@@ -179,10 +179,10 @@ async def run_tests():
         )
 
         res3 = await paper_dispatcher.dispatch_candidate(cand_overmind_eth_long, orderbooks)
-        assert res3["status"] != "REJECTED" or "MUTEX" not in res3.get("reason", ""), (
-            f"Different symbol should NOT be blocked by symbol mutex: {res3}"
+        assert res3["status"] == "REJECTED" and "CORRELATED_BETA_EXPOSURE" in res3.get("reason", ""), (
+            f"Correlated same-side BTC/ETH must enforce the existing beta limit across desks: {res3}"
         )
-        print("PASS: Test Case 3 (Different Symbol + Same Direction across desks ALLOWED)")
+        print("PASS: Test Case 3 (Same-direction BTC/ETH blocked across desks)")
         print("ALL CROSS-DESK SYMBOL MUTEX TESTS PASSED CLEANLY (100%).")
     finally:
         dispatcher_mod.sqlite_store = orig_disp_store

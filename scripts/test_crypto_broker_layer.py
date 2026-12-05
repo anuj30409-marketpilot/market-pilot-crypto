@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.clock import now_utc_ms, now_utc_iso
+from scripts.paper_test_fixtures import fresh_book, publish_cross_after_post
 from execution.broker_base import (
     BaseCryptoBroker,
     OrderRequest,
@@ -56,12 +57,12 @@ async def test_paper_broker_lifecycle():
     )
 
     # Use simulated orderbooks
-    from collectors.orderbook import BoundedOrderbook
-    ob = BoundedOrderbook("BTCUSDT", max_levels=20)
-    ob.apply_snapshot([["83000.0", "1.0"]], [["83001.0", "1.0"]], 1)
+    ob = fresh_book("BTCUSDT", 83000, 83001)
     orderbooks = {"BTCUSDT": ob}
 
+    cross = asyncio.create_task(publish_cross_after_post(ob, 83000))
     res: OrderExecutionResult = await broker.open_order(req, orderbooks=orderbooks)
+    await cross
     assert res.is_success, f"Open order failed: {res.error}"
     assert res.status == OrderStatus.FILLED
     assert res.executed_qty_base > 0.0, f"qty_base must be positive: {res.executed_qty_base}"
@@ -228,15 +229,15 @@ async def test_dispatcher_integration():
         created_at_iso=now_utc_iso(),
     )
 
-    from collectors.orderbook import BoundedOrderbook
-    ob = BoundedOrderbook("ETHUSDT", max_levels=20)
-    ob.apply_snapshot([["3500.0", "10.0"]], [["3501.0", "10.0"]], 1)
+    ob = fresh_book("ETHUSDT", 3500, 3501)
     orderbooks = {"ETHUSDT": ob}
 
     try:
         from scripts._strategy_test_fixtures import authorized_runtime_fixture
         with authorized_runtime_fixture(spot_at_ms=candidate.timestamp_ms):
+            cross = asyncio.create_task(publish_cross_after_post(ob, 3500))
             res = await paper_dispatcher.dispatch_candidate(candidate, orderbooks)
+            await cross
         assert res.get("status") == "EXECUTED", f"Dispatch failed: {res}"
         pos_data = res.get("position", {})
         assert pos_data.get("entry_price") is not None

@@ -190,8 +190,11 @@ async def run_phase4_tests():
         sqlite_store.insert_candidate(candidate)
 
         from scripts._strategy_test_fixtures import authorized_runtime_fixture
+        from scripts.paper_test_fixtures import fresh_book, publish_cross_after_post
         with authorized_runtime_fixture(spot_at_ms=candidate.timestamp_ms):
+            cross = asyncio.create_task(publish_cross_after_post(ob, 83000))
             res = await paper_dispatcher.dispatch_candidate(candidate, orderbooks)
+            await cross
         assert res["status"] == "EXECUTED", f"Dispatch failed: {res}"
         pos_data = res["position"]
         pos_id = pos_data["position_id"]
@@ -207,7 +210,8 @@ async def run_phase4_tests():
         close_res = await paper_engine.close_position(
             position_id=pos_id,
             reason="TAKE_PROFIT",
-            orderbooks=orderbooks
+            orderbooks={"BTCUSDT": fresh_book("BTCUSDT", pos_data["take_profit_price"] + 1,
+                                              pos_data["take_profit_price"] + 2)}
         )
         assert close_res["status"] == "CLOSED"
         print(f"      Position closed: Exit=${close_res['exit_price']:.2f}, Realised PnL=${close_res['realised_pnl']:.4f}")
