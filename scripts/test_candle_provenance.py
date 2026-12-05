@@ -41,3 +41,35 @@ def test_unfinished_rest_and_time_travel_are_rejected_and_markets_are_isolated(t
         assert [tuple(row) for row in conn.execute(
             "SELECT market_type, is_closed FROM crypto_candle_provenance ORDER BY market_type"
         )] == [("FUTURES", 0), ("SPOT", 1)]
+
+
+async def test_rest_fetch_stamps_receipt_and_does_not_finalize_cross_boundary(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from collectors import kline_rest_fallback as rest
+
+    store = SQLiteStore(tmp_path / "audit.db")
+    poller = rest.KlineRestFallback()
+    poller.symbols, poller.spot_symbols = ["BTCUSDT"], []
+    captured = []
+    tracker = SimpleNamespace(last_candle_time_ms=180_000)
+    monkeypatch.setattr(rest, "sqlite_store", store)
+    monkeypatch.setattr(rest, "derivatives_engine", SimpleNamespace(
+        trackers={"BTCUSDT": tracker}, handle_candle_update=lambda *args: captured.append(args),
+    ))
+    clocks = iter((179_998, 180_020, 180_022, 180_053))
+    monkeypatch.setattr(rest, "now_utc_ms", lambda: next(clocks))
+
+    async def fetch(_):
+        return [[120_000, "100", "102", "98", "100", "10",
+                 179_999, "1000", 7, "5", "500"]]
+
+    monkeypatch.setattr(poller, "_fetch", fetch)
+    await poller._poll_once()
+    with store._get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM crypto_candle_provenance").fetchone()[0] == 0
+    await poller._poll_once()
+    with store._get_connection() as conn:
+        assert tuple(conn.execute(
+            "SELECT is_closed, received_at_ms FROM crypto_candle_provenance"
+        ).fetchone()) == (1, 180_053)
+    assert captured == []  # Persist late final, but don't rewind current flow state.

@@ -83,19 +83,17 @@ class KlineRestFallback:
         return []
 
     async def _poll_once(self):
-        now_ms = now_utc_ms()
         for symbol in self.symbols:
+            requested_ms = now_utc_ms()
             bars = await self._fetch(symbol)
+            received_ms = now_utc_ms()
             if not bars:
                 continue
             tracker = derivatives_engine.trackers.get(symbol)
-            last_open = tracker.last_candle_time_ms if tracker else 0
             for b in bars:
                 try:
                     open_time = int(b[0])
                     close_time = int(b[6])
-                    if open_time < last_open:
-                        continue
                     candle = Candle1m(
                         symbol=symbol,
                         market_type="FUTURES",
@@ -111,8 +109,9 @@ class KlineRestFallback:
                         taker_buy_base_volume=float(b[9]),
                         taker_buy_quote_volume=float(b[10]),
                         event_time_ms=close_time,
-                        received_at_ms=now_ms,
-                        is_closed=(close_time < now_ms),
+                        received_at_ms=received_ms,
+                        # A response that crosses the minute boundary might carry a provisional row.
+                        is_closed=(close_time < requested_ms),
                     )
                 except Exception as e:
                     logger.warning(f"Bad kline row {symbol}: {e}")
@@ -124,17 +123,16 @@ class KlineRestFallback:
 
         # Spot klines poll (Amendment 4: fail-safe freshness for Spot CVD)
         for symbol in self.spot_symbols:
+            requested_ms = now_utc_ms()
             s_bars = await self._fetch_spot(symbol)
+            received_ms = now_utc_ms()
             if not s_bars:
                 continue
             tracker = derivatives_engine.trackers.get(symbol)
-            last_spot_open = tracker.last_spot_candle_time_ms if tracker else 0
             for b in s_bars:
                 try:
                     open_time = int(b[0])
                     close_time = int(b[6])
-                    if open_time < last_spot_open:
-                        continue
                     candle = Candle1m(
                         symbol=symbol,
                         market_type="SPOT",
@@ -150,8 +148,9 @@ class KlineRestFallback:
                         taker_buy_base_volume=float(b[9]),
                         taker_buy_quote_volume=float(b[10]),
                         event_time_ms=close_time,
-                        received_at_ms=now_ms,
-                        is_closed=(close_time < now_ms),
+                        received_at_ms=received_ms,
+                        # A response that crosses the minute boundary might carry a provisional row.
+                        is_closed=(close_time < requested_ms),
                     )
                 except Exception as e:
                     logger.warning(f"Bad spot kline row {symbol}: {e}")
