@@ -18,6 +18,11 @@ HOST = re.compile(r"ubuntu@[a-zA-Z0-9][a-zA-Z0-9.-]+")
 REQUIRED_TABLES = {"crypto_paper_positions", "crypto_candidate_ledger", "crypto_candles_1m"}
 SCRIPT_ROOT = Path(__file__).resolve().parent
 
+if __package__:
+    from .rehearse_crypto_restore import exercise_restore
+else:
+    from rehearse_crypto_restore import exercise_restore
+
 
 def sha256_file(path):
     with path.open("rb") as f:
@@ -136,6 +141,7 @@ def main():
         raise SystemExit("Release held: requirements changed; verify a separate pinned VM2 environment")
     rollback = verify_rollback_backup(args.rollback_db, args.rollback_db_sha256) if args.rollback_db else None
     dependencies = run_offline_suite(archive, args.python)
+    restore = exercise_restore(extract_pinned_archive, prior, archive, args.rollback_db, args.python) if rollback else None
     result = {
         "outcome": "PREFLIGHT_ONLY_NOT_DEPLOYED",
         "candidate_commit": args.commit,
@@ -143,6 +149,7 @@ def main():
         "expected_current_commit": args.expect_current,
         "rollback_git_archive_sha256": hashlib.sha256(prior).hexdigest(),
         "standalone_rollback_db_sha256": rollback,
+        "restore_rehearsal": restore,
         "local_test_environment_sha256": dependencies,
         "vm2": check_remote(args) if args.host else None,
     }

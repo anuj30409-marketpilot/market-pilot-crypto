@@ -36,7 +36,11 @@ To additionally inspect VM2, add `--host ubuntu@<verified-host>`,
 `--rollback-db-sha256 <verified-backup-digest>`. Obtain the rollback snapshot
 using SQLite's online backup mechanism, not by copying a live database file.
 The preflight checks the standalone artifact with SQLite quick_check and verifies
-the Crypto schema. It doesn't read credentials, run remote tests, restart the
+the Crypto schema. With a rollback DB argument it also starts both exact revisions
+on isolated restores, then compares the paper economic ledger before and after
+candidate startup and backward startup against the migrated copy. This checks
+schema and position hydration but is not a runtime service or trading rehearsal.
+It doesn't read credentials, run remote tests, restart the
 service or modify Git, configuration or operational data on VM2.
 
 If the running backend cannot attest `/release/status` or the revision, role,

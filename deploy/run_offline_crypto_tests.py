@@ -3,6 +3,8 @@ import sys
 
 
 def network_guard(event, args):
+    if event in ("subprocess.Popen", "os.system"):
+        raise RuntimeError("External process creation is disabled during release tests")
     if event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"):
         raise RuntimeError("External name lookup is disabled during release tests")
     if event in ("socket.connect", "socket.sendto") and isinstance(args[-1], tuple):

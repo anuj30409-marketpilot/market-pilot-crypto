@@ -71,3 +71,27 @@ def test_archive_must_stay_inside_release_directory(tmp_path, name, kind):
         stage.addfile(item)
     with pytest.raises(ValueError, match="archive"):
         preflight.extract_pinned_archive(archive.getvalue(), tmp_path)
+
+
+def test_economic_fingerprint_changes_when_booked_trade_is_rewritten(tmp_path):
+    from deploy.rehearse_crypto_restore import paper_economic_fingerprint
+
+    db = tmp_path / "history.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("""
+            CREATE TABLE crypto_paper_positions (
+                position_id, symbol, direction, status, execution_mode, notional_usdt,
+                entry_price, exit_price, realised_pnl, entry_fee_usdt, exit_fee_usdt,
+                total_fees_usdt, funding_paid_usdt, opened_at_ms, closed_at_ms
+            )
+        """)
+        conn.execute("""
+            INSERT INTO crypto_paper_positions VALUES
+            ('old','BTCUSDT','LONG','CLOSED','LIVE_PAPER',100,1,1.5,49,0.5,0.5,1,0,10,11)
+        """)
+    original_count, original = paper_economic_fingerprint(db)
+    assert original_count == 1
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE crypto_paper_positions SET realised_pnl=50")
+    count, new = paper_economic_fingerprint(db)
+    assert count == 1 and new != original

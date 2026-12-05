@@ -1,0 +1,83 @@
+"""Rehearse forward startup and backward startup on an isolated SQLite copy."""
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+
+
+STARTUP_PROBE = """
+import sys
+from pathlib import Path
+
+def shield(event, args):
+    if event in ('subprocess.Popen', 'os.system', 'socket.getaddrinfo', 'socket.gethostbyname',
+                 'socket.gethostbyaddr', 'socket.connect', 'socket.sendto'):
+        raise RuntimeError('Network and external processes disabled during restore rehearsal')
+
+sys.addaudithook(shield)
+from config.settings import settings
+from storage.sqlite_store import sqlite_store
+from paper.paper_engine import paper_engine
+target = (Path.cwd() / 'data' / 'crypto_research.db').resolve()
+assert Path(settings.DB_FILE).resolve() == target
+assert Path(sqlite_store.db_path).resolve() == target
+expected_pos = int(sys.argv[1])
+assert len(paper_engine._positions) == expected_pos, 'Position hydration did not match backup'
+"""
+
+
+def paper_economic_fingerprint(path, *, standalone=True):
+    """Read ordered economic position history without revealing individual trades."""
+    checksum = hashlib.sha256()
+    # Standalone input has already been verified to have no sidecars. Scratch copies
+    # may still be in WAL mode; SQLite can create shared-memory files there.
+    mode = "mode=ro&immutable=1" if standalone else "mode=rw"
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?{mode}", uri=True)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise ValueError("Restore rehearsal failed SQLite quick_check")
+        rows = conn.execute("""
+            SELECT position_id, symbol, direction, status, execution_mode, notional_usdt,
+                   entry_price, exit_price, realised_pnl, entry_fee_usdt, exit_fee_usdt,
+                   total_fees_usdt, funding_paid_usdt, opened_at_ms, closed_at_ms
+            FROM crypto_paper_positions ORDER BY position_id
+        """)
+        count = 0
+        for row in rows:
+            checksum.update(json.dumps(row, separators=(",", ":"), allow_nan=False).encode() + b"\n")
+            count += 1
+    return count, checksum.hexdigest()
+
+
+def exercise_restore(extract, prior_archive, candidate_archive, backup, python_bin):
+    """Mutate only scratch restores; fail if forward or reverse startup alters the ledger."""
+    with tempfile.TemporaryDirectory(prefix="crypto-restore-") as raw:
+        root = Path(raw)
+        candidate, prior = root / "candidate", root / "prior"
+        env = {"HOME": str(root), "PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1",
+               "CRYPTO_EXECUTION_MODE": "PAPER", "ALLOW_LIVE_CRYPTO_EXECUTION": "0"}
+        before = paper_economic_fingerprint(backup)
+        for archive, target in ((candidate_archive, candidate), (prior_archive, prior)):
+            target.mkdir()
+            extract(archive, target)
+            (target / "data").mkdir(exist_ok=True)
+        candidate_db = candidate / "data" / "crypto_research.db"
+        shutil.copyfile(backup, candidate_db)
+        cmd = [str(python_bin.absolute()), "-c", STARTUP_PROBE, str(before[0])]
+        subprocess.run(cmd, env=env, cwd=candidate, check=True, timeout=120)
+        if paper_economic_fingerprint(candidate_db, standalone=False) != before:
+            raise ValueError("Candidate startup altered historical position economics")
+        prior_db = prior / "data" / "crypto_research.db"
+        # A SQLite backup includes committed WAL frames; a plain copy may not.
+        with closing(sqlite3.connect(f"{candidate_db.resolve().as_uri()}?mode=rw", uri=True)) as src:
+            with closing(sqlite3.connect(prior_db)) as dst:
+                src.backup(dst)
+        subprocess.run(cmd, env=env, cwd=prior, check=True, timeout=120)
+        if paper_economic_fingerprint(prior_db, standalone=False) != before:
+            raise ValueError("Prior startup cannot preserve the migrated ledger")
+        return {"verified_startups": ["candidate", "prior_on_migrated_copy"],
+                "position_rows": before[0], "position_economic_sha256": before[1]}
