@@ -270,10 +270,8 @@ def test_copilot_phase2_defensive_policy_hook():
         pos.defense_stress_streak_s = 245
         paper_engine._check_sl_tp(pos)
 
-        assert pos.status == "CLOSED", "At Tier-2 streak (245s >= 240s), position must be CLOSED!"
-        assert pos.exit_reason == "COPILOT_DEFENSIVE_SCRATCH", (
-            f"Expected COPILOT_DEFENSIVE_SCRATCH, got {pos.exit_reason}"
-        )
+        assert pos.status == "OPEN", "Tier-2 scratch without executable depth must remain open"
+        assert pos.pending_exit_reason == "COPILOT_DEFENSIVE_SCRATCH"
 
         # Reset setting
         settings.COPILOT_EXECUTION_MODE = "ADVISORY"

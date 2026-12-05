@@ -25,7 +25,7 @@ from paper.slippage import (
     TAKER_FEE_BPS, MAKER_FEE_BPS, FillResult
 )
 from storage.sqlite_store import sqlite_store
-from paper.exit_ledger import exit_state, init_exit_ledger, settle_exit
+from paper.exit_ledger import exit_state, settle_exit
 from paper.slippage import walk_base_quantity
 from paper.passive_entry import observe_limit_fill
 
@@ -214,7 +214,6 @@ class PaperEngine:
         self._boot_time_ms = now_utc_ms()
         self._boot_grace_until_ms = self._boot_time_ms + (15 * 60 * 1000)  # 15 minutes
         sqlite_store.init_paper_tables()
-        init_exit_ledger(sqlite_store)
         self.hydrate_from_db()
 
     def _get_open_positions_unlocked(self) -> List[PaperPosition]:

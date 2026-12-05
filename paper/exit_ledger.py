@@ -5,27 +5,6 @@ from math import isclose
 from paper.slippage import BaseQuantityReceipt
 
 
-def init_exit_ledger(store):
-    with store._get_connection() as conn:
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS crypto_paper_exit_intents (
-                position_id TEXT PRIMARY KEY,
-                reason TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS crypto_paper_exit_receipts (
-                position_id TEXT NOT NULL,
-                event_ms INTEGER NOT NULL,
-                update_id INTEGER NOT NULL,
-                received_ms INTEGER NOT NULL,
-                qty REAL NOT NULL CHECK(qty > 0),
-                notional REAL NOT NULL CHECK(notional > 0),
-                fee REAL NOT NULL CHECK(fee >= 0),
-                levels_json TEXT NOT NULL,
-                PRIMARY KEY(position_id, event_ms, update_id)
-            );
-        """)
-
-
 def exit_state(conn, position_id):
     intent = conn.execute(
         "SELECT reason FROM crypto_paper_exit_intents WHERE position_id=?", (position_id,)

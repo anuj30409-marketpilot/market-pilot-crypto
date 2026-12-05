@@ -89,9 +89,11 @@ def test_short_horizon_ratchet_prohibition():
 
     # Simulate price touching TP (+25 bps)
     pos.mark_price = tp_p
+    from storage.sqlite_store import sqlite_store
+    sqlite_store.upsert_paper_position(pos.to_dict())
     engine._check_sl_tp(pos)
-    assert pos.status == "CLOSED"
-    assert pos.exit_reason == "TAKE_PROFIT"
+    assert pos.status == "OPEN"  # no executable book in this trigger-only fixture
+    assert pos.pending_exit_reason == "TAKE_PROFIT"
 
 
 def test_swing_horizon_ratchet_activation():
@@ -161,9 +163,11 @@ def test_runner_ceiling_and_startup_grace():
 
     # Under boot grace, exit should be deferred if within ceiling + 15m
     # Here, 3h is past 2.5h + 15m (2h 45m), so it should exit immediately on RUNNER_MAX_HOLD_CEILING!
+    from storage.sqlite_store import sqlite_store
+    sqlite_store.upsert_paper_position(pos.to_dict())
     engine._check_sl_tp(pos)
-    assert pos.status == "CLOSED"
-    assert pos.exit_reason == "RUNNER_MAX_HOLD_CEILING"
+    assert pos.status == "OPEN"  # no executable book in this trigger-only fixture
+    assert pos.pending_exit_reason == "RUNNER_MAX_HOLD_CEILING"
 
 
 def test_ml_directional_labels_short_and_ambiguous_bars():

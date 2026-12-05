@@ -108,6 +108,8 @@ class TestTrack2QuantMicrostructure(unittest.TestCase):
             bids=[["99.0", "50.0"]],
             asks=[["100.0", "5.0"]],  # 5.0 base * 100 = $500 max liquidity
             last_update_id=1,
+            event_time_ms=(stamp := __import__("core.clock", fromlist=["now_utc_ms"]).now_utc_ms()),
+            received_at_ms=stamp,
         )
         orderbooks = {"BTCUSDT": thin_book}
 
@@ -129,7 +131,7 @@ class TestTrack2QuantMicrostructure(unittest.TestCase):
         self.assertAlmostEqual(res.remaining_qty_base * res.avg_fill_price, 1000.0, delta=1.0)
 
     def test_05_position_fee_reconciliation_with_funding(self):
-        """Verifies that pos.total_fees_usdt includes entry, exit, and funding paid."""
+        """Verifies that Trade fees are separate from funding; net still reconciles."""
         import asyncio
 
         async def _run():
@@ -147,6 +149,8 @@ class TestTrack2QuantMicrostructure(unittest.TestCase):
                 execution_mode="LIVE_PAPER",
             )
             engine._positions[pos_id] = pos
+            from storage.sqlite_store import sqlite_store
+            sqlite_store.upsert_paper_position(pos.to_dict())
 
             # Close position at $51,000
             book = BoundedOrderbook(symbol="BTCUSDT")
@@ -154,6 +158,8 @@ class TestTrack2QuantMicrostructure(unittest.TestCase):
                 bids=[["51000.0", "1.0"]],
                 asks=[["51010.0", "1.0"]],
                 last_update_id=1,
+                event_time_ms=(stamp := __import__("core.clock", fromlist=["now_utc_ms"]).now_utc_ms()),
+                received_at_ms=stamp,
             )
             res = await engine.close_position(pos_id, reason="TEST_CLOSE", orderbooks={"BTCUSDT": book})
             return pos, res
@@ -161,12 +167,11 @@ class TestTrack2QuantMicrostructure(unittest.TestCase):
         pos, res = asyncio.run(_run())
 
         self.assertEqual(res["status"], "CLOSED")
-        # Exit fee on $10,000 at 4.0 bps is $4.00
-        # Total fees = entry ($4.0) + exit ($4.0) + funding ($2.5) = $10.50
-        self.assertAlmostEqual(pos.total_fees_usdt, 10.50, places=2)
+        # Exit fee on 0.2 base units at $51,000 is $4.08. Funding is separate.
+        self.assertAlmostEqual(pos.total_fees_usdt, 8.08, places=2)
         # Gross PnL = (51000 - 50000) / 50000 * 10000 = $200.00
-        # Net Realised PnL = 200.00 - 10.50 = $189.50
-        self.assertAlmostEqual(pos.realised_pnl, 189.50, delta=0.5)
+        # Net = $200 gross less $8.08 fees and $2.50 funding.
+        self.assertAlmostEqual(pos.realised_pnl, 189.42, places=2)
 
 
 class TestTrack3MLDataPipeline(unittest.TestCase):

@@ -766,6 +766,22 @@ class SQLiteStore:
             CREATE INDEX IF NOT EXISTS idx_paper_pos_cand
             ON crypto_paper_positions (candidate_id);
 
+            CREATE TABLE IF NOT EXISTS crypto_paper_exit_intents (
+                position_id TEXT PRIMARY KEY,
+                reason TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS crypto_paper_exit_receipts (
+                position_id TEXT NOT NULL,
+                event_ms INTEGER NOT NULL,
+                update_id INTEGER NOT NULL,
+                received_ms INTEGER NOT NULL,
+                qty REAL NOT NULL CHECK(qty > 0),
+                notional REAL NOT NULL CHECK(notional > 0),
+                fee REAL NOT NULL CHECK(fee >= 0),
+                levels_json TEXT NOT NULL,
+                PRIMARY KEY(position_id, event_ms, update_id)
+            );
+
             CREATE TABLE IF NOT EXISTS crypto_shadow_orders (
                 shadow_order_id   TEXT PRIMARY KEY,
                 client_order_id   TEXT NOT NULL,

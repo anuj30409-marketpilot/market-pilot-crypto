@@ -14,6 +14,8 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from scripts.paper_test_fixtures import fresh_book
+from unittest.mock import patch as book_patch
 from core.clock import now_utc_ms
 from execution.shadow_bridge import DeltaShadowBridge, AUTH_FAILURE_LATCH_THRESHOLD
 from paper.paper_engine import paper_engine, PaperPosition
@@ -93,12 +95,14 @@ class TestExitOvershoot(unittest.TestCase):
             opened_at_ms=now_utc_ms(),
         )
         paper_engine._positions[pid] = pos
+        sqlite_store.upsert_paper_position(pos.to_dict())
         self._created_pids.append(pid)
         return pos
 
     def test_long_stop_records_positive_overshoot(self):
         pos = self._stop_pos("T-OVR-LONG", "LONG", 80_000.0, 79_520.0, 79_480.0)
-        paper_engine._check_sl_tp(pos)
+        with book_patch("collectors.binance_ws.collector.orderbooks", {pos.symbol: fresh_book(pos.symbol, pos.mark_price - 1, pos.mark_price + 1)}):
+            paper_engine._check_sl_tp(pos)
         self.assertEqual(pos.status, "CLOSED")
         self.assertEqual(pos.exit_reason, "STOP_LOSS")
         self.assertIsNotNone(pos.exit_overshoot_bps)
@@ -108,13 +112,15 @@ class TestExitOvershoot(unittest.TestCase):
 
     def test_short_stop_records_positive_overshoot(self):
         pos = self._stop_pos("T-OVR-SHORT", "SHORT", 80_000.0, 80_480.0, 80_520.0)
-        paper_engine._check_sl_tp(pos)
+        with book_patch("collectors.binance_ws.collector.orderbooks", {pos.symbol: fresh_book(pos.symbol, pos.mark_price - 1, pos.mark_price + 1)}):
+            paper_engine._check_sl_tp(pos)
         self.assertEqual(pos.status, "CLOSED")
         self.assertGreater(pos.exit_overshoot_bps, 0.0)
 
     def test_overshoot_persists_to_sqlite(self):
         pos = self._stop_pos("T-OVR-DB", "LONG", 80_000.0, 79_520.0, 79_480.0)
-        paper_engine._check_sl_tp(pos)
+        with book_patch("collectors.binance_ws.collector.orderbooks", {pos.symbol: fresh_book(pos.symbol, pos.mark_price - 1, pos.mark_price + 1)}):
+            paper_engine._check_sl_tp(pos)
         rows = sqlite_store.get_paper_positions(status="CLOSED", desk="ALL", execution_mode="ALL", limit=500)
         row = next(r for r in rows if r["position_id"] == "T-OVR-DB")
         self.assertAlmostEqual(row["exit_overshoot_bps"], pos.exit_overshoot_bps, places=2)
@@ -122,7 +128,8 @@ class TestExitOvershoot(unittest.TestCase):
     def test_take_profit_has_no_overshoot(self):
         entry = 80_000.0
         pos = self._stop_pos("T-OVR-TP", "LONG", entry, 79_520.0, entry * 1.0165)
-        paper_engine._check_sl_tp(pos)
+        with book_patch("collectors.binance_ws.collector.orderbooks", {pos.symbol: fresh_book(pos.symbol, pos.mark_price - 1, pos.mark_price + 1)}):
+            paper_engine._check_sl_tp(pos)
         self.assertEqual(pos.exit_reason, "TAKE_PROFIT")
         self.assertIsNone(pos.exit_overshoot_bps)
 

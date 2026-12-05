@@ -5,8 +5,8 @@ Tests:
 2. Minimum net edge hurdle enforced at 10.0 bps.
 3. Macro momentum impulse Maker entries incur 2.0 bps adverse selection haircut (Amendment 1).
 4. Macro impulse Post-Only orders schedule 30s cancellation timeout (Amendment 1).
-5. Resting TAKE_PROFIT exits are billed as MAKER (2.0 bps) with 0.0 slippage (Amendment 2).
-6. Defensive STOP_LOSS and RATCHET_PROFIT_LOCK remain billed as TAKER (4.0 bps + gap risk) (Amendment 2).
+5. TAKE_PROFIT uses later executable book evidence at or better than the limit.
+6. Defensive stops use displayed depth and charge taker fees on executed notional.
 """
 import asyncio
 import os
@@ -15,6 +15,8 @@ import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from scripts.paper_test_fixtures import fresh_book
+from storage.sqlite_store import sqlite_store
 from paper.slippage import simulate_maker_fill, MAKER_FEE_BPS, TAKER_FEE_BPS
 from paper.paper_engine import paper_engine, PaperPosition
 from paper.dispatcher import PaperDispatcher
@@ -79,7 +81,7 @@ class TestMakerMigrationAndPruning(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(fill_macro.avg_price, fill_standard.avg_price)
         self.assertEqual(fill_macro.fee_usdt, 1000.0 * (MAKER_FEE_BPS / 10000.0))
 
-    async def test_03_take_profit_maker_exit_fee(self):
+    async def test_03_take_profit_uses_executable_exit_fee(self):
         """Test 3: Resting TAKE_PROFIT exits are billed as MAKER (2.0 bps, 0 slippage) (Amendment 2)."""
         pos_id = "test_pos_tp_001"
         pos = PaperPosition(
@@ -98,12 +100,14 @@ class TestMakerMigrationAndPruning(unittest.IsolatedAsyncioTestCase):
             strategy_id="STRAT_SUPERHUMAN_SWING_V1",
         )
         paper_engine._positions[pos_id] = pos
+        sqlite_store.upsert_paper_position(pos.to_dict())
 
         # Close via TAKE_PROFIT
-        res = await paper_engine.close_position(pos_id, reason="TAKE_PROFIT")
-        expected_exit_fee = 2000.0 * (MAKER_FEE_BPS / 10000.0)  # $0.40 (2.0 bps)
+        res = await paper_engine.close_position(pos_id, reason="TAKE_PROFIT",
+                                                 orderbooks={"BTCUSDT": fresh_book("BTCUSDT", 81600, 81601)})
+        expected_exit_fee = (2000.0 / 80000.0) * 81600 * TAKER_FEE_BPS / 10000.0
         self.assertAlmostEqual(res["exit_fee_usdt"], expected_exit_fee, places=4)
-        self.assertEqual(res["exit_slippage_bps"], 0.0)
+        self.assertIsNone(res["exit_slippage_bps"])
         self.assertEqual(res["exit_price"], 81600.0)
 
     async def test_04_defensive_stops_remain_taker(self):
@@ -124,11 +128,13 @@ class TestMakerMigrationAndPruning(unittest.IsolatedAsyncioTestCase):
             strategy_id="STRAT_SUPERHUMAN_SWING_V1",
         )
         paper_engine._positions[pos_id_sl] = pos_sl
+        sqlite_store.upsert_paper_position(pos_sl.to_dict())
 
         # Close via STOP_LOSS with gap risk
-        res_sl = await paper_engine.close_position(pos_id_sl, reason="STOP_LOSS", gap_risk=True)
-        # Taker fee with gap risk = 4.0 bps * 1.5 = 6.0 bps = $1.20
-        self.assertGreaterEqual(res_sl["exit_fee_usdt"], 2000.0 * (TAKER_FEE_BPS / 10000.0))
+        res_sl = await paper_engine.close_position(pos_id_sl, reason="STOP_LOSS", gap_risk=True,
+                                                   orderbooks={"BTCUSDT": fresh_book("BTCUSDT", 79510, 79511)})
+        # Fee is on executed quote notional, with no invented mark haircut.
+        self.assertAlmostEqual(res_sl["exit_fee_usdt"], (2000.0 / 80000.0) * 79510 * TAKER_FEE_BPS / 10000.0)
 
 
 if __name__ == "__main__":
