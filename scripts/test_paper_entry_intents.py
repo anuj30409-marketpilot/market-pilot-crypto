@@ -33,3 +33,17 @@ async def test_label_failure_rolls_back_entire_entry(tmp_path):
                                            orderbooks={"BTCUSDT": fresh_book("BTCUSDT", 99, 100)})
         assert store.get_paper_positions(execution_mode="ALL") == []
         assert not engine.get_positions()
+
+
+@pytest.mark.asyncio
+async def test_commit_guard_sees_other_desk_exposure_even_with_separate_engines(tmp_path):
+    store = SQLiteStore(db_path=tmp_path / "paper.db")
+    with patch("paper.paper_engine.sqlite_store", store):
+        quant, superhuman = PaperEngine(), PaperEngine()
+        a = await quant.open_position("BTCUSDT", "LONG", 1000, desk="QUANT",
+                                      orderbooks={"BTCUSDT": fresh_book("BTCUSDT", 99, 100)})
+        assert a["status"] == "OPEN"
+        b = await superhuman.open_position("ETHUSDT", "LONG", 1000, desk="OVERMIND",
+                                            orderbooks={"ETHUSDT": fresh_book("ETHUSDT", 49, 50)})
+        assert b["error"] == "RISK_REJECT_CORRELATED_BETA_AT_COMMIT"
+        assert len(store.get_paper_positions(execution_mode="ALL")) == 1

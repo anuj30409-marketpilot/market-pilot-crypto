@@ -30,6 +30,7 @@ from storage.sqlite_store import sqlite_store
 from paper.exit_ledger import exit_state, settle_exit
 from paper.slippage import walk_base_quantity
 from paper.passive_entry import observe_limit_fill
+from paper.risk_commit import check_paper_entry
 
 logger = logging.getLogger("paper.engine")
 
@@ -388,7 +389,11 @@ class PaperEngine:
         res["partial"] = fill.partial
         res["requested_notional"] = fill.requested_notional
         async with self._lock:
-            res = sqlite_store.record_paper_open(intent, fingerprint, res)
+            equity = self.get_summary(desk=pos.desk)["equity_usdt"]
+            res = sqlite_store.record_paper_open(
+                intent, fingerprint, res,
+                risk_check=lambda conn, entry: check_paper_entry(conn, entry, equity),
+            )
             if "error" in res or res.get("replayed"):
                 return res
             self._positions[pos.position_id] = pos

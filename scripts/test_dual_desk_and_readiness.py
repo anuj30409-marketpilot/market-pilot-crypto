@@ -68,7 +68,10 @@ async def run_dual_desk_tests():
         receipt_ms = now_utc_ms()
         assert ob.apply_snapshot(bids, asks, last_update_id=1,
                                  event_time_ms=receipt_ms, received_at_ms=receipt_ms)
-        orderbooks = {"BTCUSDT": ob}
+        eth = BoundedOrderbook("ETHUSDT", market_type="FUTURES", max_levels=20)
+        assert eth.apply_snapshot([[3000.0, 10.0]], [[3001.0, 10.0]], 1,
+                                  event_time_ms=receipt_ms, received_at_ms=receipt_ms)
+        orderbooks = {"BTCUSDT": ob, "ETHUSDT": eth}
 
         # Open Quant position
         q_pos = await paper_engine.open_position(
@@ -84,7 +87,7 @@ async def run_dual_desk_tests():
 
         # Open Superhuman position
         sh_pos = await paper_engine.open_position(
-            symbol="BTCUSDT",
+            symbol="ETHUSDT",
             direction="SHORT",
             notional_usdt=1500.0,
             leverage=5,

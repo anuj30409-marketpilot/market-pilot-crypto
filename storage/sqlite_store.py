@@ -960,7 +960,7 @@ class SQLiteStore:
         with self._get_connection() as conn:
             return self._read_paper_entry_receipt(conn, intent_id, fingerprint)
 
-    def record_paper_open(self, intent_id, fingerprint, receipt):
+    def record_paper_open(self, intent_id, fingerprint, receipt, *, risk_check=None):
         """Atomically publish position, execution label and idempotency receipt."""
         with self._get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -975,6 +975,10 @@ class SQLiteStore:
                 ).fetchone()
                 if legacy is not None:
                     return {"error": "Paper candidate already has a legacy execution"}
+            if risk_check is not None:
+                rejection = risk_check(conn, receipt)
+                if rejection:
+                    return {"error": rejection}
             self.upsert_paper_position(receipt, connection=conn)
             if candidate:
                 self.update_candidate_paper_execution(candidate, entry_price=receipt["entry_price"],

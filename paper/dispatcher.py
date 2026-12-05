@@ -17,6 +17,7 @@ from paper.paper_engine import paper_engine, PAPER_CAPITAL_USDT, DEFAULT_LEVERAG
 from execution import get_crypto_broker, OrderRequest, BaseCryptoBroker
 from execution.broker_base import OrderStatus
 from storage.sqlite_store import sqlite_store
+from paper.risk_commit import LIMITS
 from storage.registry import strategy_registry
 
 logger = logging.getLogger("paper_dispatcher")
@@ -25,11 +26,11 @@ logger = logging.getLogger("paper_dispatcher")
 
 DEFAULT_RISK_PER_TRADE_PCT = 0.50  # 0.50% of equity ($50.00 on $10,000 account)
 ESTIMATED_ROUNDTRIP_FRICTION_PCT = 0.13  # 13 bps (fees + slippage)
-MAX_GROSS_NOTIONAL_PCT = 200.0  # 200% gross exposure max ($20,000 on $10k)
-MAX_NET_DIRECTIONAL_PCT = 100.0  # 100% net long/short max ($10,000 on $10k)
-MAX_CONCURRENT_POSITIONS = 4
+MAX_GROSS_NOTIONAL_PCT = LIMITS["gross_ratio"] * 100  # 200% gross exposure max ($20,000 on $10k)
+MAX_NET_DIRECTIONAL_PCT = LIMITS["net_ratio"] * 100  # 100% net long/short max ($10,000 on $10k)
+MAX_CONCURRENT_POSITIONS = LIMITS["positions"]
 MAX_POSITIONS_PER_SYMBOL = 1   # Strict Asset Mutex: Max 1 position per asset across ALL desks
-MAX_POSITION_NOTIONAL_USDT = 4000.0  # 40% max equity notional cap ($4,000 on $10k)
+MAX_POSITION_NOTIONAL_USDT = LIMITS["notional_usdt"]  # 40% max equity notional cap ($4,000 on $10k)
 DAILY_DRAWDOWN_LIMIT_PCT = 2.50  # 2.50% daily DD circuit breaker ($250 on $10k)
 TOTAL_DRAWDOWN_LIMIT_PCT = 8.00  # 8.00% total peak-to-trough circuit breaker ($800 on $10k per Auditor Mandate)
 CONSECUTIVE_LOSS_LIMIT = 3
