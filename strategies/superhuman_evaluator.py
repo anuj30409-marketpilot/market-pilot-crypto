@@ -80,11 +80,12 @@ def evaluate_superhuman_macro_regime(deriv: DerivativesState, ob: OrderbookSnaps
     # Prevents shorting climax bottom wicks or buying blow-off tops when price is stretched >40 bps beyond 15m Fast EMA
     MAX_PULLBACK_EXTENSION_PCT = 0.0040
     if tracker and hasattr(tracker, "recent_closes") and len(tracker.recent_closes) >= 90:
-        from strategies.swing_momentum import resample_1m_to_15m, _ema, EMA_FAST_15M
-        open_times = getattr(tracker, "recent_open_times", None)
-        c_15m, _, _, _ = resample_1m_to_15m(tracker.recent_closes, tracker.recent_highs, tracker.recent_lows, tracker.recent_volumes, open_times=open_times)
+        from strategies.swing_momentum import resample_finalized_15m, _ema, EMA_FAST_15M
+        c_15m, _, _, _ = resample_finalized_15m(tracker, now_ms)
         ema_fast = _ema(c_15m, EMA_FAST_15M)
-        if ema_fast is not None:
+        if ema_fast is None:
+            rejections.append("REJECT_HTF_HISTORY_UNAVAILABLE")
+        else:
             current_close = tracker.recent_closes[-1]
             if direction == "LONG" and current_close > ema_fast * (1.0 + MAX_PULLBACK_EXTENSION_PCT):
                 rejections.append("REJECT_OVEREXTENDED_PULLBACK")
@@ -419,7 +420,7 @@ def evaluate_superhuman_swing(deriv: DerivativesState, ob: OrderbookSnapshot, tr
     origin="SUPERHUMAN", desk="SUPERHUMAN"
     """
     from strategies.swing_momentum import (
-        resample_1m_to_15m, _ema, _adx, _atr_bps,
+        resample_finalized_15m, _ema, _adx, _atr_bps,
         BAR_SIZE_MINUTES, EMA_FAST_15M, EMA_SLOW_15M, ADX_PERIOD_15M, MIN_15M_BARS
     )
 
@@ -444,17 +445,8 @@ def evaluate_superhuman_swing(deriv: DerivativesState, ob: OrderbookSnapshot, tr
     closes     = list(getattr(tracker, "recent_closes",     []) or [])
     highs      = list(getattr(tracker, "recent_highs",      []) or [])
     lows       = list(getattr(tracker, "recent_lows",       []) or [])
-    volumes    = list(getattr(tracker, "recent_volumes",    []) or [])
-    open_times = list(getattr(tracker, "recent_open_times", []) or [])
 
-    # Resample to 15m bars (UTC clock-aligned when open_times present; completed bars first)
-    c_15m, h_15m, l_15m, v_15m = resample_1m_to_15m(
-        closes, highs, lows, volumes, bar_size=BAR_SIZE_MINUTES, open_times=open_times, include_incomplete=False
-    )
-    if len(c_15m) < MIN_15M_BARS:
-        c_15m, h_15m, l_15m, v_15m = resample_1m_to_15m(
-            closes, highs, lows, volumes, bar_size=BAR_SIZE_MINUTES, open_times=open_times, include_incomplete=True
-        )
+    c_15m, h_15m, l_15m, v_15m = resample_finalized_15m(tracker, now_ms)
 
     if len(c_15m) < MIN_15M_BARS:
         rejections.append("REJECT_INSUFFICIENT_DATA")

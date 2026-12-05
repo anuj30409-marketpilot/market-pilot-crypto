@@ -38,3 +38,22 @@ def test_authoritative_hours_cannot_supply_an_open_or_misaligned_bar():
     assert tracker.recent_1h_bars[0]["source"] == "BINANCE_REST_1H"
     assert tracker.add_authoritative_1h([payload(hour + HOUR_MS)], requested_ms=hour + 2 * HOUR_MS) == 1
     assert [b["open_time_ms"] for b in tracker.recent_1h_bars] == [hour, hour + HOUR_MS]
+
+
+def test_15m_uses_latest_contiguous_final_buckets_and_ignores_future_receipts():
+    from strategies.swing_momentum import resample_finalized_15m
+
+    tracker = SymbolDerivativesTracker("BTCUSDT")
+    hour = 12 * HOUR_MS
+    decision = hour + 45 * MINUTE_MS
+    for minute in range(45):
+        if minute != 20:
+            candle = final_minute(hour, minute)
+            tracker._update_1h_bar_from_1m(candle)
+    assert resample_finalized_15m(tracker, decision)[0] == [100]
+    tracker._update_1h_bar_from_1m(final_minute(hour, 20, final=False))
+    assert resample_finalized_15m(tracker, decision)[0] == [100]
+    tracker.record_final_minute(hour + 20 * MINUTE_MS, hour + 21 * MINUTE_MS - 1, 100, 102, 98, 1, decision + 1)
+    assert resample_finalized_15m(tracker, decision)[0] == [100]
+    assert resample_finalized_15m(tracker, decision + 1)[0] == [100, 100, 100]
+    assert resample_finalized_15m(tracker, hour + HOUR_MS)[0] == []

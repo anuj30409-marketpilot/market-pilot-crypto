@@ -58,6 +58,8 @@ class SymbolDerivativesTracker:
         self.recent_volumes: List[float] = []
         self.recent_open_times: List[int] = []
         self.recent_taker_buy_volumes: List[float] = []
+        # Separate canonical finals from provisional 1m features.
+        self.recent_final_minutes: Dict[int, Tuple[float, float, float, float, int]] = {}
         # 1h completed bar ring buffer for HTF strategies (S5)
         self.recent_1h_bars: List[Dict[str, Any]] = []
         self._final_1m_by_hour: Dict[int, Dict[int, Candle1m]] = {}
@@ -157,6 +159,18 @@ class SymbolDerivativesTracker:
 
         self._update_1h_bar_from_1m(c)
 
+    def record_final_minute(self, open_ms: int, close_ms: int, close: float, high: float,
+                            low: float, volume: float, received_ms: int) -> None:
+        if (
+            open_ms <= 0 or open_ms % MINUTE_MS or close_ms != open_ms + MINUTE_MS - 1
+            or received_ms < close_ms or not all(isfinite(v) for v in (close, high, low, volume))
+            or not (0 < low <= close <= high) or volume < 0
+        ):
+            return
+        self.recent_final_minutes.setdefault(open_ms, (close, high, low, volume, received_ms))
+        if len(self.recent_final_minutes) > 500:
+            self.recent_final_minutes.pop(min(self.recent_final_minutes))
+
     def _merge_closed_hours(self, hours: List[Dict[str, Any]]) -> None:
         existing = {bar["open_time_ms"]: bar for bar in self.recent_1h_bars}
         for bar in hours:
@@ -194,6 +208,9 @@ class SymbolDerivativesTracker:
         """Publish a UTC 1h rollup only when all sixty unique final minutes exist."""
         if c.market_type != "FUTURES" or c.open_time_ms <= 0 or c.open_time_ms % MINUTE_MS:
             return
+        if c.is_closed and c.event_time_ms >= c.close_time_ms:
+            self.record_final_minute(c.open_time_ms, c.close_time_ms, c.close, c.high,
+                                     c.low, c.volume, c.received_at_ms)
         hour = c.open_time_ms - c.open_time_ms % HOUR_MS
         self._newest_hour_observed = max(self._newest_hour_observed, hour)
         retention_edge = self._newest_hour_observed - HOUR_MS
@@ -492,7 +509,9 @@ class DerivativesEngine:
         try:
             url = f"{settings.BINANCE_FUTURES_REST}/fapi/v1/klines?symbol={symbol}&interval=1m&limit=300"
             client = self._get_http_client(timeout=8.0)
+            requested_ms = now_utc_ms()
             resp = await client.get(url, timeout=8.0)
+            received_ms = now_utc_ms()
             if resp.status_code == 200:
                 bars = resp.json()
                 tracker = self.trackers.get(symbol.upper())
@@ -503,6 +522,8 @@ class DerivativesEngine:
                         l = float(b[3])
                         c = float(b[4])
                         v = float(b[5])
+                        if len(b) > 6 and int(b[6]) < requested_ms:
+                            tracker.record_final_minute(open_time, int(b[6]), c, h, l, v, received_ms)
                         taker_buy = float(b[9]) if len(b) > 9 else (v * 0.5)
                         taker_sell = max(0.0, v - taker_buy)
                         cvd_1m = taker_buy - taker_sell

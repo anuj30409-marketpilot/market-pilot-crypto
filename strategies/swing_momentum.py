@@ -127,6 +127,28 @@ def resample_1m_to_15m(
     return c_15m, h_15m, l_15m, v_15m
 
 
+def resample_finalized_15m(tracker, now_ms: int) -> Tuple[List[float], List[float], List[float], List[float]]:
+    """Use only the contiguous finalized 1m suffix through the most recent UTC 15m close."""
+    finals = getattr(tracker, "recent_final_minutes", {})
+    minute_ms = 60_000
+    bar_ms = BAR_SIZE_MINUTES * minute_ms
+    end = now_ms // bar_ms * bar_ms
+    complete = []
+    if isinstance(finals, dict):
+        # Walk backwards by full buckets; never bridge a hole with an earlier bar.
+        for cursor in range(end, end - 33 * bar_ms, -bar_ms):
+            times = range(cursor - bar_ms, cursor, minute_ms)
+            rows = [(ts, finals.get(ts)) for ts in times]
+            if any(row is None or not (ts + minute_ms - 1 <= row[4] <= now_ms) for ts, row in rows):
+                break
+            complete[0:0] = rows
+    return resample_1m_to_15m(
+        [r[0] for _, r in complete], [r[1] for _, r in complete],
+        [r[2] for _, r in complete], [r[3] for _, r in complete],
+        bar_size=BAR_SIZE_MINUTES, open_times=[ts for ts, _ in complete], include_incomplete=False,
+    )
+
+
 def _ema(prices: List[float], period: int) -> Optional[float]:
     """Returns the current EMA value for the given period. Returns None if insufficient data."""
     if len(prices) < period:
@@ -235,17 +257,8 @@ def evaluate_swing_momentum(
     closes     = list(getattr(tracker, "recent_closes",     []) or [])
     highs      = list(getattr(tracker, "recent_highs",      []) or [])
     lows       = list(getattr(tracker, "recent_lows",       []) or [])
-    volumes    = list(getattr(tracker, "recent_volumes",    []) or [])
-    open_times = list(getattr(tracker, "recent_open_times", []) or [])
 
-    # Resample to 15m bars (UTC clock-aligned when open_times present; completed bars first)
-    c_15m, h_15m, l_15m, v_15m = resample_1m_to_15m(
-        closes, highs, lows, volumes, bar_size=BAR_SIZE_MINUTES, open_times=open_times, include_incomplete=False
-    )
-    if len(c_15m) < MIN_15M_BARS:
-        c_15m, h_15m, l_15m, v_15m = resample_1m_to_15m(
-            closes, highs, lows, volumes, bar_size=BAR_SIZE_MINUTES, open_times=open_times, include_incomplete=True
-        )
+    c_15m, h_15m, l_15m, v_15m = resample_finalized_15m(tracker, now_ms)
 
     if len(c_15m) < MIN_15M_BARS:
         rejection_codes.append("REJECT_INSUFFICIENT_DATA")

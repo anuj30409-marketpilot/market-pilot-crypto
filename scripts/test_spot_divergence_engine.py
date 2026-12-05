@@ -76,6 +76,11 @@ def test_conjunctive_gating_amendment_1():
     tracker.recent_highs = [c + 10.0 for c in tracker.recent_closes]
     tracker.recent_lows = [c - 10.0 for c in tracker.recent_closes]
     tracker.recent_volumes = [100.0 for _ in tracker.recent_closes]
+    end = now_utc_ms() // 900_000 * 900_000
+    for idx, ts in enumerate(range(end - len(tracker.recent_closes) * 60_000, end, 60_000)):
+        tracker.record_final_minute(ts, ts + 59_999, tracker.recent_closes[idx],
+                                    tracker.recent_highs[idx], tracker.recent_lows[idx],
+                                    tracker.recent_volumes[idx], ts + 60_000)
 
     # --- Scenario 1: True Institutional Expansion (Both Spot & Perp Buying) ---
     # Z_perp = +2.50, Z_spot = +1.40 -> D_flow = -1.10
@@ -166,6 +171,11 @@ def test_shadow_telemetry_amendment_3():
     tracker.recent_highs = [c + 10.0 for c in tracker.recent_closes]
     tracker.recent_lows = [c - 10.0 for c in tracker.recent_closes]
     tracker.recent_volumes = [100.0 for _ in tracker.recent_closes]
+    end = now_utc_ms() // 900_000 * 900_000
+    for idx, ts in enumerate(range(end - len(tracker.recent_closes) * 60_000, end, 60_000)):
+        tracker.record_final_minute(ts, ts + 59_999, tracker.recent_closes[idx],
+                                    tracker.recent_highs[idx], tracker.recent_lows[idx],
+                                    tracker.recent_volumes[idx], ts + 60_000)
 
     # D_flow = -1.05 (between -1.00 and -1.20).
     # Live gate at -1.20 does NOT reject, but shadow telemetry MUST be logged in decision_reason.

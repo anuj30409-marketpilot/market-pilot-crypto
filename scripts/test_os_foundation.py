@@ -362,6 +362,12 @@ def test_strategies_evaluation():
         t.recent_highs = highs
         t.recent_lows = lows
         t.recent_volumes = [100.0] * len(closes)
+        close_boundary = now_utc_ms() // 900_000 * 900_000
+        t.recent_final_minutes = {
+            ts: (c, h, l, v, ts + 60_000)
+            for ts, c, h, l, v in zip(range(close_boundary - len(closes) * 60_000, close_boundary, 60_000),
+                                     closes, highs, lows, t.recent_volumes)
+        }
         return t
 
     curr_p = 81350.0 * 1.0005
