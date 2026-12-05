@@ -261,8 +261,10 @@ class PortfolioRiskController:
             if p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
         )
         net_24h_pnl = realised_24h + unrealised_24h
+        from storage.sqlite_store import EPOCH_5_START_MS
+        dd_since_ms = EPOCH_5_START_MS if (desk_norm == "QUANT" and now_ms >= EPOCH_5_START_MS) else None
         try:
-            marked = sqlite_store.get_paper_equity_evidence(desk_norm, now_ms)
+            marked = sqlite_store.get_paper_equity_evidence(desk_norm, now_ms, since_ms=dd_since_ms)
         except Exception:
             logger.warning("Persisted paper equity evidence not available for %s", desk_norm)
             marked = {"peak": None, "verified_24h_delta": None}
@@ -294,10 +296,22 @@ class PortfolioRiskController:
 
         running_equity = desk_initial_capital
         high_water_mark = desk_initial_capital
-        for p in chronological_closed:
-            running_equity += (p.get("realised_pnl") or 0.0)
-            if running_equity > high_water_mark:
-                high_water_mark = running_equity
+        if dd_since_ms is not None:
+            # Anchor Epoch 5 high-water mark to actual realized equity at EPOCH_5_START_MS (zero phantom capital)
+            for p in chronological_closed:
+                if int(p.get("closed_at_ms") or 0) < dd_since_ms:
+                    running_equity += (p.get("realised_pnl") or 0.0)
+            high_water_mark = running_equity
+            for p in chronological_closed:
+                if int(p.get("closed_at_ms") or 0) >= dd_since_ms:
+                    running_equity += (p.get("realised_pnl") or 0.0)
+                    if running_equity > high_water_mark:
+                        high_water_mark = running_equity
+        else:
+            for p in chronological_closed:
+                running_equity += (p.get("realised_pnl") or 0.0)
+                if running_equity > high_water_mark:
+                    high_water_mark = running_equity
 
         open_unrealised = sum(
             (p.get("unrealised_pnl") or 0.0) - (p.get("entry_fee_usdt") or 0.0) - (p.get("funding_paid_usdt") or 0.0)

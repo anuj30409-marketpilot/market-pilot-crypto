@@ -161,3 +161,79 @@ def test_ml_retraining_engine_ignores_permission_error_on_candidate_db(monkeypat
     monkeypatch.setattr(Path, "exists", fake_exists)
     engine = MLRetrainingEngine()
     assert engine.db_path == str(DATA_DIR / "crypto_research.db")
+
+
+def test_equity_evidence_since_ms_scopes_peak_without_deleting_history(tmp_path):
+    from storage.sqlite_store import SQLiteStore, EPOCH_5_START_MS
+
+    store = SQLiteStore(tmp_path / "eq_since.db")
+    store.init_paper_tables()
+    pre_t = (EPOCH_5_START_MS - 3600_000) // 60_000 * 60_000
+    post_t = (EPOCH_5_START_MS + 3600_000) // 60_000 * 60_000
+    store.record_verified_paper_equity("QUANT", pre_t, 10057.34)
+    store.record_verified_paper_equity("QUANT", post_t, 9246.73)
+
+    # Default (all-time) preserves original high-water peak
+    all_time = store.get_paper_equity_evidence("QUANT", post_t)
+    assert all_time["peak"] == pytest.approx(10057.34)
+
+    # Scoped since EPOCH_5_START_MS sees only Epoch 5 marks
+    scoped = store.get_paper_equity_evidence("QUANT", post_t, since_ms=EPOCH_5_START_MS)
+    assert scoped["peak"] == pytest.approx(9246.73)
+
+
+def test_quant_epoch5_drawdown_baseline_unblocks_s5_without_phantom_capital(tmp_path, monkeypatch):
+    from paper.dispatcher import PortfolioRiskController
+    from storage.sqlite_store import SQLiteStore, EPOCH_5_START_MS
+    import paper.dispatcher as disp_mod
+
+    store = SQLiteStore(tmp_path / "dd_e5.db")
+    store.init_paper_tables()
+    monkeypatch.setattr(disp_mod, "sqlite_store", store)
+
+    pre_t = EPOCH_5_START_MS - (3 * 86_400_000)
+    post_t = EPOCH_5_START_MS + (4 * 86_400_000)
+    store.record_verified_paper_equity("QUANT", pre_t, 10057.34)
+    store.record_verified_paper_equity("QUANT", post_t, 9190.0)
+
+    # Pre-Epoch-5 loss of -$810 (8.1% all-time DD) must NOT lock QUANT in Epoch 5
+    pre_closed = [{
+        "position_id": "pre-s4",
+        "execution_mode": "LIVE_PAPER",
+        "exit_reason": "STOP_LOSS",
+        "realised_pnl": -810.0,
+        "closed_at_ms": pre_t,
+    }]
+    rc = PortfolioRiskController(store=store)
+    allowed, reason = rc.check_portfolio_limits(
+        symbol="BTCUSDT",
+        direction="LONG",
+        candidate_notional=2000.0,
+        open_positions=[],
+        closed_positions=pre_closed,
+        account_equity=9190.0,
+        now_ms=post_t,
+        desk="QUANT",
+    )
+    assert allowed, f"Expected QUANT allowed in Epoch 5, got: {reason}"
+
+    # An 8.1% loss AFTER EPOCH_5_START_MS (-$750 over 2 days ago, from $9190 -> $8440) MUST still trip 8.0% DD
+    post_closed = pre_closed + [{
+        "position_id": "post-s5-loss",
+        "execution_mode": "LIVE_PAPER",
+        "exit_reason": "STOP_LOSS",
+        "realised_pnl": -750.0,
+        "closed_at_ms": EPOCH_5_START_MS + (2 * 86_400_000),
+    }]
+    allowed2, reason2 = rc.check_portfolio_limits(
+        symbol="BTCUSDT",
+        direction="LONG",
+        candidate_notional=2000.0,
+        open_positions=[],
+        closed_positions=post_closed,
+        account_equity=8440.0,
+        now_ms=post_t,
+        desk="QUANT",
+    )
+    assert not allowed2
+    assert "CIRCUIT_BREAKER_TOTAL_DD" in reason2

@@ -17,6 +17,7 @@ from core.clock import now_utc_ms
 EPOCH_2_START_MS = 1793095000000  # 2026-10-27 09:56:40 UTC (Commit 6c62475: Maker Post-Only & Alpha Pruning)
 EPOCH_3_START_MS = 1793233000000  # 2026-10-29 05:30:00 UTC (Audited v2.5: Risk Quantization & Stationary Ratchets)
 EPOCH_4_START_MS = 1793944030000  # 2026-11-06 05:47:10 UTC (Commit bd6f78c deploy: completed-15m-bar trend filters, Track 1-3 hardening; FM-5 sample restart)
+EPOCH_5_START_MS = 1796492000000  # 2026-12-05 17:33:20 UTC (Commit 24858a4 deploy: S5 ATR SL/TP, SH4 shadow, SH1/S5 taker breakouts)
 
 
 class SQLiteStore:
@@ -1272,7 +1273,9 @@ class SQLiteStore:
                 clauses.append("opened_at_ms >= 1791268500000")
             elif version and version.upper() == "V1":
                 clauses.append("opened_at_ms < 1791268500000")
-            if epoch and epoch.upper() == "EPOCH_4":
+            if epoch and epoch.upper() == "EPOCH_5":
+                clauses.append(f"opened_at_ms >= {EPOCH_5_START_MS}")
+            elif epoch and epoch.upper() == "EPOCH_4":
                 clauses.append(f"opened_at_ms >= {EPOCH_4_START_MS}")
             elif epoch and epoch.upper() == "EPOCH_3":
                 clauses.append(f"opened_at_ms >= {EPOCH_3_START_MS}")
@@ -1313,13 +1316,26 @@ class SQLiteStore:
                          (desk, bucket - 8 * 86400000))
             conn.commit()
 
-    def get_paper_equity_evidence(self, desk, now_ms):
+    def get_paper_equity_evidence(self, desk, now_ms, since_ms: Optional[int] = None):
         day_anchor = now_ms - 86400000
         with self._get_connection() as conn:
-            peak = conn.execute("""
-                SELECT high_water_usdt FROM crypto_paper_equity_high_water
-                WHERE desk=? AND observed_at_ms<=?
-            """, (desk, now_ms)).fetchone()
+            if since_ms is None:
+                peak_row = conn.execute("""
+                    SELECT high_water_usdt FROM crypto_paper_equity_high_water
+                    WHERE desk=? AND observed_at_ms<=?
+                """, (desk, now_ms)).fetchone()
+                peak_val = peak_row[0] if peak_row else None
+            else:
+                hw_row = conn.execute("""
+                    SELECT high_water_usdt FROM crypto_paper_equity_high_water
+                    WHERE desk=? AND observed_at_ms>=? AND observed_at_ms<=?
+                """, (desk, since_ms, now_ms)).fetchone()
+                mark_row = conn.execute("""
+                    SELECT MAX(equity_usdt) FROM crypto_paper_equity_marks
+                    WHERE desk=? AND observed_bucket_ms>=? AND observed_bucket_ms<=?
+                """, (desk, since_ms, now_ms)).fetchone()
+                vals = [v for v in (hw_row[0] if hw_row else None, mark_row[0] if mark_row else None) if v is not None]
+                peak_val = max(vals) if vals else None
             anchor = conn.execute("""
                 SELECT equity_usdt FROM crypto_paper_equity_marks
                 WHERE desk=? AND observed_bucket_ms BETWEEN ? AND ?
@@ -1330,7 +1346,7 @@ class SQLiteStore:
                 WHERE desk=? AND observed_bucket_ms BETWEEN ? AND ?
                 ORDER BY observed_bucket_ms DESC LIMIT 1
             """, (desk, now_ms - 120000, now_ms)).fetchone()
-        return {"peak": peak[0] if peak else None,
+        return {"peak": peak_val,
                 "verified_24h_delta": latest[0] - anchor[0] if latest and anchor else None}
 
     def paper_funding_symbols(self, cutoff_ms):
