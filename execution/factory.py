@@ -11,6 +11,7 @@ from execution.broker_base import BaseCryptoBroker
 from execution.paper_broker import paper_broker
 
 logger = logging.getLogger("execution.factory")
+PAPER_ONLY_ROUTING = True
 _reported_lockout = False
 
 

@@ -7,6 +7,8 @@ import hmac
 import json
 import logging
 import os
+import re
+import sqlite3
 import tempfile
 from pathlib import Path
 from threading import Lock
@@ -92,30 +94,76 @@ def _get_live_merged_feed_statuses() -> List[dict]:
 
 @app.get("/health")
 def get_health():
-    """Returns system health, feed statuses, and canonical clock time."""
-    statuses = _get_live_merged_feed_statuses()
+    """Report legacy symbol heartbeat coverage without claiming channel readiness."""
     now_ms = now_utc_ms()
-    is_degraded = False
+    expected = {("binance_futures", str(sym).upper()) for sym in settings.SYMBOLS_FUTURES}
+    source_available = True
+    try:
+        statuses = _get_live_merged_feed_statuses()
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        logger.exception("Crypto feed health evidence unavailable")
+        source_available = False
+        statuses = []
+
+    observed = {(row.get("feed_name"), row.get("symbol")) for row in statuses}
+    missing = [{"feed_name": name, "symbol": symbol} for name, symbol in sorted(expected - observed)]
+    is_degraded = not source_available or not expected or bool(missing)
     is_quarantined = False
 
-    for f in statuses:
-        state = str(f.get("state", "NORMAL")).upper()
-        last_event = int(f.get("last_event_time_ms") or 0)
-        if last_event > 0 and (now_ms - last_event) > 60_000:
-            is_degraded = True
+    def parse_clock(value):
+        # SQLite/int model clocks only. Missing and invalid clocks are not fresh.
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    reported = []
+    for row in statuses:
+        f = dict(row)
+        state = str(f.get("state") or "UNKNOWN").upper()
+        last_event = parse_clock(f.get("last_event_time_ms"))
+        last_received = parse_clock(f.get("last_received_time_ms"))
         if state in ("QUARANTINED", "ERROR"):
             is_quarantined = True
-        elif state == "DEGRADED":
+            f["evidence_status"] = "QUARANTINED"
+        elif not (0 < last_event <= now_ms + 2_000 and 0 < last_received <= now_ms and last_event <= last_received + 2_000):
+            f["state"] = "DEGRADED"
+            f["evidence_status"] = "UNKNOWN_CLOCK"
             is_degraded = True
+        elif max(now_ms - last_event, now_ms - last_received) > 60_000:
+            f["state"] = "DEGRADED"
+            f["evidence_status"] = "STALE"
+            is_degraded = True
+        elif state != "NORMAL":
+            f["state"] = "DEGRADED"
+            f["evidence_status"] = "UNKNOWN_STATE" if state != "DEGRADED" else "DEGRADED"
+            is_degraded = True
+        else:
+            f["evidence_status"] = "FRESH_AGGREGATE_HEARTBEAT"
+        reported.append(f)
 
     overall = "QUARANTINED" if is_quarantined else ("DEGRADED" if is_degraded else "HEALTHY")
-
     return {
         "status": overall,
         "service": "market-pilot-crypto",
         "server_time_utc": now_utc_iso(),
-        "active_feeds": statuses
+        "active_feeds": reported,
+        "missing_feeds": missing,
+        "expected_feed_count": len(expected),
+        "heartbeat_evidence_available": source_available,
+        "health_scope": "AGGREGATE_SYMBOL_HEARTBEAT_ONLY",
     }
+
+
+@app.get("/release/status", include_in_schema=False)
+def get_release_status():
+    """Expose safe rollout checks without consulting brokers or revealing credentials."""
+    from execution.factory import PAPER_ONLY_ROUTING
+
+    revision = os.getenv("CRYPTO_RELEASE_SHA", "").strip()
+    return {
+        "paper_only": PAPER_ONLY_ROUTING,
+        "revision": revision if re.fullmatch(r"[0-9a-f]{40}", revision) else None,
+        "operator_auth_configured": bool((os.getenv("CRYPTO_ADMIN_TOKEN") or "").strip()),
+    }
+
 
 @app.get("/candles")
 def get_candles(
