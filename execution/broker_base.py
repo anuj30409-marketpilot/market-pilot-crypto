@@ -74,6 +74,8 @@ class OrderRequest:
     stop_loss_distance_usd: float = 0.0
     reduce_only: bool = False
     execution_mode: str = "LIVE_PAPER"
+    base_lot_step: Optional[float] = None
+    risk_budget_usdt: Optional[float] = None
 
 
 @dataclass

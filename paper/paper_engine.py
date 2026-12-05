@@ -28,7 +28,7 @@ from paper.slippage import (
 )
 from storage.sqlite_store import sqlite_store
 from paper.exit_ledger import exit_state, settle_exit
-from paper.slippage import walk_base_quantity
+from paper.slippage import walk_base_quantity, walk_lotted_entry
 from paper.passive_entry import observe_limit_fill
 from paper.risk_commit import check_paper_entry
 from paper.funding import apply_settled_funding, parse_observation
@@ -322,6 +322,9 @@ class PaperEngine:
         execution_mode: str = "LIVE_PAPER",
         posted_limit: Optional[float] = None,
         client_order_id: Optional[str] = None,
+        requested_base: Optional[float] = None,
+        lot_step: Optional[float] = None,
+        risk_budget_usdt: Optional[float] = None,
     ) -> dict:
         """Open a new paper position with realistic orderbook-walk or passive maker fill."""
         symbol = symbol.upper()
@@ -336,7 +339,7 @@ class PaperEngine:
         try:
             fingerprint = json.dumps([symbol, direction.upper(), normalize_desk(desk), notional_usdt, leverage,
                                       stop_loss_price, take_profit_price, order_type.upper(), posted_limit,
-                                      strategy_id, execution_mode], separators=(",", ":"), allow_nan=False)
+                                      strategy_id, execution_mode, requested_base, lot_step, risk_budget_usdt], separators=(",", ":"), allow_nan=False)
         except ValueError:
             return {"error": "Invalid paper order terms"}
         existing = sqlite_store.paper_entry_receipt(intent, fingerprint)
@@ -348,17 +351,27 @@ class PaperEngine:
                 return {"error": "Fresh executable book required for paper limit"}
             try:
                 fill = await observe_limit_fill(ob, "BUY" if direction.upper() == "LONG" else "SELL",
-                                                notional_usdt, posted_limit=posted_limit)
+                                                notional_usdt, posted_limit=posted_limit,
+                                                requested_base=requested_base, lot_step=lot_step)
             except (ValueError, AttributeError) as exc:
                 return {"error": str(exc) or "Executable book unavailable"}
             if fill is None:
                 return {"error": "PAPER_LIMIT_EXPIRED_NO_EXECUTABLE_FILL", "execution_status": "EXPIRED"}
         else:
-            fill = self._simulate_entry(symbol, direction, notional_usdt, orderbooks)
+            fill = self._simulate_entry(symbol, direction, notional_usdt, orderbooks,
+                                        requested_base=requested_base, lot_step=lot_step)
         if fill is None or fill.filled_notional <= 0:
             return {"error": "Orderbook unavailable or insufficient liquidity — cannot simulate entry"}
 
         actual_notional = fill.filled_notional
+        if risk_budget_usdt is not None:
+            if not isfinite(risk_budget_usdt) or not stop_loss_price or risk_budget_usdt <= 0:
+                return {"error": "RISK_REJECT_UNVERIFIED_EXECUTABLE_RISK_BUDGET"}
+            # Charge the filled quantity's stop distance plus the unchanged round-trip reserve.
+            actual_risk = actual_notional / fill.avg_price * abs(fill.avg_price - stop_loss_price) + actual_notional * 0.0013
+            if actual_risk > risk_budget_usdt + 0.01:
+                return {"error": "RISK_REJECT_ACTUAL_FILL_RISK_BUDGET"}
+            risk_loss_usd = actual_risk
         margin = actual_notional / leverage
 
         pos = PaperPosition(
@@ -684,8 +697,7 @@ class PaperEngine:
 
     def _simulate_entry(
         self, symbol: str, direction: str, notional: float,
-        orderbooks: Optional[Dict], order_type: str = "TAKER",
-        strategy_id: str = "STRAT_UNKNOWN",
+        orderbooks: Optional[Dict], *, requested_base=None, lot_step=None,
     ) -> Optional[FillResult]:
         if not orderbooks or symbol not in orderbooks:
             return None
@@ -700,7 +712,18 @@ class PaperEngine:
             levels = get_ask_levels(ob)
         else:
             levels = get_bid_levels(ob)
-        return simulate_fill(direction.upper(), notional, levels, mid)
+        if requested_base is None and lot_step is None:
+            return simulate_fill("BUY" if direction.upper() == "LONG" else "SELL", notional, levels, mid)
+        side = "BUY" if direction.upper() == "LONG" else "SELL"
+        try:
+            receipt = walk_lotted_entry(side, requested_base if requested_base is not None else notional / mid,
+                                        levels, notional, lot_step=lot_step)
+        except ValueError:
+            return None
+        if not receipt.filled_base:
+            return None
+        return FillResult(receipt.avg_price, abs(receipt.avg_price - mid) / mid * 10000, receipt.filled_notional,
+                          notional, receipt.remaining_base > 1e-12, len(receipt.fills), receipt.fee_usdt)
 
     def _settle_paper_exit(self, pos, reason, orderbooks):
         if pos.pending_exit_reason and pos.pending_exit_reason != "TAKE_PROFIT":

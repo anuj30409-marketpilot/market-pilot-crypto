@@ -40,3 +40,12 @@ def test_limit_never_executes_at_a_worse_price(side, levels, limit, expected):
 def test_malformed_or_repeated_book_is_rejected(levels):
     with pytest.raises(ValueError):
         walk_base_quantity("SELL", 10, levels)
+
+
+def test_lotted_entry_never_rounds_up_depth_or_executable_notional():
+    from paper.slippage import walk_lotted_entry
+
+    result = walk_lotted_entry("BUY", 1, [(101, 0.37), (102, 0.31)], 57, lot_step=0.1)
+    assert result.filled_base == pytest.approx(0.5)
+    assert result.filled_notional == pytest.approx(50.63)
+    assert result.remaining_base == pytest.approx(0.5)

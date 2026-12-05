@@ -70,6 +70,9 @@ class PaperBroker(BaseCryptoBroker):
             execution_mode=request.execution_mode,
             posted_limit=request.price if order_type == "MAKER" else None,
             client_order_id=request.client_order_id,
+            requested_base=request.quantity_base if request.quantity_base > 0 else None,
+            lot_step=request.base_lot_step,
+            risk_budget_usdt=request.risk_budget_usdt,
         )
 
         if "error" in pos_dict:
@@ -85,7 +88,7 @@ class PaperBroker(BaseCryptoBroker):
         entry_price = float(pos_dict.get("entry_price", 0.0))
         actual_notional = float(pos_dict.get("notional_usdt", notional))
         qty_base = (actual_notional / entry_price) if entry_price > 0 else 0.0
-        requested_qty = (notional / entry_price) if entry_price > 0 else 0.0
+        requested_qty = request.quantity_base if request.quantity_base > 0 else ((notional / entry_price) if entry_price > 0 else 0.0)
         is_partial = bool(pos_dict.get("partial", False))
         order_status = OrderStatus.PARTIALLY_FILLED if is_partial else OrderStatus.FILLED
 

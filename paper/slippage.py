@@ -7,6 +7,7 @@ No external dependencies — uses the in-memory BoundedOrderbook already
 maintained by the WebSocket collector.
 """
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_DOWN
 from typing import List, Tuple, Optional
 import logging
 from math import fsum, isfinite
@@ -73,6 +74,7 @@ def walk_base_quantity(
     *,
     limit_price: Optional[float] = None,
     fee_bps: float = TAKER_FEE_BPS,
+    notional_ceiling: Optional[float] = None,
 ) -> BaseQuantityReceipt:
     """Return exact per-level displayed fills; never substitute a mark for missing size."""
     if side not in ("BUY", "SELL"):
@@ -84,6 +86,9 @@ def walk_base_quantity(
     if limit_price is not None and (not isfinite(limit_price) or limit_price <= 0):
         raise ValueError("Limit must be positive and finite")
 
+    if notional_ceiling is not None and (not isfinite(notional_ceiling) or notional_ceiling <= 0):
+        raise ValueError("Notional ceiling must be positive and finite")
+    budget = notional_ceiling
     parsed = [(float(price), float(quantity)) for price, quantity in levels]
     if any(
         not isfinite(price) or price <= 0 or not isfinite(quantity) or quantity <= 0
@@ -103,10 +108,33 @@ def walk_base_quantity(
             (side == "BUY" and price > limit_price) or (side == "SELL" and price < limit_price)
         ):
             break
-        filled = min(remaining, available_base)
+        filled = min(remaining, available_base, budget / price if budget is not None else remaining)
+        if filled <= 0:
+            break
         fills.append((price, filled))
         remaining -= filled
+        if budget is not None:
+            budget = max(0.0, budget - filled * price)
     return BaseQuantityReceipt(requested_base, tuple(fills), fee_bps)
+
+
+def walk_lotted_entry(side, requested_base, levels, notional_ceiling, *, lot_step=None, limit_price=None):
+    receipt = walk_base_quantity(side, requested_base, levels, limit_price=limit_price,
+                                 notional_ceiling=notional_ceiling)
+    if lot_step is None:
+        return receipt
+    if not isfinite(lot_step) or lot_step <= 0:
+        raise ValueError("Invalid base lot step")
+    step = Decimal(str(lot_step))
+    lots = (Decimal(str(receipt.filled_base)) / step).to_integral_value(rounding=ROUND_DOWN)
+    usable = float(lots * step)
+    if usable <= 0:
+        return BaseQuantityReceipt(requested_base, (), receipt.fee_bps)
+    exact = walk_base_quantity(side, usable, levels, limit_price=limit_price,
+                               notional_ceiling=notional_ceiling)
+    if not abs(exact.filled_base - usable) <= 1e-12 * max(usable, lot_step):
+        return BaseQuantityReceipt(requested_base, (), receipt.fee_bps)
+    return BaseQuantityReceipt(requested_base, exact.fills, exact.fee_bps)
 
 
 def simulate_maker_fill(

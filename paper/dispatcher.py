@@ -700,6 +700,8 @@ class PaperDispatcher:
                 order_type=order_type,
                 notional_usdt=notional_usdt,
                 quantity_base=quantized_qty_base,
+                base_lot_step=contract_val,
+                risk_budget_usdt=risk_budget_usd,
                 leverage=DEFAULT_LEVERAGE,
                 stop_loss_price=sl_price,
                 take_profit_price=tp_price,
