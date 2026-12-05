@@ -79,6 +79,10 @@ class TestSH2Convergence(unittest.TestCase):
 
         self.assertEqual(cand.decision, "ACCEPT")
         self.assertIn("SHORT", cand.decision_reason)
+        self.assertIn("discovery only", cand.decision_reason)
+        self.assertIn("no paired hedge", cand.decision_reason)
+        self.assertIn("HeuristicNetEdge=", cand.decision_reason)
+        self.assertIsNone(cand.hypothetical_entry)
         self.assertEqual(cand.strategy_id, SH2_ID)
         self.assertEqual(cand.engine_version, "v2.0-SH2-SHADOW")
         self.assertGreater(cand.expected_net_edge_bps, 5.0)

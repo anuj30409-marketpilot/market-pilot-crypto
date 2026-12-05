@@ -7,11 +7,12 @@ Runs in parallel with Strong Quant, maintaining an independent paper portfolio:
 
 Strategies:
 1. STRAT_SUPERHUMAN_MACRO_REGIME_V1: Regime inflection & multi-timeframe CVD momentum.
-2. STRAT_SUPERHUMAN_CROSS_VENUE_V1: Basis dislocation & convergence arbitration.
+2. STRAT_SUPERHUMAN_CROSS_VENUE_V1: Single-leg basis convergence discovery (no paired execution).
 3. STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1: Compression-to-expansion breakout thesis.
 """
 import asyncio
 import logging
+from math import isfinite
 from typing import Dict, List, Optional
 from config.settings import settings
 from config.currency import currency_service
@@ -163,7 +164,11 @@ def evaluate_superhuman_macro_regime(deriv: DerivativesState, ob: OrderbookSnaps
 
 
 def evaluate_superhuman_cross_venue(deriv: DerivativesState, ob: OrderbookSnapshot, tracker=None) -> CandidateRecord:
-    """Superhuman Cross-Venue Basis Convergence Arbitrage (STRAT_SUPERHUMAN_CROSS_VENUE_V1).
+    """Single-leg cross-venue basis convergence discovery (SH2).
+
+    Binance and Delta marks form a reference spread for a hypothetical Delta
+    direction. This path does not price a Delta fill, submit either leg, or
+    demonstrate a hedged arbitrage. The net edge is a screening heuristic.
 
     Modernized with Auditor Amendments 1, 5, and 6:
     1. Tradeable Sweet Spot: max(5.0, delta_spread_bps + 2.0) <= |dislocation| <= 12.0 bps.
@@ -229,12 +234,10 @@ def evaluate_superhuman_cross_venue(deriv: DerivativesState, ob: OrderbookSnapsh
 
     decision = "ACCEPT" if not rejections else "REJECT"
     decision_reason = (
-        f"Accepted: Superhuman Cross-Venue Dislocation {direction} "
-        f"(Basis={signed_basis_bps:+.1f}bps, DeltaSpread={delta_spread_bps:.1f}bps, NetEdge={expected_net_edge_bps:.1f}bps)"
+        f"Accepted for discovery only: SH2 Single-Leg Basis Convergence {direction}, no paired hedge "
+        f"(Basis={signed_basis_bps:+.1f}bps, DeltaSpread={delta_spread_bps:.1f}bps, HeuristicNetEdge={expected_net_edge_bps:.1f}bps)"
         if not rejections else f"Rejected: {', '.join(rejections)}"
     )
-
-    hypothetical_entry = (ob.best_ask if direction == "LONG" else ob.best_bid) if not rejections else ob.mid_price
 
     return CandidateRecord(
         candidate_id=cand_id,
@@ -247,7 +250,7 @@ def evaluate_superhuman_cross_venue(deriv: DerivativesState, ob: OrderbookSnapsh
         decision=decision,
         direction=direction if decision == "ACCEPT" and direction in ("LONG", "SHORT") else None,
         decision_reason=decision_reason,
-        hypothetical_entry=hypothetical_entry,
+        hypothetical_entry=None,  # Binance quote is not a Delta execution price.
         strategy_id=SH2_ID,
         strategy_version="1.0.0",
         feature_version="1.0",
@@ -263,6 +266,45 @@ def evaluate_superhuman_cross_venue(deriv: DerivativesState, ob: OrderbookSnapsh
         execution_venue="DELTA_INDIA",
         created_at_iso=ms_to_iso(now_ms),
     )
+
+
+def _sh3_compression_windows(tracker, decision_ms: int):
+    """Three consecutive causal BB/Keltner windows on witnessed final minutes."""
+    minute_ms = 60_000
+    period = 20
+    required = 25  # Preserve the existing warmup minimum; last 3 endpoints are evaluated.
+    last_open = (decision_ms // minute_ms - 1) * minute_ms
+    first_open = last_open - (required - 1) * minute_ms
+    receipts = getattr(tracker, "recent_final_minutes", None)
+    if not isinstance(receipts, dict) or first_open <= 0:
+        return ()
+
+    bars = []
+    for open_ms in range(first_open, last_open + 1, minute_ms):
+        receipt = receipts.get(open_ms)
+        if not isinstance(receipt, (list, tuple)) or len(receipt) != 5:
+            return ()  # Missing, provisional or unproven.
+        close, high, low, _, received_ms = receipt
+        if not (
+            all(isinstance(v, (int, float)) and isfinite(v) for v in (close, high, low, received_ms))
+            and 0 < low <= close <= high
+            and open_ms + minute_ms - 1 <= received_ms <= decision_ms
+        ):
+            return ()
+        bars.append((close, high, low))
+
+    windows = []
+    for end in range(required - 3, required):
+        start = end - period + 1
+        closes = [bars[k][0] for k in range(start, end + 1)]
+        avg = sum(closes) / period
+        std = (sum((px - avg) ** 2 for px in closes) / period) ** 0.5
+        atr = sum(
+            max(high - low, abs(high - bars[k - 1][0]), abs(low - bars[k - 1][0]))
+            for k, (_, high, low) in enumerate(bars[start:end + 1], start)
+        ) / period
+        windows.append((atr > 0 and std < 0.75 * atr, atr, avg - 1.5 * atr, avg + 1.5 * atr))
+    return tuple(windows)
 
 
 def evaluate_superhuman_vol_expansion(deriv: DerivativesState, ob: OrderbookSnapshot, tracker=None) -> CandidateRecord:
@@ -285,53 +327,16 @@ def evaluate_superhuman_vol_expansion(deriv: DerivativesState, ob: OrderbookSnap
     if not ok_parity:
         rejections.append(f"REJECT_EXECUTION_UNCERTAINTY_{parity_code}")
 
-    # 2. Extract price history for squeeze calculation
-    closes = list(getattr(tracker, "recent_closes", []) or [])
-    highs = list(getattr(tracker, "recent_highs", []) or [])
-    lows = list(getattr(tracker, "recent_lows", []) or [])
-
-    if len(closes) < 25:
-        rejections.append("REJECT_INSUFFICIENT_DATA")
-        period_closes = closes
+    # 2. Require three immediately consecutive compressed final bars, with
+    # each window's own causal ATR. A fresh breakout price is not another bar.
+    windows = _sh3_compression_windows(tracker, now_ms)
+    if not windows:
+        rejections.append("REJECT_INSUFFICIENT_FINAL_CANDLE_EVIDENCE")
         atr20 = 0.0
-        squeeze_active = False
-        squeeze_streak = 0
-        kc_upper = ob.mid_price
-        kc_lower = ob.mid_price
+        kc_lower = kc_upper = ob.mid_price
     else:
-        # 20-period Bollinger Bands & Keltner Channels
-        period_closes = closes[-20:]
-        sma20 = sum(period_closes) / 20.0
-        var20 = sum((x - sma20) ** 2 for x in period_closes) / 20.0
-        std20 = var20 ** 0.5
-
-        # True Range calculation for ATR
-        trs = []
-        for i in range(-20, 0):
-            h = highs[i] if abs(i) <= len(highs) else period_closes[i]
-            l = lows[i] if abs(i) <= len(lows) else period_closes[i]
-            prev_c = closes[i - 1] if abs(i - 1) <= len(closes) else period_closes[i]
-            tr = max(h - l, abs(h - prev_c), abs(l - prev_c))
-            trs.append(tr)
-        atr20 = sum(trs) / len(trs) if trs else std20
-
-        # Carter Squeeze Condition: BB compressed inside Keltner (std20 < 0.75 * atr20)
-        kc_upper = sma20 + (1.5 * atr20)
-        kc_lower = sma20 - (1.5 * atr20)
-
-        # Measure compression streak over prior bars
-        streak = 0
-        for offset in range(3, 7):
-            if len(closes) >= offset + 20:
-                hist_closes = closes[-offset-20 : -offset]
-                h_mean = sum(hist_closes) / 20.0
-                h_std = (sum((x - h_mean) ** 2 for x in hist_closes) / 20.0) ** 0.5
-                if h_std < (0.75 * atr20):
-                    streak += 1
-        squeeze_streak = streak
-        squeeze_active = std20 < (0.75 * atr20) or streak >= 3
-
-        if not squeeze_active and streak < 3:
+        _, atr20, kc_lower, kc_upper = windows[-1]
+        if not all(compressed for compressed, _, _, _ in windows):
             rejections.append("REJECT_NO_VOLATILITY_COMPRESSION")
 
     # 3. Orderflow and Breakout Trigger
@@ -657,9 +662,9 @@ class SuperhumanEvaluator:
         )
         sh2 = StrategyDefinition(
             strategy_id=SH2_ID,
-            strategy_name="Superhuman Cross-Venue Dislocation Fader",
+            strategy_name="Superhuman Single-Leg Basis Convergence Discovery",
             version="1.0.0",
-            hypothesis="Exploits basis dislocation between Binance and Delta when basis expands.",
+            hypothesis="Single-leg Delta convergence hypothesis screened on Binance-Delta marks; no paired hedge or executable arbitrage is modeled.",
             feature_version="1.0",
             parameter_version="1.0",
             entry_rules={"dislocation_bps": 10.0, "parity_status": "PARITY_VERIFIED"},

@@ -20,6 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.contracts import DerivativesState, OrderbookSnapshot, CandidateRecord
 from strategies.superhuman_evaluator import evaluate_superhuman_vol_expansion, SH3_ID
+
+EVAL_MS = 1_793_099_040_000
 from paper.dispatcher import paper_dispatcher
 
 
@@ -29,12 +31,22 @@ class MockTracker:
         self.recent_highs = highs or [c + 20.0 for c in closes]
         self.recent_lows = lows or [c - 20.0 for c in closes]
         self._spot_z = spot_z
+        start = EVAL_MS - len(closes) * 60_000
+        self.recent_final_minutes = {
+            start + i * 60_000: (c, h, l, 100.0, start + (i + 1) * 60_000)
+            for i, (c, h, l) in enumerate(zip(self.recent_closes, self.recent_highs, self.recent_lows))
+        }
 
     def compute_spot_perp_divergence_z(self):
         return self._spot_z
 
 
 class TestSH3Squeeze(unittest.TestCase):
+
+    def setUp(self):
+        clock = patch("strategies.superhuman_evaluator.now_utc_ms", return_value=EVAL_MS)
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def _create_mock_state(self, cvd_z: float = 1.6, imb_5: float = 0.40, mid_price: float = 80000.0):
         deriv = DerivativesState(
@@ -158,6 +170,38 @@ class TestSH3Squeeze(unittest.TestCase):
         self.assertEqual(cand.decision, "REJECT")
         self.assertIn("REJECT_EXECUTION_UNCERTAINTY_PARITY_DELTA_ILLIQUID", cand.decision_reason)
 
+    @patch("strategies.superhuman_evaluator.parity_engine.evaluate_parity", return_value=(True, "PARITY_VERIFIED", {}))
+    def test_sh3_rejects_single_compressed_window_even_with_supported_breakout(self, _):
+        from strategies.superhuman_evaluator import _sh3_compression_windows
+
+        closes = [80000.0 + i * 5 for i in range(30)]
+        highs = [c + 1 for c in closes]
+        lows = [c - 1 for c in closes]
+        # Widen only the last range, which must not retroactively increase the
+        # ATR used by the previous two compression decisions.
+        highs[-1] = closes[-1] + 700
+        lows[-1] = closes[-1] - 700
+        tracker = MockTracker(closes, highs, lows)
+        self.assertEqual([w[0] for w in _sh3_compression_windows(tracker, EVAL_MS)], [False, False, True])
+        deriv, ob = self._create_mock_state(cvd_z=1.8, imb_5=0.45, mid_price=80500.0)
+        cand = evaluate_superhuman_vol_expansion(deriv, ob, tracker)
+        self.assertIn("REJECT_NO_VOLATILITY_COMPRESSION", cand.rejection_codes)
+        self.assertNotIn("REJECT_SQUEEZE_NOT_FIRED", cand.rejection_codes)
+
+    @patch("strategies.superhuman_evaluator.parity_engine.evaluate_parity", return_value=(True, "PARITY_VERIFIED", {}))
+    def test_sh3_rejects_gap_and_future_receipt_despite_populated_legacy_arrays(self, _):
+        deriv, ob = self._create_mock_state(cvd_z=1.8, imb_5=0.45, mid_price=80100.0)
+        for mutate in ("gap", "future_receipt"):
+            tracker = MockTracker([80000.0 + i % 3 * 5 for i in range(30)])
+            key = EVAL_MS - 3 * 60_000
+            if mutate == "gap":
+                tracker.recent_final_minutes.pop(key)
+            else:
+                tracker.recent_final_minutes[key] = (*tracker.recent_final_minutes[key][:4], EVAL_MS + 1)
+            cand = evaluate_superhuman_vol_expansion(deriv, ob, tracker)
+            self.assertEqual(cand.decision, "REJECT")
+            self.assertIn("REJECT_INSUFFICIENT_FINAL_CANDLE_EVIDENCE", cand.rejection_codes)
+
     def test_sh3_dispatcher_shadow_intercept(self):
         """Verifies PaperDispatcher intercepts accepted SH3 candidates and records them in shadow mode without spending capital."""
         now_ms = 1793099000000
@@ -197,14 +241,14 @@ class TestSH3Squeeze(unittest.TestCase):
 
     @patch("strategies.superhuman_evaluator.parity_engine.evaluate_parity")
     def test_sh3_cold_start_under_25_bars(self, mock_parity):
-        """Cold start (<25 bars) must reject cleanly with REJECT_INSUFFICIENT_DATA instead of UnboundLocalError."""
+        """Cold start (<25 final bars) must reject with an explicit evidence reason."""
         mock_parity.return_value = (True, "PARITY_VERIFIED", {"dislocation_bps": 1.0, "delta_spread_bps": 1.0})
         deriv, ob = self._create_mock_state(cvd_z=0.5, imb_5=0.1, mid_price=80000.0)
         tracker = MockTracker(closes=[80000.0, 80005.0, 80010.0])
 
         cand = evaluate_superhuman_vol_expansion(deriv, ob, tracker=tracker)
         self.assertEqual(cand.decision, "REJECT")
-        self.assertIn("REJECT_INSUFFICIENT_DATA", cand.rejection_codes)
+        self.assertIn("REJECT_INSUFFICIENT_FINAL_CANDLE_EVIDENCE", cand.rejection_codes)
 
 
 if __name__ == "__main__":
