@@ -101,3 +101,17 @@ def test_batched_overlaps_after_restart_do_not_duplicate_trade_ids(tmp_path):
     counts = Counter(tuple(v.values()) for file in tmp_path.rglob("*.parquet") for v in
                      raw.pq.ParquetFile(file).read(columns=["market_type", "trade_id"]).to_pylist())
     assert counts == {("FUTURES", i): 1 for i in (1, 2, 3, 4)} | {("SPOT", 2): 1}
+
+
+@pytest.mark.skipif(not raw.HAS_PYARROW, reason="requires pyarrow")
+def test_disk_pressure_pauses_new_raw_parts_without_deleting_existing(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    store = ParquetStore(tmp_path, min_free_bytes=100)
+    monkeypatch.setattr(raw.shutil, "disk_usage", lambda _: SimpleNamespace(free=1000))
+    store.write_agg_trades_batch([trade(1)])
+    earlier = {p: p.read_bytes() for p in tmp_path.rglob("*.parquet")}
+    monkeypatch.setattr(raw.shutil, "disk_usage", lambda _: SimpleNamespace(free=20))
+    with pytest.raises(OSError, match="preserve disk reserve"):
+        store.write_agg_trades_batch([trade(2)])
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*.parquet")} == earlier

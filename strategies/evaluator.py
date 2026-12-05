@@ -112,25 +112,31 @@ class StrategyEvaluator:
         """Runs a single evaluation sweep across all tracked symbols and strategies."""
         records: List[CandidateRecord] = []
 
+        cycle = now_utc_ms() // 60000 * 60000
         for symbol in settings.SYMBOLS_FUTURES:
             upper = symbol.upper()
+            sqlite_store.record_paper_evaluation_cycle(cycle, "QUANT", upper, "STARTED")
             
             # Fetch orderbook snapshot
             if upper not in collector.orderbooks:
+                sqlite_store.record_paper_evaluation_cycle(cycle, "QUANT", upper, "MISSING_BOOK")
                 logger.warning("Symbol %s not in collector.orderbooks", upper)
                 continue
             try:
                 ob = collector.orderbooks[upper].get_snapshot()
             except Exception as e:
+                sqlite_store.record_paper_evaluation_cycle(cycle, "QUANT", upper, "BOOK_UNAVAILABLE")
                 logger.warning("Orderbook snapshot failed for %s: %s", upper, e)
                 continue
 
             # Fetch derivatives state
             if upper not in derivatives_engine.trackers:
+                sqlite_store.record_paper_evaluation_cycle(cycle, "QUANT", upper, "MISSING_DERIVATIVES")
                 logger.warning("Symbol %s not in derivatives_engine.trackers", upper)
                 continue
             deriv = derivatives_engine.trackers[upper].get_state()
             if not deriv:
+                sqlite_store.record_paper_evaluation_cycle(cycle, "QUANT", upper, "MISSING_DERIVATIVES")
                 tracker = derivatives_engine.trackers.get(upper)
                 logger.warning("Symbol %s has no deriv state (mark=%s, last_candle=%s)", upper, getattr(tracker, 'mark_price', None), getattr(tracker, 'last_candle_time_ms', None))
                 continue
@@ -237,6 +243,7 @@ class StrategyEvaluator:
                 # prevents duplicate execution if a prior process already filled.
                 sym_cands.append(cand5)
             sqlite_store.insert_candidates_batch(to_insert)
+            sqlite_store.record_paper_evaluation_cycle(cycle, "QUANT", upper, "EVALUATED")
             for cand in sym_cands:
                 records.append(cand)
                 if cand.decision == "ACCEPT":

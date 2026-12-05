@@ -707,18 +707,26 @@ class SuperhumanEvaluator:
 
     async def evaluate_once(self) -> List[CandidateRecord]:
         records: List[CandidateRecord] = []
+        cycle = now_utc_ms() // 60000 * 60000
         for symbol in settings.SYMBOLS_FUTURES:
             upper = symbol.upper()
-            if upper not in collector.orderbooks or upper not in derivatives_engine.trackers:
+            sqlite_store.record_paper_evaluation_cycle(cycle, "OVERMIND", upper, "STARTED")
+            if upper not in collector.orderbooks:
+                sqlite_store.record_paper_evaluation_cycle(cycle, "OVERMIND", upper, "MISSING_BOOK")
+                continue
+            if upper not in derivatives_engine.trackers:
+                sqlite_store.record_paper_evaluation_cycle(cycle, "OVERMIND", upper, "MISSING_DERIVATIVES")
                 continue
 
             try:
                 ob = collector.orderbooks[upper].get_snapshot()
             except Exception:
+                sqlite_store.record_paper_evaluation_cycle(cycle, "OVERMIND", upper, "BOOK_UNAVAILABLE")
                 continue
 
             deriv = derivatives_engine.trackers[upper].get_state()
             if not deriv:
+                sqlite_store.record_paper_evaluation_cycle(cycle, "OVERMIND", upper, "MISSING_DERIVATIVES")
                 continue
 
             tracker = derivatives_engine.trackers.get(upper)
@@ -736,6 +744,7 @@ class SuperhumanEvaluator:
 
             sym_cands = [c1, c2, c3, c4]
             sqlite_store.insert_candidates_batch(sym_cands)
+            sqlite_store.record_paper_evaluation_cycle(cycle, "OVERMIND", upper, "EVALUATED")
             for cand in sym_cands:
                 records.append(cand)
                 if cand.decision == "ACCEPT":

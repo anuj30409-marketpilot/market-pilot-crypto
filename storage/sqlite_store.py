@@ -210,6 +210,14 @@ class SQLiteStore:
             CREATE INDEX IF NOT EXISTS idx_crypto_candidates_ts
             ON crypto_candidate_ledger (timestamp_ms DESC);
 
+            CREATE TABLE IF NOT EXISTS crypto_paper_evaluation_cycles (
+                cycle_minute_ms INTEGER NOT NULL,
+                desk TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                state TEXT NOT NULL,
+                PRIMARY KEY(cycle_minute_ms, desk, symbol)
+            );
+
             CREATE TABLE IF NOT EXISTS crypto_currency_rates (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 timestamp_ms INTEGER NOT NULL,
@@ -714,6 +722,35 @@ class SQLiteStore:
                 LIMIT ?
                 """, (limit,))
             return [dict(r) for r in cur.fetchall()]
+
+    def record_paper_evaluation_cycle(self, cycle_minute_ms, desk, symbol, state):
+        states = ("STARTED", "EVALUATED", "MISSING_BOOK", "BOOK_UNAVAILABLE", "MISSING_DERIVATIVES")
+        if type(cycle_minute_ms) is not int or cycle_minute_ms <= 0 or cycle_minute_ms % 60000:
+            raise ValueError("Evaluation cycle must have a real UTC minute")
+        if desk not in ("QUANT", "OVERMIND") or state not in states:
+            raise ValueError("Invalid paper cycle state")
+        with self._get_connection() as conn:
+            conn.execute("""
+                INSERT INTO crypto_paper_evaluation_cycles VALUES (?,?,?,?)
+                ON CONFLICT(cycle_minute_ms,desk,symbol) DO UPDATE SET state=excluded.state
+                WHERE crypto_paper_evaluation_cycles.state='STARTED' OR excluded.state='EVALUATED'
+            """, (cycle_minute_ms, desk, symbol, state))
+            if state == "STARTED":
+                conn.execute("DELETE FROM crypto_paper_evaluation_cycles WHERE cycle_minute_ms<?",
+                             (cycle_minute_ms - 8*86400000,))
+            conn.commit()
+
+    def get_paper_evaluation_cycles(self, start_ms, end_ms):
+        with self._get_connection() as conn:
+            rows = conn.execute("""
+                SELECT desk,symbol,state,COUNT(*) AS observed
+                FROM crypto_paper_evaluation_cycles
+                WHERE cycle_minute_ms>=? AND cycle_minute_ms<?
+                GROUP BY desk,symbol,state ORDER BY desk,symbol,state
+            """, (start_ms, end_ms)).fetchall()
+        return {"scope": "OBSERVED_STARTED_EVALUATION_CYCLES_ONLY",
+                "unobserved_cycles": None, "start_ms": start_ms, "end_ms": end_ms,
+                "observed_states": [dict(r) for r in rows]}
 
     def get_s5_observation_counts(self, start_ms: int, end_ms: int) -> dict:
         """Observed canonical hour decisions, not an inferred opportunity denominator."""

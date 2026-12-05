@@ -33,6 +33,7 @@ from core.contracts import AggTrade
 logger = logging.getLogger(__name__)
 
 RAW_IDENTITY_CACHE_SIZE = 32_768
+_RAW_MIN_FREE_BYTES = 512 * 1024 * 1024
 _PARTITION_INDEX_SIZE = 32
 _RANGE_FILENAME = re.compile(r"part_h[0-9]{2}_(futures|spot)_([0-9]+)_([0-9]+)_[0-9a-f]{64}\.parquet")
 _HASH_FILENAME = re.compile(r"part_h[0-9]{2}_(futures|spot)_[0-9a-f]{64}\.parquet")
@@ -54,7 +55,10 @@ def valid_archive_trade(trade: AggTrade) -> bool:
 
 
 class ParquetStore:
-    def __init__(self, base_dir: Path = settings.PARQUET_BASE):
+    def __init__(self, base_dir: Path = settings.PARQUET_BASE, *, min_free_bytes: int = _RAW_MIN_FREE_BYTES):
+        if type(min_free_bytes) is not int or min_free_bytes < 0:
+            raise ValueError("Raw archive free-space reserve must be a nonnegative integer")
+        self._min_free_bytes = min_free_bytes
         self.base_dir = base_dir
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self._last_prune_ts = 0.0
@@ -156,6 +160,8 @@ class ParquetStore:
                     seen = self._existing_ids(out_dir, hour_str, market, group)
                     ordered = sorted((t for t in group if t.trade_id not in seen), key=lambda t: t.trade_id)
                     if ordered:
+                        if shutil.disk_usage(out_dir).free < self._min_free_bytes:
+                            raise OSError(errno.ENOSPC, "Crypto raw archive paused to preserve disk reserve")
                         digest = hashlib.sha256(",".join(str(t.trade_id) for t in ordered).encode("ascii")).hexdigest()
                         lo, hi = ordered[0].trade_id, ordered[-1].trade_id
                         final = out_dir / f"part_h{hour_str}_{market.lower()}_{lo}_{hi}_{digest}.parquet"
