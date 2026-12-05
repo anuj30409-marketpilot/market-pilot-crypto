@@ -15,24 +15,66 @@
 
 ---
 
-## 1. Fast 1-Click Deployment from Windows
+## 1. VM2 Crypto release preflight (read-only)
 
-All scripts are located in `deploy\` and use your existing Oracle SSH key (`%USERPROFILE%\.ssh\market-pilot-oracle`).
+The old VM2 scripts no longer overwrite the live checkout or install packages in its
+existing virtual environment. Their only supported operation is the no-write
+preflight below. VM1's frontend and the separate VM2 Commodity application are
+outside this procedure.
 
-### A. Deploy Crypto Research Daemon (Oracle VM 2)
-When changes are pushed to `market-pilot-crypto` repository:
-```powershell
-powershell -ExecutionPolicy Bypass -File deploy\deploy_vm2.ps1
+Run the local exact-commit gate before staging production artifacts:
+
+```bash
+python3 deploy/verify_crypto_release.py \
+  --commit <candidate-full-sha> --expect-current <running-full-sha> \
+  --python <isolated-test-environment-python>
 ```
-**What this script does automatically**:
-1. Connects to Oracle VM 2 (`129.154.244.236`).
-2. Pulls latest `main` branch.
-3. Updates Python virtual environment packages (`requirements.txt`).
-4. Executes the 3 automated test suites (`test_os_foundation.py`, `test_phase4_dispatcher.py`, `test_phase5_control.py`).
-5. Restarts `crypto-pilot.service` via `sudo systemctl restart`.
-6. Performs health check queries against `http://127.0.0.1:8800/currency` and `/regime`.
 
----
+To additionally inspect VM2, add `--host ubuntu@<verified-host>`,
+`--known-hosts <pinned-file>`, `--identity <ssh-key-path>`,
+`--rollback-db <local-online-backup>`, and
+`--rollback-db-sha256 <verified-backup-digest>`. Obtain the rollback snapshot
+using SQLite's online backup mechanism, not by copying a live database file.
+The preflight checks the standalone artifact with SQLite quick_check and verifies
+the Crypto schema. It doesn't read credentials, run remote tests, restart the
+service or modify Git, configuration or operational data on VM2.
+
+If the running backend cannot attest `/release/status` or the revision, role,
+Paper-only mode, flat ledger, or settled recovery don't match, the remote
+preflight stops. Unknown is not flat. A legacy backend returning 404 is not a
+reason to bypass the hold. The documented ledger check alone cannot prove
+exchange exposure. Preserve the separate operator/auth protection and private
+VM2 network boundaries before enabling writes.
+
+### Staged release and rollback contract
+
+1. Keep the candidate archive digest, prior archive digest, exact full Git pins,
+   environment fingerprint, rollback DB digest, and preflight result. Stage in
+   a separate, release-specific directory. Never install dependencies into the
+   running copy or use checkout/pull in the live tree.
+2. Rehearse the new code against a separate restored backup and the exact target
+   dependencies. Keep verified prior bytes, a tested restore path, and identical
+   resolved dependency versions available. Test migrations and refuse a rollback
+   that would lose ledger writes. No reset, test fixture, or historical ledger
+   rewrite is part of the release.
+3. After the approved interval starts, acquire the Crypto-only release lock.
+   Check the expected process, known permissions, flat positions, no unresolved
+   recovery and Paper-only configuration. Quiesce only Crypto Pilot, verify flat
+   state again and take the final consistent snapshot before switching code. Do
+   not touch the Commodity process, datastore, relay, or gateway configuration.
+   Switching code must not use a writable scratch copy of the actual ledger, and
+   the next process must attest the staged exact Git SHA.
+4. Verify the unit restarted from the intended release, detailed feed/worker
+   readiness, reconciliation, and protected operator paths. A response from a
+   currency endpoint is not readiness. Keep release and rollback receipts. If
+   verification fails, stop Crypto Pilot before reverting the executable. Keep
+   the new ledger intact until it is confirmed that the old code can read it
+   without discarding data; isolate for an operator-reviewed restore if not.
+   Never run both versions as writers.
+
+The preflight produces `PREFLIGHT_ONLY_NOT_DEPLOYED`. It is not an apply tool,
+a production receipt, a test of public reachability, or authorization to
+bootstrap the operator configuration automatically.
 
 ### B. Deploy Frontend Dashboard (Oracle VM 1)
 When changes are made to the React frontend UI (`market-pilot` repository):
@@ -57,11 +99,8 @@ If you prefer logging into the Oracle VMs directly:
 ```bash
 ssh -i ~/.ssh/market-pilot-oracle ubuntu@129.154.244.236
 ```
-Then run the self-contained deployment script:
-```bash
-cd /home/ubuntu/market-pilot-crypto
-bash deploy/deploy_vm2.sh
-```
+Do not run an in-place deployment. Use the staged release contract above. The
+VM2 shell helper without arguments exits without affecting the running service.
 
 To inspect live daemon logs at any time:
 ```bash
