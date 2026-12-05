@@ -4,6 +4,7 @@ Stores 1-minute aggregated candles, feed health events, and paper trading state.
 Configured with WAL mode and busy timeouts for high reliability on low-resource VMs.
 """
 import json
+from math import isfinite
 import sqlite3
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
@@ -116,6 +117,18 @@ class SQLiteStore:
                 received_at_ms INTEGER NOT NULL,
                 PRIMARY KEY (symbol, market_type, open_time_ms)
             );
+
+            -- Separate table: unchanged legacy candle layout and no historical finality guesses.
+            CREATE TABLE IF NOT EXISTS crypto_candle_provenance (
+                symbol TEXT NOT NULL,
+                market_type TEXT NOT NULL,
+                open_time_ms INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                is_closed INTEGER NOT NULL CHECK (is_closed IN (0, 1)),
+                event_time_ms INTEGER NOT NULL,
+                received_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (symbol, market_type, open_time_ms)
+            ) WITHOUT ROWID;
 
             CREATE INDEX IF NOT EXISTS idx_crypto_candles_time 
             ON crypto_candles_1m (symbol, market_type, open_time_ms DESC);
@@ -368,8 +381,47 @@ class SQLiteStore:
 
             conn.commit()
 
-    def upsert_candle(self, c: Candle1m):
+    def upsert_candle(self, c: Candle1m, *, source: str) -> bool:
+        """Store one canonical observation. Only accepted observations may update live features."""
+        values = (c.open, c.high, c.low, c.close, c.volume, c.quote_volume,
+                  c.taker_buy_base_volume, c.taker_buy_quote_volume)
+        if not (
+            source in ("BINANCE_WS", "BINANCE_REST")
+            and c.market_type in ("SPOT", "FUTURES")
+            and c.symbol
+            and c.open_time_ms > 0 and c.open_time_ms % 60_000 == 0
+            and c.close_time_ms == c.open_time_ms + 59_999
+            and c.open_time_ms <= c.event_time_ms <= c.received_at_ms + 1_000
+            and (not c.is_closed or c.event_time_ms >= c.close_time_ms)
+            and (source != "BINANCE_REST" or (c.is_closed and c.received_at_ms > c.close_time_ms))
+            and all(isfinite(v) for v in values)
+            and 0 < c.low <= min(c.open, c.close) <= max(c.open, c.close) <= c.high
+            and c.trades_count >= 0
+            and 0 <= c.taker_buy_base_volume <= c.volume
+            and 0 <= c.taker_buy_quote_volume <= c.quote_volume
+        ):
+            return False
+
         with self._get_connection() as conn:
+            change = conn.execute("""
+            INSERT INTO crypto_candle_provenance (
+                symbol, market_type, open_time_ms, source, is_closed, event_time_ms, received_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol, market_type, open_time_ms) DO UPDATE SET
+                source = excluded.source,
+                is_closed = excluded.is_closed,
+                event_time_ms = excluded.event_time_ms,
+                received_at_ms = excluded.received_at_ms
+            WHERE crypto_candle_provenance.is_closed = 0
+              AND (excluded.is_closed = 1 OR (
+                excluded.source = crypto_candle_provenance.source
+                AND excluded.event_time_ms > crypto_candle_provenance.event_time_ms
+              ))
+            """, (c.symbol, c.market_type, c.open_time_ms, source, int(c.is_closed),
+                  c.event_time_ms, c.received_at_ms))
+            if change.rowcount != 1:
+                return False
+
             conn.execute("""
             INSERT INTO crypto_candles_1m (
                 symbol, market_type, open_time_ms, close_time_ms,
@@ -378,13 +430,16 @@ class SQLiteStore:
                 event_time_ms, received_at_ms
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(symbol, market_type, open_time_ms) DO UPDATE SET
+                close_time_ms = excluded.close_time_ms,
+                open = excluded.open,
+                high = excluded.high,
+                low = excluded.low,
                 close = excluded.close,
-                high = max(crypto_candles_1m.high, excluded.high),
-                low = min(crypto_candles_1m.low, excluded.low),
                 volume = excluded.volume,
                 quote_volume = excluded.quote_volume,
                 trades_count = excluded.trades_count,
                 taker_buy_base_volume = excluded.taker_buy_base_volume,
+                taker_buy_quote_volume = excluded.taker_buy_quote_volume,
                 event_time_ms = excluded.event_time_ms,
                 received_at_ms = excluded.received_at_ms
             """, (
@@ -393,7 +448,7 @@ class SQLiteStore:
                 c.trades_count, c.taker_buy_base_volume, c.taker_buy_quote_volume,
                 c.event_time_ms, c.received_at_ms
             ))
-            conn.commit()
+            return True
 
     def update_feed_status(self, status: FeedStatus):
         with self._get_connection() as conn:

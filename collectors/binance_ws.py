@@ -127,8 +127,10 @@ class BinanceStreamCollector:
             if "@kline" in stream_lower:
                 k = payload.get("k", {})
                 symbol = (payload.get("s") or k.get("s") or (stream_name.split("@")[0] if "@" in stream_name else "")).upper()
-                event_time_ms = payload.get("E", received_ms)
-                
+                event_time_ms = payload.get("E")
+                if type(event_time_ms) is not int or type(k.get("x")) is not bool:
+                    return
+
                 market_type = "SPOT" if is_spot else "FUTURES"
                 candle = Candle1m(
                     symbol=symbol,
@@ -148,9 +150,14 @@ class BinanceStreamCollector:
                     received_at_ms=received_ms,
                     is_closed=bool(k.get("x"))
                 )
-                # Store completed candles or update latest bar in SQLite
-                sqlite_store.upsert_candle(candle)
-                
+                if not sqlite_store.upsert_candle(candle, source="BINANCE_WS"):
+                    return
+                tracker = derivatives_engine.trackers.get(symbol)
+                last_open = (tracker.last_spot_candle_time_ms if is_spot else tracker.last_candle_time_ms) if tracker else 0
+                # Retain a late final in storage, but never rewind the live indicators.
+                if candle.open_time_ms < last_open:
+                    return
+
                 if is_spot:
                     derivatives_engine.handle_spot_candle_update(candle)
                 else:

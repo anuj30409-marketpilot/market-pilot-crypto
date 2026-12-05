@@ -117,8 +117,10 @@ class KlineRestFallback:
                 except Exception as e:
                     logger.warning(f"Bad kline row {symbol}: {e}")
                     continue
-                sqlite_store.upsert_candle(candle)
-                derivatives_engine.handle_candle_update(candle, "NORMAL")
+                if sqlite_store.upsert_candle(candle, source="BINANCE_REST") and (
+                    not tracker or candle.open_time_ms >= tracker.last_candle_time_ms
+                ):
+                    derivatives_engine.handle_candle_update(candle, "NORMAL")
 
         # Spot klines poll (Amendment 4: fail-safe freshness for Spot CVD)
         for symbol in self.spot_symbols:
@@ -154,8 +156,10 @@ class KlineRestFallback:
                 except Exception as e:
                     logger.warning(f"Bad spot kline row {symbol}: {e}")
                     continue
-                sqlite_store.upsert_candle(candle)
-                derivatives_engine.handle_spot_candle_update(candle)
+                if sqlite_store.upsert_candle(candle, source="BINANCE_REST") and (
+                    not tracker or candle.open_time_ms >= tracker.last_spot_candle_time_ms
+                ):
+                    derivatives_engine.handle_spot_candle_update(candle)
 
     async def run(self):
         logger.info(
