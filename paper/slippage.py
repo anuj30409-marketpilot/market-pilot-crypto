@@ -9,6 +9,7 @@ maintained by the WebSocket collector.
 from dataclasses import dataclass
 from typing import List, Tuple, Optional
 import logging
+from math import fsum, isfinite
 
 logger = logging.getLogger("paper.slippage")
 
@@ -35,6 +36,77 @@ class FillResult:
     partial: bool             # True if book was too thin to fill in full
     levels_consumed: int      # How many orderbook levels were walked
     fee_usdt: float           # Taker/maker fee in USDT
+
+
+@dataclass(frozen=True)
+class BaseQuantityReceipt:
+    """Simulated execution evidence, expressed in instrument base units."""
+    requested_base: float
+    fills: Tuple[Tuple[float, float], ...]
+    fee_bps: float
+
+    @property
+    def filled_base(self) -> float:
+        return fsum(quantity for _, quantity in self.fills)
+
+    @property
+    def remaining_base(self) -> float:
+        return max(0.0, self.requested_base - self.filled_base)
+
+    @property
+    def filled_notional(self) -> float:
+        return fsum(price * quantity for price, quantity in self.fills)
+
+    @property
+    def avg_price(self) -> Optional[float]:
+        return self.filled_notional / self.filled_base if self.filled_base else None
+
+    @property
+    def fee_usdt(self) -> float:
+        return self.filled_notional * self.fee_bps / 10_000.0
+
+
+def walk_base_quantity(
+    side: str,
+    requested_base: float,
+    levels: List[Tuple[float, float]],
+    *,
+    limit_price: Optional[float] = None,
+    fee_bps: float = TAKER_FEE_BPS,
+) -> BaseQuantityReceipt:
+    """Return exact per-level displayed fills; never substitute a mark for missing size."""
+    if side not in ("BUY", "SELL"):
+        raise ValueError("Unsupported execution side")
+    if not isfinite(requested_base) or requested_base <= 0:
+        raise ValueError("Requested base quantity must be positive and finite")
+    if not isfinite(fee_bps) or fee_bps < 0:
+        raise ValueError("Fee must be finite and nonnegative")
+    if limit_price is not None and (not isfinite(limit_price) or limit_price <= 0):
+        raise ValueError("Limit must be positive and finite")
+
+    parsed = [(float(price), float(quantity)) for price, quantity in levels]
+    if any(
+        not isfinite(price) or price <= 0 or not isfinite(quantity) or quantity <= 0
+        or not isfinite(price * min(requested_base, quantity))
+        for price, quantity in parsed
+    ):
+        raise ValueError("Invalid displayed level")
+    if len({price for price, _ in parsed}) != len(parsed):
+        raise ValueError("Duplicate displayed price")
+    parsed.sort(key=lambda level: level[0], reverse=side == "SELL")
+    fills = []
+    remaining = requested_base
+    for price, available_base in parsed:
+        if remaining <= 0:
+            break
+        if limit_price is not None and (
+            (side == "BUY" and price > limit_price) or (side == "SELL" and price < limit_price)
+        ):
+            break
+        filled = min(remaining, available_base)
+        fills.append((price, filled))
+        remaining -= filled
+    return BaseQuantityReceipt(requested_base, tuple(fills), fee_bps)
 
 
 def simulate_maker_fill(
