@@ -125,7 +125,7 @@ class ReconciliationEngine:
                     logger.critical("RECONCILIATION ERROR: %s direction mismatch (Internal: %s, Exch: %s)!", sym, int_dir, exch_dir)
 
             # Size variance check (Aggregates base quantity across twin positions)
-            total_int_qty = sum(float(p.get("qty_base") or 0.0) for p in pos_list)
+            total_int_qty = sum(float(p.get("remaining_qty_base", p.get("qty_base")) or 0.0) for p in pos_list)
             exch_qty = float(exch_pos.get("qty_base") or exch_pos.get("quantity") or 0.0)
 
             if total_int_qty > 0 and exch_qty > 0:

@@ -1162,7 +1162,12 @@ class SQLiteStore:
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             params.append(limit)
             cur = conn.execute(
-                f"SELECT * FROM crypto_paper_positions {where} "
+                f"""SELECT p.*,
+                    CASE WHEN p.status='OPEN' THEN max(0.0,
+                        COALESCE(NULLIF(p.qty_base,0), p.notional_usdt / NULLIF(p.entry_price,0), 0)
+                        - COALESCE((SELECT SUM(r.qty) FROM crypto_paper_exit_receipts r WHERE r.position_id=p.position_id),0))
+                    ELSE 0.0 END AS remaining_qty_base
+                    FROM crypto_paper_positions p {where} """
                 f"ORDER BY opened_at_ms DESC LIMIT ?",
                 params,
             )

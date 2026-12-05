@@ -22,8 +22,6 @@ from paper.paper_engine import (
     PaperEngine,
     PaperPosition,
     normalize_desk,
-    QUANT_CAPITAL_USDT,
-    OVERMIND_CAPITAL_USDT,
 )
 
 logger = logging.getLogger("execution.paper_broker")
@@ -192,11 +190,10 @@ class PaperBroker(BaseCryptoBroker):
         target_desk = normalize_desk(desk)
         summary = self.engine.get_summary(desk=target_desk)
 
-        base_capital = OVERMIND_CAPITAL_USDT if target_desk == "OVERMIND" else QUANT_CAPITAL_USDT
-        equity = float(summary.get("current_capital", base_capital))
-        margin_used = float(summary.get("margin_used", 0.0))
-        avail = max(0.0, equity - margin_used)
-        unrealised = float(summary.get("total_unrealised_pnl", 0.0))
+        equity = float(summary["equity_usdt"])
+        margin_used = float(summary["margin_used_usdt"])
+        avail = float(summary["margin_free_usdt"])
+        unrealised = float(summary["total_unrealised_pnl"])
 
         return BrokerBalance(
             desk=target_desk,

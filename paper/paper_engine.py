@@ -525,8 +525,10 @@ class PaperEngine:
         # Open equity nets already incurred entry fees and accrued funding
         total_unrealised = sum(p.unrealised_pnl - p.entry_fee_usdt - p.funding_paid_usdt for p in open_pos)
         total_realised = sum(p.realised_pnl or 0.0 for p in closed_pos) + sum(p.partial_realised for p in open_pos)
-        total_fees = sum(p.total_fees_usdt for p in positions_list)
-        total_funding = sum(p.funding_paid_usdt for p in positions_list)
+        # Legacy total_fees_usdt sometimes combined funding with execution fees.
+        total_fees = sum(p.entry_fee_usdt + (p.exit_fee_usdt if p.exit_fee_usdt is not None else p.exit_receipt_fees)
+                         for p in sanitized)
+        total_funding = sum(p.funding_paid_usdt for p in sanitized)
         margin_used = sum(p.margin_usdt for p in open_pos)
         
         current_equity = capital + total_realised + total_unrealised
