@@ -170,6 +170,7 @@ class TestSH3Squeeze(unittest.TestCase):
             model_version="deepseek-r1-vol-squeeze",
             signal_version="v2.0",
             decision="ACCEPT",
+            direction="LONG",
             decision_reason="Accepted: Superhuman Volatility Squeeze Expansion LONG (Price=80100.00, CVD_z=+1.80, NetEdge=+56.0bps)",
             hypothetical_entry=80102.0,
             strategy_id=SH3_ID,
@@ -188,7 +189,9 @@ class TestSH3Squeeze(unittest.TestCase):
             created_at_iso="2026-10-27T10:00:00Z",
         )
 
-        res = asyncio.run(paper_dispatcher.dispatch_candidate(cand, {}))
+        from scripts._strategy_test_fixtures import authorized_runtime_fixture
+        with authorized_runtime_fixture():
+            res = asyncio.run(paper_dispatcher.dispatch_candidate(cand, {}))
         self.assertEqual(res["status"], "SHADOW_RECORDED")
         self.assertEqual(res["reason"], "SH3_SHADOW_DISCOVERY_ACTIVE_PER_FM5")
 

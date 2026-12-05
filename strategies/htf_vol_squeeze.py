@@ -242,6 +242,7 @@ def evaluate_htf_vol_squeeze(
         model_version="rule-based-1h-vol-squeeze",
         signal_version="v1.0",
         decision=decision,
+        direction=direction if decision == "ACCEPT" and direction in ("LONG", "SHORT") else None,
         decision_reason=decision_reason,
         hypothetical_entry=hypothetical_entry,
         strategy_id=STRATEGY_ID,

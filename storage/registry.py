@@ -65,6 +65,28 @@ class StrategyDefinition(BaseModel):
     research_commit_hash: str = "HEAD"
 
 
+# These ceilings scope the deployed signal version and its owning desk. A
+# durable registry status can tighten, but never extend, the current rollout.
+RUNTIME_STRATEGY_POLICY = {
+    "STRAT_FUNDING_REVERSION_V1": ("QUANT", "1.0.0", "PARKED"),
+    "STRAT_ORDERBOOK_MOMENTUM_V1": ("QUANT", "1.0.0", "PARKED"),
+    "STRAT_LIQUIDATION_FADER_V1": ("QUANT", "1.0.0", "PARKED"),
+    "STRAT_SWING_MOMENTUM_V1": ("QUANT", "2.0.0", "DISCOVERY"),
+    "STRAT_QUANT_HTF_SQUEEZE_V1": ("QUANT", "1.0.0", "PAPER"),
+    "STRAT_SUPERHUMAN_MACRO_REGIME_V1": ("OVERMIND", "1.0.0", "PAPER"),
+    "STRAT_SUPERHUMAN_CROSS_VENUE_V1": ("OVERMIND", "1.0.0", "DISCOVERY"),
+    "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1": ("OVERMIND", "1.0.0", "DISCOVERY"),
+    "STRAT_SUPERHUMAN_SWING_V1": ("OVERMIND", "2.0.0", "PAPER"),
+}
+
+# S4 and SH4 already emit v2.0.0 but use these v1.0.0 governance records in
+# deployed databases. No other signal version may inherit this authority.
+LEGACY_RUNTIME_GOVERNANCE = {
+    "STRAT_SWING_MOMENTUM_V1": "1.0.0",
+    "STRAT_SUPERHUMAN_SWING_V1": "1.0.0",
+}
+
+
 class StrategyRegistry:
     def __init__(self, sqlite_store):
         self.store = sqlite_store
@@ -166,6 +188,43 @@ class StrategyRegistry:
                 (strategy_id, version),
             ).fetchone()
             return dict(row) if row else None
+
+    def runtime_route(self, strategy_id: str, version: str, desk: str) -> Tuple[str, Optional[str]]:
+        """Return the authorized route and a rejection reason if denied."""
+        spec = RUNTIME_STRATEGY_POLICY.get(strategy_id)
+        if spec is None:
+            return "REJECTED", "STRATEGY_NOT_REGISTERED_FOR_RUNTIME"
+        owner, deployed_version, ceiling = spec
+        if ceiling == "PARKED":
+            return "REJECTED", f"STRATEGY_PARKED_{strategy_id}"
+        if desk != owner:
+            return "REJECTED", "STRATEGY_DESK_MISMATCH"
+        if version != deployed_version:
+            return "REJECTED", "STRATEGY_VERSION_MISMATCH"
+        legacy_version = LEGACY_RUNTIME_GOVERNANCE.get(strategy_id, version)
+        with self.store._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT version, status, approved_by FROM crypto_strategy_registry "
+                "WHERE strategy_id = ? AND version IN (?, ?)",
+                (strategy_id, version, legacy_version),
+            ).fetchall()
+        if not rows:
+            return "REJECTED", "STRATEGY_REGISTRY_AUTHORITY_MISSING"
+        # A suspension remains a stop even when both records exist.
+        if any(r["status"] == StrategyStatus.SUSPENDED.value for r in rows):
+            return "REJECTED", "STRATEGY_SUSPENDED"
+        by_version = {r["version"]: r for r in rows}
+        authority = by_version.get(version) or by_version.get(legacy_version)
+        status = authority["status"]
+        if ceiling == "DISCOVERY":
+            if status not in (StrategyStatus.PAPER_SHADOW.value, StrategyStatus.PAPER_ACTIVE.value):
+                return "REJECTED", f"STRATEGY_STATUS_{status}"
+            return "DISCOVERY", None
+        if status != StrategyStatus.PAPER_ACTIVE.value:
+            return "REJECTED", f"STRATEGY_STATUS_{status}"
+        if (authority["approved_by"] or "").upper() not in {"MANAGING_PARTNER", "QUANT_COMMITTEE"}:
+            return "REJECTED", "STRATEGY_PAPER_APPROVAL_MISSING"
+        return "PAPER", None
 
     def get_active_strategies(self, status: Optional[StrategyStatus] = None) -> List[dict]:
         with self.store._get_connection() as conn:

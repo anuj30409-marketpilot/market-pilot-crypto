@@ -156,14 +156,18 @@ class TestSH2Convergence(unittest.TestCase):
                 symbol="BTCUSDT",
                 origin="SUPERHUMAN",
                 strategy_id=SH2_ID,
+                strategy_version="1.0.0",
                 decision="ACCEPT",
+                direction="SHORT",
                 decision_reason="Accepted: Superhuman Cross-Venue Dislocation SHORT",
                 expected_net_edge_bps=12.0,
                 created_at_iso="2026-10-27T10:00:00Z",
             )
             mock_books = {"BTCUSDT": MagicMock()}
 
-            res = await paper_dispatcher.dispatch_candidate(cand, mock_books)
+            from scripts._strategy_test_fixtures import authorized_runtime_fixture
+            with authorized_runtime_fixture():
+                res = await paper_dispatcher.dispatch_candidate(cand, mock_books)
             self.assertEqual(res["status"], "SHADOW_RECORDED")
             self.assertEqual(res["reason"], "SH2_SHADOW_DISCOVERY_ACTIVE_PER_FM5")
 

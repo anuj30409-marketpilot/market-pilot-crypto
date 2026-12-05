@@ -141,6 +141,7 @@ def evaluate_superhuman_macro_regime(deriv: DerivativesState, ob: OrderbookSnaps
         model_version="deepseek-r1-crypto",
         signal_version="v2.0",
         decision=decision,
+        direction=direction if decision == "ACCEPT" and direction in ("LONG", "SHORT") else None,
         decision_reason=decision_reason,
         hypothetical_entry=(ob.best_ask if direction == "LONG" else ob.best_bid) if not rejections else ob.mid_price,
         strategy_id=SH1_ID,
@@ -243,6 +244,7 @@ def evaluate_superhuman_cross_venue(deriv: DerivativesState, ob: OrderbookSnapsh
         model_version="deepseek-r1-cross-venue",
         signal_version="v2.0",
         decision=decision,
+        direction=direction if decision == "ACCEPT" and direction in ("LONG", "SHORT") else None,
         decision_reason=decision_reason,
         hypothetical_entry=hypothetical_entry,
         strategy_id=SH2_ID,
@@ -386,6 +388,7 @@ def evaluate_superhuman_vol_expansion(deriv: DerivativesState, ob: OrderbookSnap
         model_version="deepseek-r1-vol-squeeze",
         signal_version="v2.0",
         decision=decision,
+        direction=direction if decision == "ACCEPT" and direction in ("LONG", "SHORT") else None,
         decision_reason=decision_reason,
         hypothetical_entry=hypothetical_entry,
         strategy_id=SH3_ID,
@@ -618,6 +621,7 @@ def evaluate_superhuman_swing(deriv: DerivativesState, ob: OrderbookSnapshot, tr
         model_version="deepseek-r1-pullback-v2",
         signal_version="v2.0",
         decision=decision,
+        direction=direction if decision == "ACCEPT" and direction in ("LONG", "SHORT") else None,
         decision_reason=decision_reason,
         hypothetical_entry=hypothetical_entry,
         strategy_id=SH4_ID,
@@ -656,8 +660,7 @@ class SuperhumanEvaluator:
             entry_rules={"regime": ["TRENDING_UP", "TRENDING_DOWN", "HIGH_VOLATILITY"], "cvd_zscore": 2.5},
             exit_rules={"tp_pct": 1.5, "sl_pct": 0.6, "max_hold_hours": 2},
             risk_profile={"max_risk_pct": 0.25, "leverage": 5},
-            status=StrategyStatus.PAPER_ACTIVE,
-            approved_by="MANAGING_PARTNER",
+            status=StrategyStatus.RESEARCH,
             research_commit_hash="HEAD"
         )
         sh2 = StrategyDefinition(
@@ -670,8 +673,7 @@ class SuperhumanEvaluator:
             entry_rules={"dislocation_bps": 10.0, "parity_status": "PARITY_VERIFIED"},
             exit_rules={"tp_pct": 0.80, "sl_pct": 0.40, "max_hold_mins": 45},
             risk_profile={"max_risk_pct": 0.25, "leverage": 5},
-            status=StrategyStatus.PAPER_ACTIVE,
-            approved_by="MANAGING_PARTNER",
+            status=StrategyStatus.PAPER_SHADOW,
             research_commit_hash="HEAD"
         )
         sh3 = StrategyDefinition(
@@ -684,8 +686,7 @@ class SuperhumanEvaluator:
             entry_rules={"regime": "LOW_VOLATILITY", "imbalance_5": 0.50, "micro_edge_bps": 1.5},
             exit_rules={"tp_pct": 2.0, "sl_pct": 0.70, "max_hold_mins": 90},
             risk_profile={"max_risk_pct": 0.25, "leverage": 5},
-            status=StrategyStatus.PAPER_ACTIVE,
-            approved_by="MANAGING_PARTNER",
+            status=StrategyStatus.PAPER_SHADOW,
             research_commit_hash="HEAD"
         )
         sh4 = StrategyDefinition(
@@ -698,8 +699,7 @@ class SuperhumanEvaluator:
             entry_rules={"ema_fast": 20, "ema_slow": 50, "donchian": 20, "adx_min": 22.0, "vol_ratio_min": 1.25, "cvd_z_min": 0.80},
             exit_rules={"tp_pct": 1.50, "sl_pct": 0.75, "max_hold_hours": 4},
             risk_profile={"max_risk_pct": 0.25, "leverage": 5},
-            status=StrategyStatus.PAPER_ACTIVE,
-            approved_by="MANAGING_PARTNER",
+            status=StrategyStatus.RESEARCH,
             research_commit_hash="HEAD"
         )
         self.registry.register_strategy(sh1)

@@ -100,6 +100,7 @@ async def run_phase4_tests():
         mock_cand_s1_long = CandidateRecord(
             candidate_id="C-S1-L", timestamp_ms=now_ms, symbol="BTCUSDT", origin="QUANT",
             strategy_id="STRAT_FUNDING_REVERSION_V1", decision="ACCEPT",
+            direction="LONG",
             decision_reason="Valid LONG carry signal: Funding z-score=-2.05, Basis=-4.0 bps, Net edge=10.3 bps",
             engine_version="v2", model_version="v2", signal_version="v2", strategy_version="v1",
             feature_version="v1", parameter_version="v1", signal_score=1.0, expected_edge_bps=20,
@@ -112,6 +113,7 @@ async def run_phase4_tests():
         mock_cand_s2_short = CandidateRecord(
             candidate_id="C-S2-S", timestamp_ms=now_ms, symbol="ETHUSDT", origin="QUANT",
             strategy_id="STRAT_ORDERBOOK_MOMENTUM_V1", decision="ACCEPT",
+            direction="SHORT",
             decision_reason="Valid SHORT momentum flow: Imbalance_5=-0.40, CVD Z-score=-1.50, Net edge=8.5 bps",
             engine_version="v2", model_version="v2", signal_version="v2", strategy_version="v1",
             feature_version="v1", parameter_version="v1", signal_score=1.0, expected_edge_bps=20,
@@ -167,9 +169,10 @@ async def run_phase4_tests():
             model_version="v2.0",
             signal_version="v2.0",
             decision="ACCEPT",
+            direction="LONG",
             decision_reason="Strong CVD & Orderbook Imbalance Aligned",
             hypothetical_entry=83000.0,
-            strategy_id="STRAT_ORDERBOOK_MOMENTUM_V1",
+            strategy_id="STRAT_QUANT_HTF_SQUEEZE_V1",
             strategy_version="1.0.0",
             feature_version="1.0",
             parameter_version="1.0",
@@ -186,7 +189,9 @@ async def run_phase4_tests():
         )
         sqlite_store.insert_candidate(candidate)
 
-        res = await paper_dispatcher.dispatch_candidate(candidate, orderbooks)
+        from scripts._strategy_test_fixtures import authorized_runtime_fixture
+        with authorized_runtime_fixture(spot_at_ms=candidate.timestamp_ms):
+            res = await paper_dispatcher.dispatch_candidate(candidate, orderbooks)
         assert res["status"] == "EXECUTED", f"Dispatch failed: {res}"
         pos_data = res["position"]
         pos_id = pos_data["position_id"]

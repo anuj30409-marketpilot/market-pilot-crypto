@@ -1,6 +1,6 @@
 """Canonical Data Contracts for Crypto Research Desk."""
 from pydantic import BaseModel, Field
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 
 class Candle1m(BaseModel):
@@ -106,6 +106,7 @@ class CandidateRecord(BaseModel):
     signal_version: str = "v1.0"
     decision: str  # "ACCEPT", "REJECT"
     decision_reason: str
+    direction: Optional[Literal["LONG", "SHORT"]] = None
     signal_score: float = 0.0
     expected_edge_bps: float = 0.0
     estimated_cost_bps: float = 0.0

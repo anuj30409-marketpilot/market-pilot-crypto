@@ -727,6 +727,7 @@ class TestMLReliabilityV2(unittest.TestCase):
                 model_version="rule-based-15m-pullback",
                 signal_version="v2.0",
                 decision="ACCEPT",
+                direction="LONG",
                 decision_reason="S4 15m LONG EMA-pullback",
                 hypothetical_entry=80000.0,
                 strategy_id="STRAT_SWING_MOMENTUM_V1",
@@ -748,7 +749,9 @@ class TestMLReliabilityV2(unittest.TestCase):
             try:
                 disp_mod.sqlite_store = t_store
                 ss_mod.sqlite_store = t_store
-                res_s4 = asyncio.run(disp_mod.paper_dispatcher.dispatch_candidate(cand_s4, {}))
+                from scripts._strategy_test_fixtures import authorized_runtime_fixture
+                with authorized_runtime_fixture():
+                    res_s4 = asyncio.run(disp_mod.paper_dispatcher.dispatch_candidate(cand_s4, {}))
                 self.assertEqual(res_s4["status"], "SHADOW_RECORDED")
                 self.assertEqual(res_s4["reason"], "S4_SHADOW_DISCOVERY_ACTIVE_PER_AUDIT_2026_11_23")
                 row_s4 = t_store.get_candidate_by_id(cand_s4.candidate_id)

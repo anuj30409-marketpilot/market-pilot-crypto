@@ -361,6 +361,8 @@ class SQLiteStore:
             self._add_column_if_missing(conn, "crypto_paper_positions", "desk", "TEXT DEFAULT 'QUANT'")
             self._add_column_if_missing(conn, "crypto_paper_positions", "execution_mode", "TEXT DEFAULT 'LIVE_PAPER'")
 
+            self._add_column_if_missing(conn, "crypto_candidate_ledger", "direction", "TEXT")
+
             # Run migrations for derivatives state (Spot-Perp CVD divergence)
             self._add_column_if_missing(conn, "crypto_derivatives_state", "spot_cvd_1m", "REAL DEFAULT 0.0")
             self._add_column_if_missing(conn, "crypto_derivatives_state", "spot_cvd_zscore", "REAL DEFAULT 0.0")
@@ -596,8 +598,8 @@ class SQLiteStore:
                 research_venue, execution_venue,
                 hypothetical_entry, hypothetical_exit, hypothetical_pnl,
                 actual_paper_entry, actual_paper_exit, actual_pnl,
-                created_at_iso, signal_decision, dispatch_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at_iso, signal_decision, dispatch_status, direction
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(candidate_id) DO UPDATE SET
                 decision = excluded.decision,
                 decision_reason = excluded.decision_reason,
@@ -626,7 +628,7 @@ class SQLiteStore:
                 c.research_venue, c.execution_venue,
                 c.hypothetical_entry, c.hypothetical_exit, c.hypothetical_pnl,
                 c.actual_paper_entry, c.actual_paper_exit, c.actual_pnl,
-                c.created_at_iso, sig_decision, disp_status
+                c.created_at_iso, sig_decision, disp_status, c.direction
             ))
             conn.commit()
 
@@ -646,7 +648,7 @@ class SQLiteStore:
                 c.hypothetical_entry, c.hypothetical_exit, c.hypothetical_pnl,
                 c.actual_paper_entry, c.actual_paper_exit, c.actual_pnl,
                 c.created_at_iso, c.decision,
-                "PENDING" if c.decision == "ACCEPT" else "NOT_DISPATCHED",
+                "PENDING" if c.decision == "ACCEPT" else "NOT_DISPATCHED", c.direction,
             )
             for c in candidates
         ]
@@ -662,8 +664,8 @@ class SQLiteStore:
                 research_venue, execution_venue,
                 hypothetical_entry, hypothetical_exit, hypothetical_pnl,
                 actual_paper_entry, actual_paper_exit, actual_pnl,
-                created_at_iso, signal_decision, dispatch_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at_iso, signal_decision, dispatch_status, direction
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(candidate_id) DO UPDATE SET
                 decision = excluded.decision,
                 decision_reason = excluded.decision_reason,

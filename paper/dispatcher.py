@@ -15,7 +15,9 @@ from core.contracts import CandidateRecord
 from collectors.orderbook import BoundedOrderbook
 from paper.paper_engine import paper_engine, PAPER_CAPITAL_USDT, DEFAULT_LEVERAGE, normalize_desk
 from execution import get_crypto_broker, OrderRequest, BaseCryptoBroker
+from execution.broker_base import OrderStatus
 from storage.sqlite_store import sqlite_store
+from storage.registry import strategy_registry
 
 logger = logging.getLogger("paper_dispatcher")
 
@@ -419,27 +421,9 @@ class PaperDispatcher:
         notional_usdt = min(notional_usdt, max_allowed_notional)
         return notional_usdt, sl_pct, tp_pct, max_hold_ms
 
-    def infer_direction(self, candidate: CandidateRecord) -> str:
-        """Infers trade direction (LONG or SHORT) canonically from candidate metadata and hypothesis."""
-        reason = candidate.decision_reason.upper()
-        reason_padded = f" {reason} "
-
-        # Priority 1: Check explicit canonical direction tokens
-        if " SHORT " in reason_padded or reason.startswith("SHORT") or "SHORT:" in reason or "SHORT " in reason:
-            return "SHORT"
-        if " LONG " in reason_padded or reason.startswith("LONG") or "LONG:" in reason or "LONG " in reason:
-            return "LONG"
-
-        # Priority 2: Strategy-specific semantic fallbacks
-        strat = candidate.strategy_id
-        if "FUNDING" in strat:
-            return "LONG" if ("NEGATIVE" in reason or "DISCOUNT" in reason) else "SHORT"
-        if "ORDERBOOK" in strat or "CVD" in strat:
-            return "SHORT" if ("BEARISH" in reason or "NEGATIVE" in reason) else "LONG"
-        if "LIQUIDATION" in strat:
-            return "LONG" if ("CASCADE_DOWN" in reason or "DUMP" in reason) else "SHORT"
-
-        return "LONG"
+    def infer_direction(self, candidate: CandidateRecord) -> Optional[str]:
+        """Read the strategy's typed direction; display prose is not authority."""
+        return candidate.direction if candidate.direction in ("LONG", "SHORT") else None
 
     @staticmethod
     def _record_dispatch_rejection(candidate_id: str, reason: str) -> None:
@@ -468,6 +452,10 @@ class PaperDispatcher:
         # Gate: Enforce minimum net edge hurdle (10.0 bps) to prevent taker fee friction bleed (Auditor Approved)
         min_net_edge_bps = 10.0
         cand_net_edge = getattr(candidate, "expected_net_edge_bps", 0.0)
+        if not math.isfinite(cand_net_edge):
+            reason = "STRATEGY_NET_EDGE_UNVERIFIED"
+            self._record_dispatch_rejection(candidate.candidate_id, reason)
+            return {"status": "REJECTED", "reason": reason}
         if cand_net_edge < min_net_edge_bps:
             logger.warning(
                 "Paper dispatcher rejected %s (%s): net edge %.2f bps < minimum %.2f bps hurdle",
@@ -477,37 +465,39 @@ class PaperDispatcher:
             self._record_dispatch_rejection(candidate.candidate_id, reason)
             return {"status": "REJECTED", "reason": reason}
 
-        # Gate: Auditor Amendment 1 — Shadow Forward-Walk Discovery Mode (SH2, SH3, and S4 per Nov 23 audit)
-        # Logs accepted/rejected candidates to SQLite candidate ledger without consuming capital or cross-desk mutex
-        SHADOW_DISCOVERY_STRATEGIES = {
-            "STRAT_SUPERHUMAN_CROSS_VENUE_V1": "SH2_SHADOW_DISCOVERY_ACTIVE_PER_FM5",
-            "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1": "SH3_SHADOW_DISCOVERY_ACTIVE_PER_FM5",
-            "STRAT_SWING_MOMENTUM_V1": "S4_SHADOW_DISCOVERY_ACTIVE_PER_AUDIT_2026_11_23",
-        }
-        shadow_reason = SHADOW_DISCOVERY_STRATEGIES.get(candidate.strategy_id)
-        if shadow_reason is not None and not candidate.candidate_id.startswith("TEST-DISPATCH"):
-            logger.info("Paper dispatcher: %s evaluated in Shadow Forward-Walk mode (%s)", candidate.candidate_id, shadow_reason)
-            self._record_dispatch_status(candidate.candidate_id, "SHADOW_RECORDED", shadow_reason)
-            return {"status": "SHADOW_RECORDED", "reason": shadow_reason}
-
-        # Gate: Parked Strategies Quarantine (Institutional Restructuring & Auditor Amendment 4)
-        # S1, S2, and S3 are parked to focus 100% of capital on proven swing/macro impulse alpha (SH1, SH4, S4).
-        PARKED_STRATEGIES = {
-            "STRAT_ORDERBOOK_MOMENTUM_V1",
-            "STRAT_FUNDING_REVERSION_V1",
-            "STRAT_LIQUIDATION_FADER_V1",
-        }
-        if candidate.strategy_id in PARKED_STRATEGIES and not candidate.candidate_id.startswith("TEST-DISPATCH"):
-            logger.info("Paper dispatcher rejected %s: strategy %s is PARKED", candidate.candidate_id, candidate.strategy_id)
-            reason = f"STRATEGY_PARKED_{candidate.strategy_id}"
+        desk = normalize_desk(candidate.origin)
+        if candidate.origin.upper() not in {"QUANT", "SUPERHUMAN", "OVERMIND"}:
+            reason = "STRATEGY_DESK_MISMATCH"
             self._record_dispatch_rejection(candidate.candidate_id, reason)
             return {"status": "REJECTED", "reason": reason}
+        try:
+            route, reason = strategy_registry.runtime_route(candidate.strategy_id, candidate.strategy_version, desk)
+        except Exception:
+            logger.exception("Strategy governance lookup failed for %s", candidate.candidate_id)
+            reason = "STRATEGY_REGISTRY_UNAVAILABLE"
+            route = "REJECTED"
+        if route == "REJECTED":
+            self._record_dispatch_rejection(candidate.candidate_id, reason)
+            return {"status": "REJECTED", "reason": reason}
+        direction = self.infer_direction(candidate)
+        if direction is None:
+            reason = "STRATEGY_DIRECTION_UNVERIFIED"
+            self._record_dispatch_rejection(candidate.candidate_id, reason)
+            return {"status": "REJECTED", "reason": reason}
+        if route == "DISCOVERY":
+            reason = {
+                "STRAT_SUPERHUMAN_CROSS_VENUE_V1": "SH2_SHADOW_DISCOVERY_ACTIVE_PER_FM5",
+                "STRAT_SUPERHUMAN_VOLATILITY_EXPANSION_V1": "SH3_SHADOW_DISCOVERY_ACTIVE_PER_FM5",
+                "STRAT_SWING_MOMENTUM_V1": "S4_SHADOW_DISCOVERY_ACTIVE_PER_AUDIT_2026_11_23",
+            }[candidate.strategy_id]
+            self._record_dispatch_status(candidate.candidate_id, "SHADOW_RECORDED", reason)
+            return {"status": "SHADOW_RECORDED", "reason": reason}
 
         # Gate: Macro Calendar Volatility Guard (Auditor Approved)
         # Lock out new swing entries +/- 30m around high-kurtosis macro events (FOMC, CPI, NFP)
         from core.macro_calendar import is_macro_volatility_window
         in_macro_window, macro_event = is_macro_volatility_window(candidate.timestamp_ms)
-        if in_macro_window and not candidate.candidate_id.startswith("TEST-DISPATCH"):
+        if in_macro_window:
             logger.info("Paper dispatcher rejected %s: Macro volatility window active (%s)", candidate.candidate_id, macro_event)
             reason = f"REJECT_MACRO_VOLATILITY_WINDOW_{macro_event}"
             self._record_dispatch_rejection(candidate.candidate_id, reason)
@@ -516,7 +506,7 @@ class PaperDispatcher:
         # Gate: Spot Telemetry Freshness & Leverage Trap Shield Guard (Auditor Approved)
         from collectors.derivatives import derivatives_engine
         tracker = derivatives_engine.trackers.get(candidate.symbol.upper())
-        if tracker and tracker.is_spot_telemetry_stale(candidate.timestamp_ms) and not candidate.candidate_id.startswith("TEST-DISPATCH"):
+        if tracker and tracker.is_spot_telemetry_stale(candidate.timestamp_ms):
             logger.warning("Paper dispatcher rejected %s: Spot telemetry stale (>120s) on %s", candidate.candidate_id, candidate.symbol)
             self._record_dispatch_rejection(candidate.candidate_id, "REJECT_SPOT_TELEMETRY_STALE")
             return {"status": "REJECTED", "reason": "REJECT_SPOT_TELEMETRY_STALE"}
@@ -524,9 +514,6 @@ class PaperDispatcher:
         now_ms = now_utc_ms()
         symbol = candidate.symbol.upper()
         strat_id = candidate.strategy_id
-
-        # Determine desk: QUANT or OVERMIND
-        desk = normalize_desk(getattr(candidate, "origin", "QUANT"))
 
         # 1. Fetch current portfolio state (Strict Per-Desk Isolation per AGENTS.md Operating Rule 3)
         summary = paper_engine.get_summary(desk=desk)
@@ -605,7 +592,6 @@ class PaperDispatcher:
                     "reason": f"RISK_REJECT_POST_QUANTIZATION_BUDGET_EXCEEDED (risk ${risk_loss_usd:.2f} > budget ${risk_budget_usd:.2f})"
                 }
 
-        direction = self.infer_direction(candidate)
 
         # 4a. Cross-Desk Symbol Mutex (MAX_POSITIONS_PER_SYMBOL = 1 across ALL desks)
         # Prevents QUANT and OVERMIND from opening conflicting/overlapping positions in the same asset

@@ -99,6 +99,7 @@ async def run_tests():
             model_version="v2.0",
             signal_version="v2.0",
             decision="ACCEPT",
+            direction="LONG",
             decision_reason="LONG Momentum Signal",
             hypothetical_entry=80010.0,
             strategy_id="STRAT_SUPERHUMAN_MACRO_REGIME_V1",
@@ -130,6 +131,7 @@ async def run_tests():
             model_version="v2.0",
             signal_version="v2.0",
             decision="ACCEPT",
+            direction="SHORT",
             decision_reason="SHORT Macro Reversion",
             hypothetical_entry=80000.0,
             strategy_id="STRAT_SUPERHUMAN_MACRO_REGIME_V1",
@@ -161,10 +163,11 @@ async def run_tests():
             model_version="v2.0",
             signal_version="v2.0",
             decision="ACCEPT",
+            direction="LONG",
             decision_reason="LONG ETH Momentum",
             hypothetical_entry=2302.0,
             strategy_id="STRAT_SUPERHUMAN_SWING_V1",
-            strategy_version="1.0.0",
+            strategy_version="2.0.0",
             feature_version="1.0",
             parameter_version="1.0",
             expected_edge_bps=30.0,
@@ -188,7 +191,9 @@ async def run_tests():
 
 
 async def test_cross_desk_symbol_mutex():
-    await run_tests()
+    from scripts._strategy_test_fixtures import authorized_runtime_fixture
+    with authorized_runtime_fixture():
+        await run_tests()
 
 
 if __name__ == "__main__":

@@ -451,8 +451,10 @@ def test_strategies_evaluation():
     print("      [OK] Strategy 4 & SH4 Spot-Perp CVD Divergence Guard verified.")
 
     # 5. Test Strategy Evaluator bootstrap
-    strategies = strategy_evaluator.registry.get_active_strategies()
-    assert len(strategies) >= 3, f"Expected at least 3 active strategies, got {len(strategies)}"
+    from storage.registry import RUNTIME_STRATEGY_POLICY
+    for sid, (desk, _, _) in RUNTIME_STRATEGY_POLICY.items():
+        if desk == "QUANT":
+            assert strategy_evaluator.registry.get_strategy(sid, "1.0.0") is not None
     print("      [OK] Strategy Evaluator registry initialization verified.")
 
 

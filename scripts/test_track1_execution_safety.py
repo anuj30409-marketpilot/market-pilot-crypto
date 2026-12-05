@@ -251,19 +251,23 @@ async def test_zero_fill_no_hydration():
     dummy_cand = CandidateRecord(
         candidate_id="TEST-DISPATCH-RESTING-001",
         timestamp_ms=1000,
-        strategy_id="STRAT_SWING_MOMENTUM_V1",
+        strategy_id="STRAT_QUANT_HTF_SQUEEZE_V1",
+        strategy_version="1.0.0",
         symbol="BTCUSDT",
         signal_score=0.85,
         expected_edge_bps=20.0,
         expected_net_edge_bps=15.0,
         regime="TRENDING_UP",
         decision="ACCEPT",
+        direction="LONG",
         decision_reason="LONG SIGNAL",
         created_at_iso="2026-11-05T00:00:00Z",
     )
 
     initial_pos_count = len(paper_engine._positions)
-    res = await paper_dispatcher.dispatch_candidate(dummy_cand, orderbooks=orderbooks, broker=MockNewBroker())
+    from scripts._strategy_test_fixtures import authorized_runtime_fixture
+    with authorized_runtime_fixture(spot_at_ms=dummy_cand.timestamp_ms):
+        res = await paper_dispatcher.dispatch_candidate(dummy_cand, orderbooks=orderbooks, broker=MockNewBroker())
     assert res["status"] == "RESTING", f"Expected RESTING status, got {res}"
     assert len(paper_engine._positions) == initial_pos_count, "Zero-fill order must NOT create paper position!"
     print("       [OK] Zero-fill resting order safely routed without phantom hydration.")
@@ -316,18 +320,22 @@ async def test_partial_fill_exact_quantity():
     dummy_cand = CandidateRecord(
         candidate_id="TEST-DISPATCH-PARTIAL-002",
         timestamp_ms=1000,
-        strategy_id="STRAT_SWING_MOMENTUM_V1",
+        strategy_id="STRAT_QUANT_HTF_SQUEEZE_V1",
+        strategy_version="1.0.0",
         symbol="BTCUSDT",
         signal_score=0.85,
         expected_edge_bps=20.0,
         expected_net_edge_bps=15.0,
         regime="TRENDING_UP",
         decision="ACCEPT",
+        direction="LONG",
         decision_reason="LONG SIGNAL",
         created_at_iso="2026-11-05T00:00:00Z",
     )
 
-    res = await paper_dispatcher.dispatch_candidate(dummy_cand, orderbooks=orderbooks, broker=MockPartialBroker())
+    from scripts._strategy_test_fixtures import authorized_runtime_fixture
+    with authorized_runtime_fixture(spot_at_ms=dummy_cand.timestamp_ms):
+        res = await paper_dispatcher.dispatch_candidate(dummy_cand, orderbooks=orderbooks, broker=MockPartialBroker())
     assert res["status"] == "EXECUTED", f"Expected EXECUTED status, got {res}"
     hydrated = paper_engine._positions.get("POS_PARTIAL_88")
     assert hydrated is not None, "Partially filled position must be hydrated"
@@ -827,8 +835,10 @@ async def test_atomic_cross_desk_asset_mutex_and_exchange_alignment():
         expected_net_edge_bps=11.0,
         regime="TRENDING_UP",
         strategy_id="STRAT_SUPERHUMAN_SWING_V1",
-        desk="OVERMIND",
+        strategy_version="2.0.0",
+        origin="OVERMIND",
         decision="ACCEPT",
+        direction="LONG",
         decision_reason="OVERMIND SWING SIGNAL",
         created_at_iso="2026-11-05T00:00:00Z",
         timestamp_ms=now_ms,
@@ -842,7 +852,9 @@ async def test_atomic_cross_desk_asset_mutex_and_exchange_alignment():
     ob_eth.apply_snapshot(bids=[["3000.0", "5.0"]], asks=[["3001.0", "5.0"]], last_update_id=100)
     orderbooks = {"BTCUSDT": ob_btc, "SOLUSDT": ob_sol, "ETHUSDT": ob_eth}
 
-    res_dispatch = await paper_dispatcher.dispatch_candidate(overmind_candidate, orderbooks=orderbooks)
+    from scripts._strategy_test_fixtures import authorized_runtime_fixture
+    with authorized_runtime_fixture(spot_at_ms=overmind_candidate.timestamp_ms):
+        res_dispatch = await paper_dispatcher.dispatch_candidate(overmind_candidate, orderbooks=orderbooks)
     assert res_dispatch["status"] == "REJECTED"
     assert "REJECT_CROSS_DESK_SYMBOL_MUTEX" in res_dispatch["reason"]
 
@@ -875,14 +887,18 @@ async def test_atomic_cross_desk_asset_mutex_and_exchange_alignment():
         estimated_cost_bps=4.0,
         expected_net_edge_bps=14.0,
         regime="RANGE",
-        strategy_id="STRAT_FUNDING_REVERSION_V1",
-        desk="QUANT",
+        strategy_id="STRAT_QUANT_HTF_SQUEEZE_V1",
+        strategy_version="1.0.0",
+        origin="QUANT",
         decision="ACCEPT",
+        direction="LONG",
         decision_reason="FUNDING SIGNAL",
         created_at_iso="2026-11-05T00:00:00Z",
         timestamp_ms=now_ms,
     )
-    res_sol = await paper_dispatcher.dispatch_candidate(quant_sol_cand, orderbooks=orderbooks, broker=MockExchangeWithSol())
+    from scripts._strategy_test_fixtures import authorized_runtime_fixture
+    with authorized_runtime_fixture(spot_at_ms=quant_sol_cand.timestamp_ms):
+        res_sol = await paper_dispatcher.dispatch_candidate(quant_sol_cand, orderbooks=orderbooks, broker=MockExchangeWithSol())
     assert res_sol["status"] == "REJECTED"
     assert "RISK_REJECT_EXCHANGE_POSITION_ALREADY_EXISTS" in res_sol["reason"]
 

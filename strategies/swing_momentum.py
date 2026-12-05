@@ -411,6 +411,7 @@ def evaluate_swing_momentum(
         model_version="rule-based-15m-pullback",
         signal_version="v2.0",
         decision=decision,
+        direction=direction if decision == "ACCEPT" and direction in ("LONG", "SHORT") else None,
         decision_reason=decision_reason,
         hypothetical_entry=hypothetical_entry,
         strategy_id=STRATEGY_ID,

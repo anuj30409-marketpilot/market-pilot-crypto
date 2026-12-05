@@ -314,7 +314,9 @@ def test_s5_end_to_end_maker_dispatch_and_profile():
                 patch("core.macro_calendar.is_macro_volatility_window", return_value=(False, "")),
                 patch("collectors.derivatives.SymbolDerivativesTracker.is_spot_telemetry_stale", return_value=False),
             ):
-                res = await paper_dispatcher.dispatch_candidate(cand, orderbooks)
+                from scripts._strategy_test_fixtures import authorized_runtime_fixture
+                with authorized_runtime_fixture():
+                    res = await paper_dispatcher.dispatch_candidate(cand, orderbooks)
 
             assert res["status"] == "EXECUTED", f"Expected EXECUTED dispatch for S5, got {res}"
             pos = res["position"]
@@ -340,7 +342,7 @@ def test_evaluator_registers_s5():
         evaluator = StrategyEvaluator()
         strat = evaluator.registry.get_strategy(STRATEGY_ID, "1.0.0")
         assert strat is not None
-        assert strat["status"] == StrategyStatus.PAPER_ACTIVE.value
+        assert strat["status"] == StrategyStatus.RESEARCH.value
 
 
 if __name__ == "__main__":

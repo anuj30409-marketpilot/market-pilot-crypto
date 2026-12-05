@@ -124,6 +124,7 @@ def evaluate_orderbook_momentum(
         model_version="v2.0",
         signal_version="v2.0",
         decision=decision,
+        direction=direction if decision == "ACCEPT" and direction in ("LONG", "SHORT") else None,
         decision_reason=decision_reason,
         signal_score=signal_score,
         expected_edge_bps=expected_edge_bps,

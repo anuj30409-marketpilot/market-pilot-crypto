@@ -46,8 +46,7 @@ class StrategyEvaluator:
             entry_rules={"funding_zscore": 2.0, "basis_bps": 3.0, "microprice_edge_bps": 1.0},
             exit_rules={"tp_pct": 1.5, "sl_pct": 0.8, "max_hold_hours": 8},
             risk_profile={"max_risk_pct": 0.25, "leverage": 5},
-            status=StrategyStatus.PAPER_ACTIVE,
-            approved_by="MANAGING_PARTNER",
+            status=StrategyStatus.RESEARCH,
             research_commit_hash="HEAD"
         )
         s2 = StrategyDefinition(
@@ -60,8 +59,7 @@ class StrategyEvaluator:
             entry_rules={"imbalance_5": 0.40, "cvd_zscore": 2.0, "taker_buy_ratio": 0.65},
             exit_rules={"tp_pct": 0.75, "sl_pct": 0.40, "max_hold_mins": 30},
             risk_profile={"max_risk_pct": 0.25, "leverage": 5},
-            status=StrategyStatus.PAPER_ACTIVE,
-            approved_by="MANAGING_PARTNER",
+            status=StrategyStatus.RESEARCH,
             research_commit_hash="HEAD"
         )
         s3 = StrategyDefinition(
@@ -74,8 +72,7 @@ class StrategyEvaluator:
             entry_rules={"liquidation_intensity": 2.5, "min_notional_60s": 250000},
             exit_rules={"tp_pct": 1.0, "sl_pct": 0.50, "max_hold_mins": 60},
             risk_profile={"max_risk_pct": 0.25, "leverage": 5},
-            status=StrategyStatus.PAPER_ACTIVE,
-            approved_by="MANAGING_PARTNER",
+            status=StrategyStatus.RESEARCH,
             research_commit_hash="HEAD"
         )
         s4 = StrategyDefinition(
@@ -88,8 +85,7 @@ class StrategyEvaluator:
             entry_rules={"ema_fast": 20, "ema_slow": 50, "donchian": 20, "adx_min": 22.0, "vol_ratio_min": 1.25},
             exit_rules={"tp_pct": 1.50, "sl_pct": 0.75, "max_hold_hours": 4},
             risk_profile={"max_risk_pct": 0.25, "leverage": 5},
-            status=StrategyStatus.PAPER_ACTIVE,
-            approved_by="MANAGING_PARTNER",
+            status=StrategyStatus.PAPER_SHADOW,
             research_commit_hash="HEAD"
         )
         s5 = StrategyDefinition(
@@ -102,8 +98,7 @@ class StrategyEvaluator:
             entry_rules={"atr_fast": 6, "atr_slow": 24, "squeeze_ratio_max": 0.80, "donchian": 6, "vol_ratio_min": 1.30},
             exit_rules={"tp_pct": 1.80, "sl_pct": 0.75, "max_hold_hours": 24},
             risk_profile={"max_risk_pct": 0.25, "leverage": 5},
-            status=StrategyStatus.PAPER_ACTIVE,
-            approved_by="MANAGING_PARTNER",
+            status=StrategyStatus.RESEARCH,
             research_commit_hash="HEAD"
         )
         self.registry.register_strategy(s1)

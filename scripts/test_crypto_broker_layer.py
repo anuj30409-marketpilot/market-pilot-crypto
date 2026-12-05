@@ -215,13 +215,15 @@ async def test_dispatcher_integration():
         timestamp_ms=now_utc_ms(),
         symbol="ETHUSDT",
         origin="QUANT",
-        strategy_id="STRAT_ORDERBOOK_MOMENTUM_V1",
+        strategy_id="STRAT_QUANT_HTF_SQUEEZE_V1",
+        strategy_version="1.0.0",
         signal_score=0.85,
         expected_edge_bps=22.5,
         estimated_cost_bps=11.5,
         expected_net_edge_bps=11.0,
         regime="RANGE",
         decision="ACCEPT",
+        direction="LONG",
         decision_reason="Valid LONG momentum: Net edge=11.0 bps",
         created_at_iso=now_utc_iso(),
     )
@@ -232,7 +234,9 @@ async def test_dispatcher_integration():
     orderbooks = {"ETHUSDT": ob}
 
     try:
-        res = await paper_dispatcher.dispatch_candidate(candidate, orderbooks)
+        from scripts._strategy_test_fixtures import authorized_runtime_fixture
+        with authorized_runtime_fixture(spot_at_ms=candidate.timestamp_ms):
+            res = await paper_dispatcher.dispatch_candidate(candidate, orderbooks)
         assert res.get("status") == "EXECUTED", f"Dispatch failed: {res}"
         pos_data = res.get("position", {})
         assert pos_data.get("entry_price") is not None
