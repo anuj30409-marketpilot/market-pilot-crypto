@@ -836,6 +836,18 @@ class SQLiteStore:
             CREATE INDEX IF NOT EXISTS idx_paper_pos_cand
             ON crypto_paper_positions (candidate_id);
 
+            CREATE TABLE IF NOT EXISTS crypto_paper_equity_marks (
+                desk TEXT NOT NULL,
+                observed_bucket_ms INTEGER NOT NULL,
+                equity_usdt REAL NOT NULL,
+                PRIMARY KEY(desk, observed_bucket_ms)
+            );
+            CREATE TABLE IF NOT EXISTS crypto_paper_equity_high_water (
+                desk TEXT PRIMARY KEY,
+                high_water_usdt REAL NOT NULL,
+                observed_at_ms INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS crypto_paper_entry_receipts (
                 intent_id TEXT PRIMARY KEY,
                 fingerprint TEXT NOT NULL,
@@ -1244,6 +1256,45 @@ class SQLiteStore:
                 params,
             )
             return [dict(r) for r in cur.fetchall()]
+
+    def record_verified_paper_equity(self, desk, observed_ms, equity_usdt):
+        if (desk not in ("QUANT", "OVERMIND") or type(observed_ms) is not int
+                or observed_ms <= 0 or not isfinite(equity_usdt)):
+            raise ValueError("Verified paper equity requires a finite value and exact desk and clock")
+        bucket = observed_ms // 60000 * 60000
+        with self._get_connection() as conn:
+            conn.execute("INSERT OR IGNORE INTO crypto_paper_equity_marks VALUES (?,?,?)",
+                         (desk, bucket, equity_usdt))
+            conn.execute("""
+                INSERT INTO crypto_paper_equity_high_water VALUES (?,?,?)
+                ON CONFLICT(desk) DO UPDATE SET
+                    high_water_usdt=excluded.high_water_usdt, observed_at_ms=excluded.observed_at_ms
+                WHERE excluded.high_water_usdt > crypto_paper_equity_high_water.high_water_usdt
+            """, (desk, equity_usdt, observed_ms))
+            # Bound our new telemetry only. All trades and receipts remain untouched.
+            conn.execute("DELETE FROM crypto_paper_equity_marks WHERE desk=? AND observed_bucket_ms<?",
+                         (desk, bucket - 8 * 86400000))
+            conn.commit()
+
+    def get_paper_equity_evidence(self, desk, now_ms):
+        day_anchor = now_ms - 86400000
+        with self._get_connection() as conn:
+            peak = conn.execute("""
+                SELECT high_water_usdt FROM crypto_paper_equity_high_water
+                WHERE desk=? AND observed_at_ms<=?
+            """, (desk, now_ms)).fetchone()
+            anchor = conn.execute("""
+                SELECT equity_usdt FROM crypto_paper_equity_marks
+                WHERE desk=? AND observed_bucket_ms BETWEEN ? AND ?
+                ORDER BY observed_bucket_ms DESC LIMIT 1
+            """, (desk, day_anchor - 120000, day_anchor)).fetchone()
+            latest = conn.execute("""
+                SELECT equity_usdt FROM crypto_paper_equity_marks
+                WHERE desk=? AND observed_bucket_ms BETWEEN ? AND ?
+                ORDER BY observed_bucket_ms DESC LIMIT 1
+            """, (desk, now_ms - 120000, now_ms)).fetchone()
+        return {"peak": peak[0] if peak else None,
+                "verified_24h_delta": latest[0] - anchor[0] if latest and anchor else None}
 
     def paper_funding_symbols(self, cutoff_ms):
         with self._get_connection() as conn:

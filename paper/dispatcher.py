@@ -261,6 +261,15 @@ class PortfolioRiskController:
             if p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
         )
         net_24h_pnl = realised_24h + unrealised_24h
+        try:
+            marked = sqlite_store.get_paper_equity_evidence(desk_norm, now_ms)
+        except Exception:
+            logger.warning("Persisted paper equity evidence not available for %s", desk_norm)
+            marked = {"peak": None, "verified_24h_delta": None}
+        if marked["verified_24h_delta"] is not None:
+            # Never relax the existing stop on the basis of a lagging mark snapshot.
+            net_24h_pnl = min(net_24h_pnl, marked["verified_24h_delta"])
+
 
         max_daily_loss = -(account_equity * (DAILY_DRAWDOWN_LIMIT_PCT / 100.0))
         if net_24h_pnl < max_daily_loss:
@@ -299,6 +308,8 @@ class PortfolioRiskController:
         if current_equity > high_water_mark:
             high_water_mark = current_equity
 
+        if marked["peak"] is not None:
+            high_water_mark = max(high_water_mark, marked["peak"])
         peak_drawdown_usd = high_water_mark - current_equity
         peak_drawdown_pct = (peak_drawdown_usd / high_water_mark * 100.0) if high_water_mark > 0 else 0.0
 

@@ -53,6 +53,8 @@ def paper_economic_fingerprint(path, *, standalone=True):
         # Forward or reverse startup may create empty additive tables. Empty and
         # absent are equivalent; loss or alteration of any booked receipt is not.
         ledgers = {
+            "crypto_paper_equity_high_water": ("desk, high_water_usdt, observed_at_ms", "desk"),
+            "crypto_paper_equity_marks": ("desk, observed_bucket_ms, equity_usdt", "desk, observed_bucket_ms"),
             "crypto_paper_entry_receipts": ("intent_id, fingerprint, position_id, receipt_json", "intent_id"),
             "crypto_paper_exit_intents": ("position_id, reason", "position_id"),
             "crypto_paper_exit_receipts": ("position_id, event_ms, update_id, received_ms, qty, notional, fee, levels_json",
@@ -97,4 +99,4 @@ def exercise_restore(extract, prior_archive, candidate_archive, backup, python_b
         return {"verified_startups": ["candidate", "prior_on_migrated_copy"],
                 "position_rows": before[0], "position_economic_sha256": before[1],
                 "verified_evidence": ["position_economics", "entry_receipts", "exit_intents",
-                                      "partial_exit_receipts", "funding_receipts"]}
+                                      "partial_exit_receipts", "funding_receipts", "verified_equity_marks"]}

@@ -214,6 +214,7 @@ class PaperEngine:
         self._open_position_ids: set = set()
         self._synced_positions_len: int = 0
         self._managed_mark_events: Dict[str, int] = {}
+        self._last_equity_sample_bucket = -1
         self._lock = asyncio.Lock()
         # Cold-Boot Recovery Grace Window (Auditor Amendment 3)
         self._boot_time_ms = now_utc_ms()
@@ -651,6 +652,37 @@ class PaperEngine:
                     if pos.status != "OPEN":
                         self._open_position_ids.discard(pos.position_id)
                         self._managed_mark_events.pop(pos.position_id, None)
+
+                if now // 60_000 != self._last_equity_sample_bucket:
+                    try:
+                        self._record_verified_equity_marks(now)
+                    except Exception:
+                        logger.exception("Verified paper equity sample unavailable")
+                    else:
+                        self._last_equity_sample_bucket = now // 60_000
+
+    def _record_verified_equity_marks(self, now):
+        from math import isfinite
+
+        active = self._get_open_positions_unlocked()
+        if any(p.execution_mode == "LIVE_EXCHANGE" and p.status not in ("CLOSED", "LIQUIDATED")
+               for p in self._positions.values()):
+            return
+        for desk in ("QUANT", "OVERMIND"):
+            def verified(p):
+                tracker = derivatives_engine.trackers.get(p.symbol)
+                receipt = getattr(tracker, "mark_received_ms", 0)
+                event = getattr(tracker, "mark_event_ms", 0)
+                return (
+                    receipt > 0 and event > 0 and 0 <= now - receipt <= 5_000
+                    and -1_000 <= now - event <= 5_000
+                    and event == self._managed_mark_events.get(p.position_id)
+                    and isfinite(p.mark_price) and p.mark_price > 0
+                )
+            desk_open = [p for p in active if p.execution_mode == "LIVE_PAPER" and normalize_desk(p.desk) == desk]
+            if all(verified(p) for p in desk_open):
+                summary = self.get_summary(desk=desk)
+                sqlite_store.record_verified_paper_equity(desk, now, summary["equity_usdt"])
 
     async def run_funding_charger(self):
         """Backfill recent settled public observations, never estimate missing funding."""
