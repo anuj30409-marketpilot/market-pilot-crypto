@@ -64,8 +64,10 @@ async def run_dual_desk_tests():
         paper_engine._positions.clear()
         ob = BoundedOrderbook("BTCUSDT", market_type="FUTURES", max_levels=20)
         bids = [[str(83000.0 - i * 10), str(2.0)] for i in range(10)]
-        asks = [[str(83000.0 + i * 10), str(2.0)] for i in range(10)]
-        ob.apply_snapshot(bids, asks, last_update_id=1)
+        asks = [[str(83001.0 + i * 10), str(2.0)] for i in range(10)]
+        receipt_ms = now_utc_ms()
+        assert ob.apply_snapshot(bids, asks, last_update_id=1,
+                                 event_time_ms=receipt_ms, received_at_ms=receipt_ms)
         orderbooks = {"BTCUSDT": ob}
 
         # Open Quant position
