@@ -5,10 +5,10 @@ Exposes endpoints for Market Pilot React UI and external monitoring.
 """
 import hmac
 import json
+import logging
 import os
-from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional, Literal
 from pydantic import BaseModel, Field
 from config.settings import settings
@@ -30,14 +30,37 @@ app = FastAPI(
     docs_url="/docs"
 )
 
-# Allow CORS for Market Pilot frontend domain
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+logger = logging.getLogger("crypto.api")
+
+# The dashboard uses its same-origin gateway. Do not grant wildcard browser
+# access or treat source IP and forwarded headers as operator credentials.
+def _require_operator_credential(expected: str, provided: Optional[str]) -> None:
+    if not expected:
+        raise HTTPException(status_code=503, detail="Crypto operator access is not configured.")
+    if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=403, detail="Crypto operator credentials required.")
+
+
+def _request_bearer(authorization: Optional[str]) -> Optional[str]:
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return None
+
+
+def _audit_operator_admission(request: Request, scope: str) -> None:
+    route = request.scope.get("route")
+    logger.info("Crypto operator admitted scope=%s route=%s", scope, getattr(route, "path", "UNKNOWN"))
+
+
+def _authorize_crypto_operator(
+    request: Request,
+    operator_token: Optional[str] = Header(default=None, alias="X-Crypto-Operator-Token"),
+    authorization: Optional[str] = Header(default=None),
+) -> None:
+    expected = (os.getenv("CRYPTO_ADMIN_TOKEN") or "").strip()
+    _require_operator_credential(expected, operator_token or _request_bearer(authorization))
+    _audit_operator_admission(request, "paper-control")
+
 
 def _get_live_merged_feed_statuses() -> List[dict]:
     """Combine persisted feed statuses with fresher in-memory collector telemetry."""
@@ -159,7 +182,7 @@ def get_candidates(
         "candidates": candidates
     }
 
-@app.post("/candidates")
+@app.post("/candidates", dependencies=[Depends(_authorize_crypto_operator)])
 def record_candidate(record: CandidateRecord):
     """Records a candidate evaluation (accepted or rejected) into the ledger."""
     sqlite_store.insert_candidate(record)
@@ -178,7 +201,7 @@ class OpenPositionRequest(BaseModel):
     take_profit_price: Optional[float] = Field(None, gt=0.0)
 
 
-@app.post("/paper/positions")
+@app.post("/paper/positions", dependencies=[Depends(_authorize_crypto_operator)])
 async def open_paper_position(req: OpenPositionRequest):
     """Open a new realistic paper position with orderbook-walk slippage and risk admission checks."""
     from paper.dispatcher import paper_dispatcher
@@ -276,7 +299,7 @@ def get_live_paper_positions(
     }
 
 
-@app.post("/paper/positions/{position_id}/close")
+@app.post("/paper/positions/{position_id}/close", dependencies=[Depends(_authorize_crypto_operator)])
 async def close_paper_position(position_id: str, reason: str = Query("MANUAL")):
     """Manually close an open paper position with realistic exit slippage."""
     clean_reason = reason.strip().upper()
@@ -408,29 +431,9 @@ def _authorize_ml_operator(
     x_ml_admin_token: Optional[str],
     authorization: Optional[str],
 ) -> None:
-    """Enforces operator permission, origin check, and explicit confirmation phrase."""
-    expected_token = (
-        os.getenv("ML_RETRAIN_ADMIN_TOKEN") or os.getenv("CRYPTO_ADMIN_TOKEN") or ""
-    ).strip()
-    if expected_token:
-        provided = (x_ml_admin_token or "").strip()
-        if not provided and authorization and authorization.lower().startswith("bearer "):
-            provided = authorization[7:].strip()
-        if not provided or not hmac.compare_digest(provided, expected_token):
-            raise HTTPException(
-                status_code=403,
-                detail="Invalid or missing ML operator admin token.",
-            )
-    else:
-        client_host = request.client.host if request.client else ""
-        proxied_via_nginx = bool(
-            request.headers.get("x-real-ip") or request.headers.get("x-forwarded-for")
-        )
-        if client_host not in ("127.0.0.1", "::1", "localhost", "testclient") and not proxied_via_nginx:
-            raise HTTPException(
-                status_code=403,
-                detail="Direct non-proxied access to manual ML retraining is denied.",
-            )
+    """Require a scoped credential and explicit destructive-operation confirmation."""
+    expected = (os.getenv("ML_RETRAIN_ADMIN_TOKEN") or os.getenv("CRYPTO_ADMIN_TOKEN") or "").strip()
+    _require_operator_credential(expected, x_ml_admin_token or _request_bearer(authorization))
 
     phrase = (confirm_phrase or x_ml_operator_confirm or "").strip()
     if not confirm_flag or phrase != ML_RETRAIN_CONFIRM_PHRASE:
@@ -438,6 +441,7 @@ def _authorize_ml_operator(
             status_code=400,
             detail=f"Explicit operator confirmation required ({ML_RETRAIN_CONFIRM_PHRASE}).",
         )
+    _audit_operator_admission(request, "ml-retrain")
 
 
 @app.get("/ml/status")
@@ -582,7 +586,7 @@ def get_copilot_mode():
     }
 
 
-@app.post("/paper/copilot/mode")
+@app.post("/paper/copilot/mode", dependencies=[Depends(_authorize_crypto_operator)])
 def set_copilot_mode(req: CopilotModeRequest):
     """Sets and persists the Crypto Copilot execution mode across service restarts."""
     import json
@@ -621,7 +625,7 @@ def get_reconciliation_status():
     return reconciliation_engine.get_summary()
 
 
-@app.post("/reconciliation/trigger")
+@app.post("/reconciliation/trigger", dependencies=[Depends(_authorize_crypto_operator)])
 async def trigger_reconciliation():
     """Triggers an on-demand reconciliation audit between internal ledger and active broker."""
     from reconciliation.engine import reconciliation_engine
