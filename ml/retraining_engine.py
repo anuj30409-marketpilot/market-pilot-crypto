@@ -127,7 +127,11 @@ class MLRetrainingEngine:
                 Path("/home/ubuntu/market-pilot-crypto/data/crypto_research.db"),
             ]
             for p in candidates:
-                if p.exists():
+                try:
+                    exists = p.exists()
+                except OSError:
+                    continue
+                if exists:
                     db_path = str(p)
                     break
             if db_path is None:

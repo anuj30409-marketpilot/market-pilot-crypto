@@ -143,3 +143,21 @@ def test_s1_funding_reversion_no_name_error_on_opposing_htf_trend():
     assert cand.decision == "REJECT"
     assert "REJECT_OPPOSING_HTF_TREND" in cand.rejection_codes
     assert cand.conversion_rate_applied > 0
+
+
+def test_ml_retraining_engine_ignores_permission_error_on_candidate_db(monkeypatch):
+    from pathlib import Path
+    from ml.retraining_engine import MLRetrainingEngine, DATA_DIR
+
+    orig_exists = Path.exists
+
+    def fake_exists(self):
+        if str(self) == "/home/ubuntu/market-pilot-crypto/data/crypto_research.db":
+            raise PermissionError(13, "Permission denied", str(self))
+        if self in (DATA_DIR / "crypto_research.db", DATA_DIR / "crypto_research_vm2.db"):
+            return False
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "exists", fake_exists)
+    engine = MLRetrainingEngine()
+    assert engine.db_path == str(DATA_DIR / "crypto_research.db")
