@@ -12,21 +12,38 @@ from typing import Tuple, Optional, List, Dict, Any
 from core.clock import now_utc_ms
 
 
-# Static UTC timestamps (epoch ms) of major 2026 economic releases
-# Format: (event_name, epoch_ms, iso_str)
+# Confirmed monthly schedules, checked December 5, 2026. No guessed recurrence.
+BLS_SOURCE = "https://www.bls.gov/schedule/2026/"
+FED_SOURCE = "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+VERIFIED_THROUGH = "2026-12-31T23:59:59Z"
+
+
+def _epoch(iso: str) -> int:
+    return int(datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+def _event(name, iso, source):
+    return {"name": name, "timestamp_ms": _epoch(iso), "iso": iso, "source": source}
+
+
 SCHEDULED_MACRO_EVENTS: List[Dict[str, Any]] = [
-    # October 2026
-    {"name": "US_NFP_OCT2026", "timestamp_ms": 1790944200000, "iso": "2026-10-02T12:30:00Z"},
-    {"name": "US_CPI_OCT2026", "timestamp_ms": 1791981000000, "iso": "2026-10-14T12:30:00Z"},
-    {"name": "FOMC_RATE_DECISION_OCT2026", "timestamp_ms": 1793210400000, "iso": "2026-10-28T18:00:00Z"},
-    # November 2026
-    {"name": "US_NFP_NOV2026", "timestamp_ms": 1793968200000, "iso": "2026-11-06T12:30:00Z"},
-    {"name": "US_CPI_NOV2026", "timestamp_ms": 1794400200000, "iso": "2026-11-11T12:30:00Z"},
-    # December 2026
-    {"name": "US_NFP_DEC2026", "timestamp_ms": 1796387400000, "iso": "2026-12-04T12:30:00Z"},
-    {"name": "US_CPI_DEC2026", "timestamp_ms": 1796819400000, "iso": "2026-12-09T12:30:00Z"},
-    {"name": "FOMC_RATE_DECISION_DEC2026", "timestamp_ms": 1797444000000, "iso": "2026-12-16T18:00:00Z"},
+    _event("US_NFP_OCT2026", "2026-10-02T12:30:00Z", BLS_SOURCE),
+    _event("US_CPI_OCT2026", "2026-10-14T12:30:00Z", BLS_SOURCE),
+    _event("FOMC_RATE_DECISION_OCT2026", "2026-10-28T18:00:00Z", FED_SOURCE),
+    _event("US_NFP_NOV2026", "2026-11-06T13:30:00Z", BLS_SOURCE),
+    _event("US_CPI_NOV2026", "2026-11-10T13:30:00Z", BLS_SOURCE),
+    _event("US_NFP_DEC2026", "2026-12-04T13:30:00Z", BLS_SOURCE),
+    _event("FOMC_RATE_DECISION_DEC2026", "2026-12-09T19:00:00Z", FED_SOURCE),
+    _event("FOMC_PRESS_CONFERENCE_DEC2026", "2026-12-09T19:30:00Z", FED_SOURCE),
+    _event("US_CPI_DEC2026", "2026-12-10T13:30:00Z", BLS_SOURCE),
 ]
+
+
+def get_macro_calendar_coverage(now_ms: Optional[int] = None) -> Dict[str, Any]:
+    ts = now_utc_ms() if now_ms is None else now_ms
+    known = _epoch("2026-10-01T00:00:00Z") <= ts <= _epoch(VERIFIED_THROUGH)
+    return {"status": "KNOWN_LISTED_EVENTS" if known else "UNVERIFIED",
+            "verified_through_utc": VERIFIED_THROUGH, "sources": [BLS_SOURCE, FED_SOURCE]}
 
 
 def is_macro_volatility_window(
@@ -42,21 +59,13 @@ def is_macro_volatility_window(
     Returns:
         (is_in_window, event_name_or_None)
     """
-    ts = timestamp_ms or now_utc_ms()
+    ts = now_utc_ms() if timestamp_ms is None else timestamp_ms
     buffer_ms = buffer_minutes * 60 * 1000
 
     for event in SCHEDULED_MACRO_EVENTS:
         event_ts = event["timestamp_ms"]
         if abs(ts - event_ts) <= buffer_ms:
             return True, event["name"]
-
-    # Rule-based recurring release windows (First Friday NFP @ 12:30 UTC)
-    dt = datetime.datetime.fromtimestamp(ts / 1000.0, tz=datetime.timezone.utc)
-    if dt.weekday() == 4 and 1 <= dt.day <= 7:
-        nfp_time = dt.replace(hour=12, minute=30, second=0, microsecond=0)
-        nfp_ms = int(nfp_time.timestamp() * 1000)
-        if abs(ts - nfp_ms) <= buffer_ms:
-            return True, f"US_NFP_{dt.strftime('%b%Y').upper()}"
 
     return False, None
 

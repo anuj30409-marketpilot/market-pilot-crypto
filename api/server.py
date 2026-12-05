@@ -445,7 +445,9 @@ def get_macro_calendar():
     """Returns active macro window status and upcoming scheduled high-kurtosis events."""
     from core.macro_calendar import is_macro_volatility_window, get_upcoming_macro_events
     in_window, event_name = is_macro_volatility_window()
+    from core.macro_calendar import get_macro_calendar_coverage
     return {
+        "calendar_coverage": get_macro_calendar_coverage(),
         "in_macro_volatility_window": in_window,
         "active_event": event_name,
         "upcoming_events": get_upcoming_macro_events(limit=5),
