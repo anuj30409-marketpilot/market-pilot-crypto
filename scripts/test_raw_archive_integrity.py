@@ -84,3 +84,20 @@ def test_queue_caps_raw_research_memory_without_eviction(monkeypatch):
     assert [t.trade_id for t in collector.trade_batch] == [1, 2]
     assert collector.get_raw_archive_status()["dropped"] == 1
     assert collector.get_raw_archive_status()["invalid"] == 1
+
+
+@pytest.mark.skipif(not raw.HAS_PYARROW, reason="requires pyarrow")
+def test_batched_overlaps_after_restart_do_not_duplicate_trade_ids(tmp_path):
+    from collections import Counter
+
+    one, two, three, four = (trade(i) for i in (1, 2, 3, 4))
+    ParquetStore(tmp_path).write_agg_trades_batch([one, two])
+    restarted = ParquetStore(tmp_path)
+    restarted.write_agg_trades_batch([two, three])
+    # Two independent stores held across publication, plus a different market with same ID.
+    other = ParquetStore(tmp_path)
+    other.write_agg_trades_batch([three, four, trade(2, market="SPOT")])
+    restarted.write_agg_trades_batch([one, four])
+    counts = Counter(tuple(v.values()) for file in tmp_path.rglob("*.parquet") for v in
+                     raw.pq.ParquetFile(file).read(columns=["market_type", "trade_id"]).to_pylist())
+    assert counts == {("FUTURES", i): 1 for i in (1, 2, 3, 4)} | {("SPOT", 2): 1}
