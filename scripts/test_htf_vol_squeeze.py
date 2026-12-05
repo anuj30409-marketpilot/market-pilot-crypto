@@ -355,3 +355,19 @@ if __name__ == "__main__":
     test_s5_end_to_end_maker_dispatch_and_profile()
     test_evaluator_registers_s5()
     print("ALL S5 HTF VOL SQUEEZE TESTS PASSED CLEANLY (100%)")
+
+
+def test_durable_s5_identity_uses_completed_hour_and_rejects_gaps():
+    from unittest.mock import patch
+    base = (now_utc_ms() // BAR_MS) * BAR_MS + 30_000
+    a = SymbolDerivativesTracker("BTCUSDT")
+    a.recent_1h_bars = _build_squeezed_1h_bars(base)
+    with patch("strategies.htf_vol_squeeze.now_utc_ms", return_value=base):
+        first = evaluate_htf_vol_squeeze(_make_deriv("BTCUSDT", now_ms=base), _make_ob(), a, durable_runtime=True)
+        second = evaluate_htf_vol_squeeze(_make_deriv("BTCUSDT", now_ms=base), _make_ob(), a, durable_runtime=True)
+        assert first.candidate_id == second.candidate_id
+        assert first.candidate_id.startswith("CAND-S5-HOUR-BTCUSDT-") and first.decision == "ACCEPT"
+        del a.recent_1h_bars[-4]
+        gapped = evaluate_htf_vol_squeeze(_make_deriv("BTCUSDT", now_ms=base), _make_ob(), a, durable_runtime=True)
+        assert gapped.decision == "REJECT"
+        assert "REJECT_INSUFFICIENT_1H_DATA" in gapped.rejection_codes

@@ -11,6 +11,7 @@ Data source:
 - tracker.recent_1h_bars : List[Dict[str, Any]] — completed UTC 1h OHLCV bars (up to 60 items)
 """
 import logging
+from math import isfinite
 from typing import Any, Dict, List, Optional
 
 from config.currency import currency_service
@@ -102,6 +103,8 @@ def evaluate_htf_vol_squeeze(
     deriv: DerivativesState,
     ob: OrderbookSnapshot,
     tracker: Any,
+    *,
+    durable_runtime: bool = False,
 ) -> CandidateRecord:
     """Evaluates S5 (STRAT_QUANT_HTF_SQUEEZE_V1) on completed UTC 1h bars."""
     now_ms = now_utc_ms()
@@ -128,6 +131,24 @@ def evaluate_htf_vol_squeeze(
 
     # 2. Completed 1h History Requirement
     completed = _extract_completed_1h_bars(tracker, now_ms)
+    if durable_runtime:
+        contiguous = []
+        for bar in completed:
+            opened = bar["open_time_ms"]
+            geometry_ok = (
+                opened > 0 and opened % BAR_MS == 0
+                and bar["close_time_ms"] in (opened + BAR_MS - 1, opened + BAR_MS)
+                and all(isfinite(bar[k]) for k in ("open", "high", "low", "close", "volume"))
+                and 0 < bar["low"] <= min(bar["open"], bar["close"])
+                and bar["high"] >= max(bar["open"], bar["close"]) and bar["volume"] >= 0
+            )
+            if not geometry_ok:
+                contiguous.clear()
+                continue
+            if contiguous and opened != contiguous[-1]["open_time_ms"] + BAR_MS:
+                contiguous.clear()
+            contiguous.append(bar)
+        completed = contiguous
     if not rejection_codes and len(completed) < MIN_1H_BARS:
         rejection_codes.append("REJECT_INSUFFICIENT_1H_DATA")
 
@@ -142,14 +163,17 @@ def evaluate_htf_vol_squeeze(
             rejection_codes.append("REJECT_WAIT_NEXT_1H_BAR_CLOSE")
         else:
             last_eval = getattr(tracker, "_s5_last_evaluated_bar_ms", None)
-            if isinstance(last_eval, int) and last_eval == bar_open_ms:
+            if not durable_runtime and isinstance(last_eval, int) and last_eval == bar_open_ms:
                 rejection_codes.append("REJECT_BAR_ALREADY_EVALUATED")
             else:
-                try:
-                    if tracker is not None:
-                        setattr(tracker, "_s5_last_evaluated_bar_ms", bar_open_ms)
-                except Exception:
-                    pass
+                if durable_runtime:
+                    candidate_id = f"CAND-S5-HOUR-{deriv.symbol}-{bar_open_ms}"
+                else:
+                    try:
+                        if tracker is not None:
+                            setattr(tracker, "_s5_last_evaluated_bar_ms", bar_open_ms)
+                    except Exception:
+                        pass
 
                 tr_vals = _compute_true_ranges(completed)
                 ratio_t1 = _compute_atr_ratio_at(tr_vals, t_idx - 1)
@@ -204,29 +228,32 @@ def evaluate_htf_vol_squeeze(
             f"Vol={vol_ratio:.2f}x, close={close_t:.2f}, donch=[{donch_lo:.2f},{donch_hi:.2f}], "
             f"net_edge={expected_net_edge_bps:.1f} bps"
         )
-        try:
-            from ml.inference import observe_candidate_ml_shadow
-            ml_note = observe_candidate_ml_shadow(
-                candidate_id=candidate_id,
-                strategy_id=STRATEGY_ID,
-                symbol=deriv.symbol,
-                direction=direction,
-                event_timestamp_ms=now_ms,
-                signal_decision=decision,
-                tracker=tracker,
-                cand_data={
-                    "symbol": deriv.symbol,
-                    "direction": direction,
-                    "atr_6_24_ratio": ratio_t1,
-                    "vol_ratio_1h": vol_ratio,
-                    "expected_edge_bps": expected_edge_bps,
-                    "funding_rate": getattr(deriv, "funding_rate", 0.0),
-                },
-            )
-            if ml_note:
-                decision_reason += f" [{ml_note}]"
-        except Exception:
-            pass
+        if durable_runtime:
+            decision_reason += " [S5 rules only; strategy-specific ML validation unavailable]"
+        else:
+            try:
+                from ml.inference import observe_candidate_ml_shadow
+                ml_note = observe_candidate_ml_shadow(
+                    candidate_id=candidate_id,
+                    strategy_id=STRATEGY_ID,
+                    symbol=deriv.symbol,
+                    direction=direction,
+                    event_timestamp_ms=now_ms,
+                    signal_decision=decision,
+                    tracker=tracker,
+                    cand_data={
+                        "symbol": deriv.symbol,
+                        "direction": direction,
+                        "atr_6_24_ratio": ratio_t1,
+                        "vol_ratio_1h": vol_ratio,
+                        "expected_edge_bps": expected_edge_bps,
+                        "funding_rate": getattr(deriv, "funding_rate", 0.0),
+                    },
+                )
+                if ml_note:
+                    decision_reason += f" [{ml_note}]"
+            except Exception:
+                pass
     else:
         hypothetical_entry = ob.mid_price
         decision_reason = f"Rejected: {', '.join(rejection_codes)}"

@@ -220,10 +220,23 @@ class StrategyEvaluator:
                 created_at_iso=ms_to_iso(now_ms),
             )
             cand4 = evaluate_swing_momentum(deriv, ob, tracker)
-            cand5 = evaluate_htf_vol_squeeze(deriv, ob, tracker)
+            cand5 = evaluate_htf_vol_squeeze(deriv, ob, tracker, durable_runtime=True)
 
-            sym_cands = [cand1, cand2, cand3, cand4, cand5]
-            sqlite_store.insert_candidates_batch(sym_cands)
+            sym_cands = [cand1, cand2, cand3, cand4]
+            persisted_s5 = None
+            if cand5.candidate_id.startswith("CAND-S5-HOUR-"):
+                persisted_s5 = sqlite_store.get_candidate_by_id(cand5.candidate_id)
+            to_insert = list(sym_cands)
+            if persisted_s5 is None:
+                to_insert.append(cand5)
+                sym_cands.append(cand5)
+            elif (persisted_s5.get("decision") == "ACCEPT" and cand5.decision == "ACCEPT"
+                  and persisted_s5.get("direction") == cand5.direction
+                  and persisted_s5.get("dispatch_status") in (None, "", "NOT_DISPATCHED")):
+                # Recovery after persistence but before dispatch. A durable paper entry receipt
+                # prevents duplicate execution if a prior process already filled.
+                sym_cands.append(cand5)
+            sqlite_store.insert_candidates_batch(to_insert)
             for cand in sym_cands:
                 records.append(cand)
                 if cand.decision == "ACCEPT":
