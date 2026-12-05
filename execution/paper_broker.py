@@ -70,13 +70,14 @@ class PaperBroker(BaseCryptoBroker):
             desk=request.desk,
             order_type=order_type,
             execution_mode=request.execution_mode,
+            posted_limit=request.price if order_type == "MAKER" else None,
         )
 
         if "error" in pos_dict:
             return OrderExecutionResult(
                 client_order_id=request.client_order_id,
                 symbol=request.symbol,
-                status=OrderStatus.REJECTED,
+                status=OrderStatus.EXPIRED if pos_dict.get("execution_status") == "EXPIRED" else OrderStatus.REJECTED,
                 side=request.side,
                 error=pos_dict["error"],
                 raw_response=pos_dict,
@@ -101,7 +102,7 @@ class PaperBroker(BaseCryptoBroker):
             avg_fill_price=entry_price,
             slippage_bps=float(pos_dict.get("entry_slippage_bps", 0.0)),
             fee_usdt=float(pos_dict.get("entry_fee_usdt", 0.0)),
-            is_maker=(order_type == "MAKER"),
+            is_maker=False,  # paper depth crossing does not prove maker execution
             position_id=pos_dict.get("position_id"),
             raw_response=pos_dict,
         )

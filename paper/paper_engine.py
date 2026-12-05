@@ -21,12 +21,13 @@ from collectors.orderbook import BoundedOrderbook
 from collectors.derivatives import derivatives_engine
 from core.clock import now_utc_ms, now_utc_iso
 from paper.slippage import (
-    simulate_fill, simulate_maker_fill, get_ask_levels, get_bid_levels,
+    simulate_fill, get_ask_levels, get_bid_levels,
     TAKER_FEE_BPS, MAKER_FEE_BPS, FillResult
 )
 from storage.sqlite_store import sqlite_store
 from paper.exit_ledger import exit_state, init_exit_ledger, settle_exit
 from paper.slippage import walk_base_quantity
+from paper.passive_entry import observe_limit_fill
 
 logger = logging.getLogger("paper.engine")
 
@@ -315,12 +316,26 @@ class PaperEngine:
         desk: str = "QUANT",
         order_type: str = "TAKER",
         execution_mode: str = "LIVE_PAPER",
+        posted_limit: Optional[float] = None,
     ) -> dict:
         """Open a new paper position with realistic orderbook-walk or passive maker fill."""
         symbol = symbol.upper()
 
-        # Get live orderbook levels for slippage / maker fill
-        fill = self._simulate_entry(symbol, direction, notional_usdt, orderbooks, order_type=order_type, strategy_id=strategy_id)
+        if direction.upper() not in ("LONG", "SHORT"):
+            return {"error": "Trade direction is not valid"}
+        if order_type.upper() == "MAKER":
+            ob = (orderbooks or {}).get(symbol)
+            if ob is None:
+                return {"error": "Fresh executable book required for paper limit"}
+            try:
+                fill = await observe_limit_fill(ob, "BUY" if direction.upper() == "LONG" else "SELL",
+                                                notional_usdt, posted_limit=posted_limit)
+            except (ValueError, AttributeError) as exc:
+                return {"error": str(exc) or "Executable book unavailable"}
+            if fill is None:
+                return {"error": "PAPER_LIMIT_EXPIRED_NO_EXECUTABLE_FILL", "execution_status": "EXPIRED"}
+        else:
+            fill = self._simulate_entry(symbol, direction, notional_usdt, orderbooks)
         if fill is None or fill.filled_notional <= 0:
             return {"error": "Orderbook unavailable or insufficient liquidity — cannot simulate entry"}
 
@@ -628,18 +643,11 @@ class PaperEngine:
         if not orderbooks or symbol not in orderbooks:
             return None
         ob = orderbooks[symbol]
-        snap = ob.get_snapshot()
+        try:
+            snap = ob.get_executable_snapshot()
+        except (ValueError, AttributeError):
+            return None
         mid = snap.mid_price
-
-        # Passive Maker Order: Post limit at best bid/ask, earning 2.0 bps maker fee
-        if order_type.upper() == "MAKER":
-            best_price = snap.best_bid if direction.upper() == "LONG" else snap.best_ask
-            # Macro momentum impulse carries higher toxicity (2.0 bps adverse selection)
-            haircut_bps = 2.0 if "MACRO" in strategy_id.upper() else 1.0
-            side = "BUY" if direction.upper() == "LONG" else "SELL"
-            return simulate_maker_fill(
-                side, notional, best_price, mid, adverse_selection_bps=haircut_bps
-            )
 
         if direction.upper() == "LONG":
             levels = get_ask_levels(ob)
