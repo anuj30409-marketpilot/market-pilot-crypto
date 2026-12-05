@@ -31,6 +31,7 @@ from paper.exit_ledger import exit_state, settle_exit
 from paper.slippage import walk_base_quantity
 from paper.passive_entry import observe_limit_fill
 from paper.risk_commit import check_paper_entry
+from paper.funding import apply_settled_funding, parse_observation
 
 logger = logging.getLogger("paper.engine")
 
@@ -570,6 +571,7 @@ class PaperEngine:
             "total_realised_pnl": round(total_realised, 4),
             "total_fees_paid_usdt": round(total_fees, 4),
             "total_funding_paid_usdt": round(total_funding, 4),
+            "funding_coverage": "RECORDED_ONLY_GAPS_POSSIBLE",
             "net_pnl": round(total_realised + total_unrealised, 4),
         }
 
@@ -638,38 +640,45 @@ class PaperEngine:
                         self._managed_mark_events.pop(pos.position_id, None)
 
     async def run_funding_charger(self):
-        """Charge real funding rates at 8-hour UTC settlement boundaries (00:00, 08:00, 16:00 UTC)."""
-        FUNDING_SETTLEMENT_INTERVAL_MS = 8 * 3600 * 1000  # 28,800,000 ms
-        while True:
-            await asyncio.sleep(60)  # Check every minute
-            now_ms = now_utc_ms()
-            last_settlement_ms = (now_ms // FUNDING_SETTLEMENT_INTERVAL_MS) * FUNDING_SETTLEMENT_INTERVAL_MS
+        """Backfill recent settled public observations, never estimate missing funding."""
+        import httpx
+        from config.settings import settings
 
-            async with self._lock:
-                for pos in self._get_open_positions_unlocked():
-                    # Only charge if position was open before this settlement window and not yet charged for it
-                    if pos.opened_at_ms >= last_settlement_ms:
-                        continue
-                    if pos.last_funding_at_ms >= last_settlement_ms:
-                        continue
-
-                    tracker = derivatives_engine.trackers.get(pos.symbol)
-                    funding_rate = tracker.funding_rate if tracker else 0.0001
-                    # Funding charge: LONG pays positive rate, SHORT receives positive rate
-                    charge = pos.notional_usdt * abs(funding_rate)
-                    if pos.direction == "LONG" and funding_rate >= 0:
-                        pos.funding_paid_usdt += charge
-                    elif pos.direction == "SHORT" and funding_rate < 0:
-                        pos.funding_paid_usdt += charge
-                    else:
-                        pos.funding_paid_usdt -= charge  # Received funding
-
-                    pos.last_funding_at_ms = last_settlement_ms
-                    sqlite_store.upsert_paper_position(pos.to_dict())
-                    logger.info(
-                        f"[FUNDING SETTLEMENT] {pos.symbol} {pos.direction} "
-                        f"rate={funding_rate:.6f} charge=${charge:.4f} settlement_ms={last_settlement_ms}"
-                    )
+        lookback = 7 * 24 * 60 * 60 * 1000
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            while True:
+                await asyncio.sleep(120)
+                now = now_utc_ms()
+                try:
+                    symbols = sqlite_store.paper_funding_symbols(now - lookback)
+                except Exception:
+                    logger.exception("Paper funding ledger unavailable")
+                    continue
+                for symbol, earliest in symbols:
+                    try:
+                        response = await client.get(
+                            f"{settings.BINANCE_FUTURES_REST}/fapi/v1/fundingRate",
+                            params={"symbol": symbol, "startTime": max(earliest, now - lookback),
+                                    "endTime": now, "limit": 500},
+                        )
+                        response.raise_for_status()
+                        rows = response.json()
+                        if not isinstance(rows, list):
+                            raise ValueError("Unexpected public funding response")
+                        observations = [parse_observation(r, symbol, now) for r in rows]
+                        async with self._lock:
+                            for obs in sorted((x for x in observations if x is not None), key=lambda x: x.time_ms):
+                                for pid, (charge, time_ms) in apply_settled_funding(sqlite_store, obs).items():
+                                    pos = self._positions.get(pid)
+                                    if pos:
+                                        pos.funding_paid_usdt += charge
+                                        pos.last_funding_at_ms = max(pos.last_funding_at_ms, time_ms)
+                                        if pos.realised_pnl is not None:
+                                            pos.realised_pnl -= charge
+                    except (httpx.HTTPError, ValueError):
+                        logger.warning("Settled funding unavailable for %s; no estimate booked", symbol)
+                    except Exception:
+                        logger.exception("Paper funding reconciliation failed for %s", symbol)
 
     # ── Internal helpers ────────────────────────────────────────────────────
 

@@ -786,6 +786,17 @@ class SQLiteStore:
                 receipt_json TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS crypto_paper_funding_receipts (
+                position_id TEXT NOT NULL,
+                funding_time_ms INTEGER NOT NULL,
+                symbol TEXT NOT NULL,
+                qty_base REAL NOT NULL CHECK(qty_base>0),
+                mark_price REAL NOT NULL CHECK(mark_price>0),
+                funding_rate REAL NOT NULL,
+                charge_usdt REAL NOT NULL,
+                PRIMARY KEY(position_id,funding_time_ms)
+            );
+
             CREATE TABLE IF NOT EXISTS crypto_paper_exit_intents (
                 position_id TEXT PRIMARY KEY,
                 reason TEXT NOT NULL
@@ -1176,6 +1187,16 @@ class SQLiteStore:
                 params,
             )
             return [dict(r) for r in cur.fetchall()]
+
+    def paper_funding_symbols(self, cutoff_ms):
+        with self._get_connection() as conn:
+            return conn.execute("""
+                SELECT p.symbol, MIN(p.opened_at_ms) FROM crypto_paper_positions p
+                JOIN crypto_paper_entry_receipts e ON e.position_id=p.position_id
+                WHERE p.execution_mode='LIVE_PAPER' AND p.status IN ('OPEN','CLOSED')
+                    AND (p.closed_at_ms IS NULL OR p.closed_at_ms>=?)
+                GROUP BY p.symbol
+            """, (cutoff_ms,)).fetchall()
 
     def upsert_recovery_order(self, data: dict):
         """Persists or updates an in-flight unknown order in the recovery ledger."""
