@@ -12,6 +12,8 @@ In-memory position cache for fast P&L updates on every mark price tick.
 """
 import asyncio
 import logging
+import json
+from math import isfinite
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -316,12 +318,27 @@ class PaperEngine:
         order_type: str = "TAKER",
         execution_mode: str = "LIVE_PAPER",
         posted_limit: Optional[float] = None,
+        client_order_id: Optional[str] = None,
     ) -> dict:
         """Open a new paper position with realistic orderbook-walk or passive maker fill."""
         symbol = symbol.upper()
 
         if direction.upper() not in ("LONG", "SHORT"):
             return {"error": "Trade direction is not valid"}
+        if (not isfinite(notional_usdt) or notional_usdt <= 0 or not 1 <= leverage <= 20
+                or execution_mode not in ("LIVE_PAPER", "TEST_SYNTHETIC", "BACKTEST_REPLAY")):
+            return {"error": "Invalid paper admission size, leverage or execution mode"}
+        intent = ("candidate:" + candidate_id if candidate_id else "client:" + client_order_id
+                  if client_order_id else "manual:" + str(uuid.uuid4()))
+        try:
+            fingerprint = json.dumps([symbol, direction.upper(), normalize_desk(desk), notional_usdt, leverage,
+                                      stop_loss_price, take_profit_price, order_type.upper(), posted_limit,
+                                      strategy_id, execution_mode], separators=(",", ":"), allow_nan=False)
+        except ValueError:
+            return {"error": "Invalid paper order terms"}
+        existing = sqlite_store.paper_entry_receipt(intent, fingerprint)
+        if existing is not None:
+            return existing
         if order_type.upper() == "MAKER":
             ob = (orderbooks or {}).get(symbol)
             if ob is None:
@@ -367,13 +384,16 @@ class PaperEngine:
             execution_mode=execution_mode,
         )
 
+        res = pos.to_dict()
+        res["partial"] = fill.partial
+        res["requested_notional"] = fill.requested_notional
         async with self._lock:
+            res = sqlite_store.record_paper_open(intent, fingerprint, res)
+            if "error" in res or res.get("replayed"):
+                return res
             self._positions[pos.position_id] = pos
             self._open_position_ids.add(pos.position_id)
             self._synced_positions_len = len(self._positions)
-            sqlite_store.upsert_paper_position(pos.to_dict())
-            if candidate_id:
-                sqlite_store.update_candidate_paper_execution(candidate_id, entry_price=fill.avg_price, position_id=pos.position_id)
 
         logger.info(
             f"[PAPER OPEN] {symbol} {direction} ${notional_usdt} "
@@ -381,9 +401,6 @@ class PaperEngine:
             f"entry={fill.avg_price:.2f} slippage={fill.slippage_bps:.2f}bps "
             f"fee=${fill.fee_usdt:.4f}"
         )
-        res = pos.to_dict()
-        res["partial"] = fill.partial
-        res["requested_notional"] = fill.requested_notional
         return res
 
     async def hydrate_live_position(

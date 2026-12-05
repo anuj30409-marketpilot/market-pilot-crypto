@@ -71,6 +71,7 @@ class PaperBroker(BaseCryptoBroker):
             order_type=order_type,
             execution_mode=request.execution_mode,
             posted_limit=request.price if order_type == "MAKER" else None,
+            client_order_id=request.client_order_id,
         )
 
         if "error" in pos_dict:

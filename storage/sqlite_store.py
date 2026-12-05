@@ -6,6 +6,7 @@ Configured with WAL mode and busy timeouts for high reliability on low-resource 
 import json
 from math import isfinite
 import sqlite3
+from contextlib import nullcontext
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
 from config.settings import settings, DATA_DIR
@@ -778,6 +779,13 @@ class SQLiteStore:
             CREATE INDEX IF NOT EXISTS idx_paper_pos_cand
             ON crypto_paper_positions (candidate_id);
 
+            CREATE TABLE IF NOT EXISTS crypto_paper_entry_receipts (
+                intent_id TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL,
+                position_id TEXT NOT NULL UNIQUE,
+                receipt_json TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS crypto_paper_exit_intents (
                 position_id TEXT PRIMARY KEY,
                 reason TEXT NOT NULL
@@ -833,7 +841,7 @@ class SQLiteStore:
 
             conn.commit()
 
-    def upsert_paper_position(self, p: dict):
+    def upsert_paper_position(self, p: dict, *, connection=None):
         payload = dict(p)
         payload.setdefault("strategy_id", "STRAT_UNKNOWN")
         payload.setdefault("candidate_id", "")
@@ -853,7 +861,7 @@ class SQLiteStore:
             n_usd = float(payload.get("notional_usdt") or 0.0)
             payload["qty_base"] = (n_usd / ep) if ep > 0 else 0.0
 
-        with self._get_connection() as conn:
+        with (nullcontext(connection) if connection is not None else self._get_connection()) as conn:
             conn.execute("""
             INSERT INTO crypto_paper_positions (
                 position_id, symbol, direction, notional_usdt, leverage,
@@ -900,7 +908,8 @@ class SQLiteStore:
                 qty_base           = excluded.qty_base,
                 exit_overshoot_bps = excluded.exit_overshoot_bps
             """, payload)
-            conn.commit()
+            if connection is None:
+                conn.commit()
 
     def update_candidate_paper_execution(
         self,
@@ -910,8 +919,9 @@ class SQLiteStore:
         pnl: Optional[float] = None,
         position_id: Optional[str] = None,
         exit_reason: Optional[str] = None,
+        *, connection=None,
     ):
-        with self._get_connection() as conn:
+        with (nullcontext(connection) if connection is not None else self._get_connection()) as conn:
             cur = conn.cursor()
             if entry_price is not None:
                 cur.execute(
@@ -931,7 +941,49 @@ class SQLiteStore:
                     "UPDATE crypto_ml_predictions SET trade_outcome_pnl = ?, trade_exit_reason = COALESCE(?, trade_exit_reason) WHERE candidate_id = ?",
                     (pnl, exit_reason, candidate_id)
                 )
-            conn.commit()
+            if connection is None:
+                conn.commit()
+
+    @staticmethod
+    def _read_paper_entry_receipt(conn, intent_id, fingerprint):
+        row = conn.execute(
+            "SELECT fingerprint,receipt_json FROM crypto_paper_entry_receipts WHERE intent_id=?",
+            (intent_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if row[0] != fingerprint:
+            return {"error": "Paper entry intent does not match original order terms"}
+        return {**json.loads(row[1]), "replayed": True}
+
+    def paper_entry_receipt(self, intent_id, fingerprint):
+        with self._get_connection() as conn:
+            return self._read_paper_entry_receipt(conn, intent_id, fingerprint)
+
+    def record_paper_open(self, intent_id, fingerprint, receipt):
+        """Atomically publish position, execution label and idempotency receipt."""
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            prior = self._read_paper_entry_receipt(conn, intent_id, fingerprint)
+            if prior is not None:
+                return prior
+            candidate = receipt.get("candidate_id")
+            if candidate:
+                legacy = conn.execute(
+                    "SELECT 1 FROM crypto_paper_positions WHERE candidate_id=? LIMIT 1",
+                    (candidate,),
+                ).fetchone()
+                if legacy is not None:
+                    return {"error": "Paper candidate already has a legacy execution"}
+            self.upsert_paper_position(receipt, connection=conn)
+            if candidate:
+                self.update_candidate_paper_execution(candidate, entry_price=receipt["entry_price"],
+                                                      position_id=receipt["position_id"], connection=conn)
+            conn.execute(
+                "INSERT INTO crypto_paper_entry_receipts VALUES (?,?,?,?)",
+                (intent_id, fingerprint, receipt["position_id"], json.dumps(receipt, allow_nan=False)),
+            )
+            return dict(receipt)
 
     def update_candidate_dispatch_status(
         self,
