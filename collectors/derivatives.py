@@ -492,15 +492,29 @@ class DerivativesEngine:
             url = f"{settings.BINANCE_FUTURES_REST}/fapi/v1/premiumIndex?symbol={symbol}"
             client = self._get_http_client(timeout=5.0)
             resp = await client.get(url, timeout=5.0)
+            received_ms = now_utc_ms()
             if resp.status_code == 200:
                 data = resp.json()
-                mark = float(data.get("markPrice", 0.0))
-                index = float(data.get("indexPrice", 0.0))
-                funding = float(data.get("lastFundingRate", 0.0))
-                next_funding = int(data.get("nextFundingTime", 0))
                 upper = symbol.upper()
-                if upper in self.trackers and mark > 0:
-                    self.trackers[upper].update_mark_price(mark, index, funding, next_funding)
+                if "time" in data:
+                    try:
+                        event_ms = int(data["time"])
+                        mark = float(data.get("markPrice", 0.0))
+                        index = float(data.get("indexPrice", 0.0))
+                        funding = float(data.get("lastFundingRate", 0.0))
+                        next_funding = int(data.get("nextFundingTime", 0))
+                    except (ValueError, TypeError, OverflowError):
+                        return data
+                    self._record_mark_price_observation(
+                        upper, event_ms, mark, index, funding, next_funding, received_ms=received_ms
+                    )
+                else:
+                    mark = float(data.get("markPrice", 0.0))
+                    index = float(data.get("indexPrice", 0.0))
+                    funding = float(data.get("lastFundingRate", 0.0))
+                    next_funding = int(data.get("nextFundingTime", 0))
+                    if upper in self.trackers and mark > 0:
+                        self.trackers[upper].update_mark_price(mark, index, funding, next_funding)
                 return data
         except Exception as e:
             logger.warning(f"Failed to fetch premiumIndex for {symbol}: {e}")
@@ -585,8 +599,19 @@ class DerivativesEngine:
         except Exception as e:
             logger.warning(f"Failed to warmup historical candles for {symbol}: {e}")
 
+    async def poll_stale_mark_prices(self, stale_after_ms: int = 3_500) -> int:
+        """Fallback REST mark-price poll for symbols whose WS @markPrice channel is silent (FM-4)."""
+        polled = 0
+        now = now_utc_ms()
+        for symbol, tracker in list(self.trackers.items()):
+            received = getattr(tracker, "mark_received_ms", 0)
+            if received <= 0 or (now - received) > stale_after_ms:
+                await self.fetch_premium_index(symbol)
+                polled += 1
+        return polled
+
     async def run_oi_poller(self):
-        """Polls Open Interest and Premium Index every 30 seconds for configured futures symbols."""
+        """Polls Open Interest (30s) and falls back to REST mark-price polling (3s) when WS @markPrice is silent."""
         # Initial immediate fetch and warmup on startup
         for symbol, tracker in self.trackers.items():
             await self.warmup_historical_candles(symbol)
@@ -595,13 +620,18 @@ class DerivativesEngine:
             if oi > 0:
                 tracker.update_open_interest(oi, now_utc_ms())
 
+        tick = 0
         while True:
-            await asyncio.sleep(30)
-            for symbol, tracker in self.trackers.items():
-                await self.fetch_premium_index(symbol)
-                oi = await self.fetch_open_interest(symbol)
-                if oi > 0:
-                    tracker.update_open_interest(oi, now_utc_ms())
+            await asyncio.sleep(3)
+            tick += 1
+            if tick % 10 == 0:
+                for symbol, tracker in self.trackers.items():
+                    await self.fetch_premium_index(symbol)
+                    oi = await self.fetch_open_interest(symbol)
+                    if oi > 0:
+                        tracker.update_open_interest(oi, now_utc_ms())
+            else:
+                await self.poll_stale_mark_prices()
 
     async def refresh_authoritative_closed_hours(self, symbol: str) -> int:
         tracker = self.trackers.get(symbol.upper())
@@ -624,17 +654,19 @@ class DerivativesEngine:
         if tracker and candle.is_closed:
             tracker._update_1h_bar_from_1m(candle)
 
-    def handle_mark_price_message(self, symbol: str, payload: dict, *, received_ms: int) -> bool:
+    def _record_mark_price_observation(
+        self,
+        symbol: str,
+        event_ms: int,
+        mark: float,
+        index: float,
+        funding: float,
+        next_funding: int,
+        *,
+        received_ms: int,
+    ) -> bool:
         tracker = self.trackers.get(symbol.upper())
         if tracker is None:
-            return False
-        try:
-            event_ms = int(payload["E"])
-            mark = float(payload["p"])
-            index = float(payload["i"])
-            funding = float(payload["r"])
-            next_funding = int(payload["T"])
-        except (KeyError, ValueError, TypeError, OverflowError):
             return False
         if (not all(isfinite(x) for x in (mark, index, funding))
                 or mark <= 0 or index <= 0 or next_funding <= 0
@@ -645,6 +677,19 @@ class DerivativesEngine:
         tracker.mark_event_ms = event_ms
         tracker.mark_received_ms = received_ms
         return True
+
+    def handle_mark_price_message(self, symbol: str, payload: dict, *, received_ms: int) -> bool:
+        try:
+            event_ms = int(payload["E"])
+            mark = float(payload["p"])
+            index = float(payload["i"])
+            funding = float(payload["r"])
+            next_funding = int(payload["T"])
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return False
+        return self._record_mark_price_observation(
+            symbol, event_ms, mark, index, funding, next_funding, received_ms=received_ms
+        )
 
     def handle_candle_update(self, candle: Candle1m, quarantine_state: str = "NORMAL"):
         upper = candle.symbol.upper()
