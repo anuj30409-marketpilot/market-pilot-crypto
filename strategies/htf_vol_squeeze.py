@@ -4,7 +4,7 @@ Hypothesis (Family B2 — Walk-Forward Validated on 55.7d Futures History):
 Multi-hour volatility compression on completed UTC 1-hour bars (ATR_1h(6) / ATR_1h(24) < 0.80
 for two consecutive prior completed bars) identifies coiled energy. When followed by a volume-backed
 range expansion breakout (volume_1h >= 1.30x SMA_20 and 1h close outside the trailing 6-bar
-Donchian range), passive Maker entry captures sustained multi-hour breakout drift orthogonal
+Donchian range), a taker entry aims to capture sustained multi-hour breakout drift orthogonal
 to 1m/15m OVERMIND strategies.
 
 Data source:
@@ -15,6 +15,7 @@ from math import isfinite
 from typing import Any, Dict, List, Optional
 
 from config.currency import currency_service
+from paper.slippage import taker_round_trip_bps
 from core.clock import ms_to_iso, now_utc_ms
 from core.contracts import CandidateRecord, DerivativesState, OrderbookSnapshot
 
@@ -114,8 +115,11 @@ def evaluate_htf_vol_squeeze(
 
     direction: Optional[str] = None
     expected_edge_bps = 0.0
-    spread_bps = max(0.0, float(getattr(ob, "spread_bps", 0.0)))
-    friction_bps = round(5.0 + spread_bps, 2)
+    try:
+        friction_bps = taker_round_trip_bps(ob.spread_bps)
+    except (AttributeError, TypeError, ValueError):
+        rejection_codes.append("REJECT_INVALID_SPREAD")
+        friction_bps = taker_round_trip_bps(0.0)
     expected_net_edge_bps = -friction_bps
 
     ratio_t1: Optional[float] = None

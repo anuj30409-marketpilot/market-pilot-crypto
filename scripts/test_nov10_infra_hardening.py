@@ -173,7 +173,7 @@ class TestWatchdogEdgeStructure(unittest.TestCase):
 
     def _t(self, sym, direction, strat, pnl, fees, reason, over=None):
         return {
-            "status": "CLOSED", "desk": "QUANT", "symbol": sym, "direction": direction, "strategy_id": strat,
+            "status": "CLOSED", "execution_mode": "LIVE_PAPER", "desk": "QUANT", "symbol": sym, "direction": direction, "strategy_id": strat,
             "realised_pnl": pnl, "total_fees_usdt": fees, "notional_usdt": 4000.0,
             "entry_fee_usdt": 0.8, "exit_fee_usdt": 0.8, "exit_reason": reason,
             "exit_overshoot_bps": over, "opened_at_ms": 1, "closed_at_ms": 2,

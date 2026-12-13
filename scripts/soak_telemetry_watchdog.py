@@ -6,10 +6,10 @@ the live Oracle VM 2 database (or local mirror):
 1. Verifies two-leg Maker fee reduction (2.0 bps Maker vs 4.0 bps Taker on entry AND take-profit exit).
 2. Audits exit reasons (verifying STAGNATION_EXIT is 0 and observing STI).
 3. Tracks isolated desk metrics for Strong Quant ($10k) and Overmind AI ($10k).
-4. Integrates with the 16 Capital Readiness Gates (core/readiness.py) across Epoch 2.
+4. Integrates with the 16 Capital Readiness Gates (core/readiness.py) across entry cohorts.
 
 Usage:
-    python scripts/soak_telemetry_watchdog.py [--remote] [--epoch 2] [--gates] [--json]
+    python scripts/soak_telemetry_watchdog.py [--remote] [--epoch 5] [--gates] [--json]
 """
 import os
 import sys
@@ -28,12 +28,14 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-# Epoch 2 Start: Tue 2026-10-27 09:56:40 UTC (Commit 6c62475)
-EPOCH_2_START_MS = 1793095000000
-# Epoch 3 Start: Thu 2026-10-29 05:30:00 UTC (Audited v2.5 risk quantization)
-EPOCH_3_START_MS = 1793233000000
-# Epoch 4 Start: Fri 2026-11-06 05:47:10 UTC (Commit bd6f78c deploy; FM-5 N>=100 sample restarts here)
-EPOCH_4_START_MS = 1793944030000
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from core.epochs import (
+    ACTIVE_EPOCH, EPOCH_BOUNDS, EPOCH_2_START_MS, EPOCH_3_START_MS,
+    EPOCH_4_START_MS, EPOCH_5_START_MS, is_market_paper_trade, paper_desk,
+)
+
 # Epoch 1 Deploy: Mon 2026-10-12 13:50:00 UTC
 EPOCH_1_START_MS = 1791813000000
 
@@ -95,7 +97,7 @@ print(json.dumps(trades))
     return trades
 
 
-def load_readiness_remote(ip: str, epoch: str = "EPOCH_2") -> Dict[str, Any]:
+def load_readiness_remote(ip: str, epoch: str = ACTIVE_EPOCH) -> Dict[str, Any]:
     """Fetches the Capital Readiness report from VM 2 via SSH."""
     ssh_key = Path.home() / ".ssh" / "market-pilot-oracle"
     if not ssh_key.exists():
@@ -127,13 +129,16 @@ except Exception as e:
 
 def analyze_soak_telemetry(trades: List[Dict[str, Any]], since_ms: int, readiness_report: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Computes comprehensive institutional telemetry on post-deploy trades with two-leg fee savings."""
-    closed_trades = [t for t in trades if t.get("status") == "CLOSED"]
+    trades = [
+        t for t in trades
+        if is_market_paper_trade(t) and paper_desk(t.get("desk")) in ("QUANT", "SUPERHUMAN")
+    ]
+    closed_trades = [t for t in trades if t.get("status") in ("CLOSED", "LIQUIDATED")]
     open_trades = [t for t in trades if t.get("status") == "OPEN"]
 
     desks = {"QUANT": [], "OVERMIND": []}
     for t in closed_trades:
-        d = (t.get("desk") or "QUANT").upper()
-        if d in ("OVERMIND", "SUPERHUMAN", "OVERMIND_AI"):
+        if paper_desk(t["desk"]) == "SUPERHUMAN":
             desks["OVERMIND"].append(t)
         else:
             desks["QUANT"].append(t)
@@ -316,6 +321,8 @@ def print_report(res: Dict[str, Any]):
     print("MARKET PILOT CRYPTO: LIVE SOAK & READINESS MONITOR REPORT")
     print("=" * 76)
     print(f"Deployment Horizon:   {res['since_utc']} (Epoch ts: {res['since_ms']})")
+    if res.get("until_ms_exclusive") is not None:
+        print(f"Entries before:       {ms_to_utc_str(res['until_ms_exclusive'])}")
     print(f"Total Trades Logged:  {res['total_opened']} (Closed: {res['closed_count']}, Active Open: {res['open_count']})")
     print("-" * 76)
 
@@ -406,7 +413,8 @@ def main():
     parser.add_argument("--remote", action="store_true", help="Query Oracle VM 2 directly via SSH")
     parser.add_argument("--ip", default=DEFAULT_VM2_IP, help="VM 2 IP address")
     parser.add_argument("--db-path", default=None, help="Local path to crypto_research.db")
-    parser.add_argument("--epoch", choices=["1", "2", "3", "4", "all"], default="2", help="Epoch horizon: 2 (Maker Post-Only, default), 3 (Risk Quantized), 4 (Completed-bar filters, since 2026-11-06), 1 (Legacy), or all")
+    parser.add_argument("--epoch", choices=["1", "2", "3", "4", "5", "all"],
+                        default=ACTIVE_EPOCH.split("_")[-1], help="Entry cohort (default 5)")
     parser.add_argument("--since-ms", type=int, default=None, help="Explicit epoch ms override")
     parser.add_argument("--since-hours", type=float, default=None, help="Look back N hours instead of epoch default")
     parser.add_argument("--gates", action="store_true", help="Include live Capital Readiness Gates evaluation")
@@ -414,21 +422,18 @@ def main():
     parser.add_argument("--output", default=None, help="Atomic output destination path (writes .tmp then renames per Amendment 4)")
     args = parser.parse_args()
 
-    # Determine baseline epoch timestamp
+    horizon = "ALL_TIME" if args.epoch == "all" else f"EPOCH_{args.epoch}"
+    start, end = EPOCH_BOUNDS.get(horizon, (None, None))
+    if args.since_ms is not None or args.since_hours is not None:
+        end = None
+        if args.gates:
+            parser.error("--gates requires a named cohort, not a custom lookback")
     if args.since_ms is not None:
         since_ms = args.since_ms
     elif args.since_hours is not None:
         since_ms = int((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=args.since_hours)).timestamp() * 1000)
-    elif args.epoch == "4":
-        since_ms = EPOCH_4_START_MS
-    elif args.epoch == "3":
-        since_ms = EPOCH_3_START_MS
-    elif args.epoch == "2":
-        since_ms = EPOCH_2_START_MS
-    elif args.epoch == "1":
-        since_ms = EPOCH_1_START_MS
-    else:  # all
-        since_ms = 0
+    else:
+        since_ms = start or 0
 
     trades = []
     readiness_report = None
@@ -436,7 +441,7 @@ def main():
     if args.remote:
         trades = load_trades_remote(args.ip, DEFAULT_REMOTE_DB, since_ms)
         if args.gates:
-            readiness_report = load_readiness_remote(args.ip, epoch=f"EPOCH_{args.epoch.upper()}" if args.epoch in ("1", "2", "3", "4") else "ALL_TIME")
+            readiness_report = load_readiness_remote(args.ip, epoch=horizon)
     else:
         db_path = args.db_path
         if not db_path:
@@ -453,17 +458,23 @@ def main():
             print(f"Local database not found. Defaulting to remote Oracle VM 2 query ({args.ip})...", file=sys.stderr)
             trades = load_trades_remote(args.ip, DEFAULT_REMOTE_DB, since_ms)
             if args.gates:
-                readiness_report = load_readiness_remote(args.ip, epoch=f"EPOCH_{args.epoch.upper()}" if args.epoch in ("1", "2", "3", "4") else "ALL_TIME")
+                readiness_report = load_readiness_remote(args.ip, epoch=horizon)
         else:
             trades = load_trades_from_db(db_path, since_ms)
             if args.gates:
                 try:
+                    from config.settings import settings
+                    if Path(db_path).resolve() != Path(settings.DB_FILE).resolve():
+                        parser.error("--gates requires the configured ledger to avoid mixing databases")
                     from core.readiness import capital_readiness_service
-                    readiness_report = capital_readiness_service.get_readiness_report(epoch=f"EPOCH_{args.epoch.upper()}" if args.epoch in ("1", "2", "3", "4") else "ALL_TIME")
+                    readiness_report = capital_readiness_service.get_readiness_report(epoch=horizon)
                 except Exception:
                     readiness_report = None
 
+    if end is not None:
+        trades = [t for t in trades if t["opened_at_ms"] < end]
     res = analyze_soak_telemetry(trades, since_ms, readiness_report=readiness_report)
+    res["until_ms_exclusive"] = end
 
     if args.output:
         out_p = Path(args.output)

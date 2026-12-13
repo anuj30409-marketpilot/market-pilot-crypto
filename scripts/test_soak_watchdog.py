@@ -28,7 +28,7 @@ class TestSoakWatchdog(unittest.TestCase):
         mock_trades = [
             # Trade 1: Won trade with Maker entry (2.0 bps) and Maker TP exit (2.0 bps)
             {
-                "status": "CLOSED",
+                "status": "CLOSED", "execution_mode": "LIVE_PAPER",
                 "desk": "QUANT",
                 "notional_usdt": 10_000.0,
                 "entry_fee_usdt": 2.0,  # 2.0 bps (saved 2.0 bps = $2.00 vs 4.0 bps taker)
@@ -41,7 +41,7 @@ class TestSoakWatchdog(unittest.TestCase):
             },
             # Trade 2: Lost trade with Maker entry (2.0 bps) and Taker SL exit (4.0 bps)
             {
-                "status": "CLOSED",
+                "status": "CLOSED", "execution_mode": "LIVE_PAPER",
                 "desk": "OVERMIND",
                 "notional_usdt": 10_000.0,
                 "entry_fee_usdt": 2.0,  # 2.0 bps (saved 2.0 bps = $2.00)
@@ -72,15 +72,15 @@ class TestSoakWatchdog(unittest.TestCase):
     def test_stagnation_exit_invariant_audit(self):
         """Verifies invariant check flags violation if any STAGNATION_EXIT is detected."""
         clean_trades = [
-            {"status": "CLOSED", "desk": "QUANT", "exit_reason": "TAKE_PROFIT", "realised_pnl": 10.0, "notional_usdt": 1000.0},
-            {"status": "CLOSED", "desk": "QUANT", "exit_reason": "STRUCTURAL_THESIS_INVALIDATION", "realised_pnl": -5.0, "notional_usdt": 1000.0},
+            {"status": "CLOSED", "execution_mode": "LIVE_PAPER", "desk": "QUANT", "exit_reason": "TAKE_PROFIT", "realised_pnl": 10.0, "notional_usdt": 1000.0},
+            {"status": "CLOSED", "execution_mode": "LIVE_PAPER", "desk": "QUANT", "exit_reason": "STRUCTURAL_THESIS_INVALIDATION", "realised_pnl": -5.0, "notional_usdt": 1000.0},
         ]
         res_clean = analyze_soak_telemetry(clean_trades, since_ms=EPOCH_2_START_MS)
         self.assertEqual(res_clean["exit_distribution"]["stagnation_exits"], 0)
         self.assertEqual(res_clean["exit_distribution"]["sti_exits"], 1)
 
         contaminated_trades = clean_trades + [
-            {"status": "CLOSED", "desk": "QUANT", "exit_reason": "STAGNATION_EXIT", "realised_pnl": -15.0, "notional_usdt": 1000.0}
+            {"status": "CLOSED", "execution_mode": "LIVE_PAPER", "desk": "QUANT", "exit_reason": "STAGNATION_EXIT", "realised_pnl": -15.0, "notional_usdt": 1000.0}
         ]
         res_contaminated = analyze_soak_telemetry(contaminated_trades, since_ms=EPOCH_2_START_MS)
         self.assertEqual(res_contaminated["exit_distribution"]["stagnation_exits"], 1)
@@ -99,3 +99,26 @@ class TestSoakWatchdog(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_watchdog_cli_filters_each_entry_cohort(monkeypatch, capsys):
+    import json
+    from scripts import soak_telemetry_watchdog as watchdog
+    from core.epochs import EPOCH_5_START_MS
+
+    def fake_remote(ip, db, since_ms):
+        return [
+            dict(status=status, opened_at_ms=opened, closed_at_ms=opened + 10,
+                 execution_mode=mode, desk="QUANT", realised_pnl=pnl)
+            for opened, status, mode, pnl in [
+                (EPOCH_5_START_MS - 1, "CLOSED", "LIVE_PAPER", 2),
+                (EPOCH_5_START_MS, "LIQUIDATED", "LIVE_PAPER", -9),
+                (EPOCH_5_START_MS, "CLOSED", "TEST", 999),
+            ] if opened >= since_ms
+        ]
+
+    monkeypatch.setattr(watchdog, "load_trades_remote", fake_remote)
+    for extra, pnl in [([], -9), (["--epoch", "4"], 2), (["--epoch", "all"], -7)]:
+        monkeypatch.setattr(sys, "argv", ["watchdog", "--remote", "--json", *extra])
+        watchdog.main()
+        assert json.loads(capsys.readouterr().out)["desk_stats"]["QUANT"]["realised_pnl"] == pnl

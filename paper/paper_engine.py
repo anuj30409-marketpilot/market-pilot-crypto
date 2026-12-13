@@ -4,7 +4,7 @@ Simulates perpetual futures positions with:
 - Orderbook-walk slippage on entry and exit
 - Taker fees (0.04%) on both legs
 - 8-hour funding rate charges at real rates from derivatives engine
-- Gap-risk multiplier on forced SL exits
+- Observed stop gaps and executable book costs measured separately
 - Cross-margin liquidation guard (position wiped if margin < 0)
 
 All positions stored in SQLite crypto_paper_positions table.
@@ -121,13 +121,15 @@ class PaperPosition:
     sti_stress_streak_s: int = 0
 
     # Adverse distance (bps of entry) between the simulated exit fill and the stop/ratchet trigger level.
-    # Distinct from exit_slippage_bps (book-walk only): captures mark-price move between trigger and fill.
+    # Total stop-to-fill distance includes the gap and the book walk.
     exit_overshoot_bps: Optional[float] = None
 
     pending_exit_reason: Optional[str] = None
     exited_qty_base: float = 0.0
     exit_receipt_notional: float = 0.0
     exit_receipt_fees: float = 0.0
+    exit_slippage_usdt: Optional[float] = None
+    exit_gap_usdt: Optional[float] = None
 
     @property
     def remaining_qty_base(self) -> float:
@@ -177,6 +179,8 @@ class PaperPosition:
             "total_fees_usdt": self.total_fees_usdt,
             "exit_price": self.exit_price,
             "exit_slippage_bps": self.exit_slippage_bps,
+            "exit_slippage_usdt": self.exit_slippage_usdt,
+            "exit_gap_usdt": self.exit_gap_usdt,
             "exit_fee_usdt": self.exit_fee_usdt,
             "realised_pnl": self.realised_pnl,
             "exit_reason": self.exit_reason,
@@ -265,6 +269,8 @@ class PaperEngine:
                         total_fees_usdt=float(r.get("total_fees_usdt") or 0.0),
                         exit_price=float(r["exit_price"]) if r.get("exit_price") is not None else None,
                         exit_slippage_bps=float(r["exit_slippage_bps"]) if r.get("exit_slippage_bps") is not None else None,
+                        exit_slippage_usdt=r.get("exit_slippage_usdt"),
+                        exit_gap_usdt=r.get("exit_gap_usdt"),
                         exit_fee_usdt=float(r["exit_fee_usdt"]) if r.get("exit_fee_usdt") is not None else None,
                         realised_pnl=float(r["realised_pnl"]) if r.get("realised_pnl") is not None else None,
                         exit_reason=r.get("exit_reason"),

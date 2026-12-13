@@ -540,15 +540,16 @@ class PaperDispatcher:
             self._record_dispatch_rejection(candidate.candidate_id, reason)
             return {"status": "REJECTED", "reason": reason}
 
-        # Gate: Spot Telemetry Freshness & Leverage Trap Shield Guard (Auditor Approved)
+        # Gate only new paper entries, using the dispatch clock rather than signal time.
         from collectors.derivatives import derivatives_engine
         tracker = derivatives_engine.trackers.get(candidate.symbol.upper())
-        if tracker and tracker.is_spot_telemetry_stale(candidate.timestamp_ms):
-            logger.warning("Paper dispatcher rejected %s: Spot telemetry stale (>120s) on %s", candidate.candidate_id, candidate.symbol)
-            self._record_dispatch_rejection(candidate.candidate_id, "REJECT_SPOT_TELEMETRY_STALE")
-            return {"status": "REJECTED", "reason": "REJECT_SPOT_TELEMETRY_STALE"}
-
         now_ms = now_utc_ms()
+        reason = tracker.entry_feed_rejection(now_ms) if tracker else "REJECT_MISSING_DERIVATIVES"
+        if reason:
+            logger.warning("Paper dispatcher rejected %s on %s: %s", candidate.candidate_id, candidate.symbol, reason)
+            self._record_dispatch_rejection(candidate.candidate_id, reason)
+            return {"status": "REJECTED", "reason": reason}
+
         symbol = candidate.symbol.upper()
         strat_id = candidate.strategy_id
 
@@ -594,6 +595,9 @@ class PaperDispatcher:
             atr_1h_bps=atr_1h_bps,
         )
 
+        # Keep the approved USDT ceiling separate from the target base lots.
+        # Replacing it with lots * mid strips all headroom for paying the ask.
+        paper_notional_ceiling = notional_usdt
         # Auditor Amendment 2 & P0 Fix: Strict Downward Floor Lot Quantization
         # Quantize to discrete contract lots (0.001 BTC / 0.010 ETH) using floor quantization with float epsilon.
         raw_qty = notional_usdt / mid_price if mid_price > 0 else 0.0
@@ -694,6 +698,13 @@ class PaperDispatcher:
             }
 
         try:
+            if broker is None:
+                broker = get_crypto_broker()
+            if not getattr(broker, "is_live_exchange", False):
+                # Reserve the entire ceiling at the portfolio gate. The paper
+                # book walk floors actual executable depth to lots inside it.
+                # Filled stop risk and margin are rechecked before persistence.
+                notional_usdt = paper_notional_ceiling
             # 4b. Check Portfolio-level Risk Limits (Isolated Per-Desk Check - Amendment 2)
             allowed, risk_reason = self.risk_controller.check_portfolio_limits(
                 symbol=symbol,
@@ -739,8 +750,6 @@ class PaperDispatcher:
             }
             order_type = "MAKER" if strat_id in MAKER_STRATEGIES else "TAKER"
 
-            if broker is None:
-                broker = get_crypto_broker()
             client_order_id = broker.generate_client_order_id(desk, strat_id, symbol)
             order_req = OrderRequest(
                 client_order_id=client_order_id,
@@ -851,7 +860,7 @@ class PaperDispatcher:
                 "status": "EXECUTED",
                 "position": exec_result,
                 "candidate_id": candidate.candidate_id,
-                "risk_loss_usd": risk_loss_usd,
+                "risk_loss_usd": exec_result.get("risk_loss_usd", risk_loss_usd),
             }
         finally:
             sqlite_store.release_symbol_reservation(symbol, candidate.candidate_id)

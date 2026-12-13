@@ -318,7 +318,8 @@ class TestMLReliabilityV2(unittest.TestCase):
             tracker.recent_deriv_times = [int(x) for x in d_df["timestamp_ms"]]
             tracker.recent_deriv_basis_bps = [float(x) for x in d_df["basis_bps"]]
             tracker.recent_deriv_funding_rates = [float(x) for x in d_df["funding_rate"]]
-            tracker.last_spot_candle_time_ms = now_ms
+            from scripts._strategy_test_fixtures import seed_fresh_feeds
+            seed_fresh_feeds(tracker, now_ms)
 
             deriv = DerivativesState(
                 symbol="BTCUSDT", mark_price=80000.0, index_price=80000.0, basis_bps=0.0,

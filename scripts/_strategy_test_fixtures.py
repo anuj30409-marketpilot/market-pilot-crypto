@@ -11,6 +11,14 @@ from storage.registry import (
 from storage.sqlite_store import SQLiteStore
 
 
+def seed_fresh_feeds(tracker, now_ms):
+    tracker.mark_received_ms = tracker.mark_event_ms = now_ms
+    tracker.mark_price = tracker.mark_price or 100.0
+    close = now_ms // 60_000 * 60_000 - 1
+    tracker.last_spot_candle_time_ms = tracker.last_candle_time_ms = close - 59_999
+    tracker.final_observations = {k: (close, now_ms) for k in ("SPOT", "FUTURES")}
+
+
 @contextmanager
 def authorized_runtime_fixture(*, spot_at_ms=None):
     with TemporaryDirectory() as td:
@@ -28,8 +36,12 @@ def authorized_runtime_fixture(*, spot_at_ms=None):
             ))
         with ExitStack() as stack:
             stack.enter_context(patch("paper.dispatcher.strategy_registry", registry))
-            if spot_at_ms is not None:
-                from collectors.derivatives import derivatives_engine
-                for tracker in derivatives_engine.trackers.values():
-                    stack.enter_context(patch.object(tracker, "last_spot_candle_time_ms", spot_at_ms))
+            from collectors.derivatives import SymbolDerivativesTracker, derivatives_engine
+            from core.clock import now_utc_ms
+            # Dispatch checks actual receipt time, even for synthetic historic candidates.
+            fresh = {}
+            for symbol in set(derivatives_engine.trackers) | {"SOLUSDT"}:
+                fresh[symbol] = SymbolDerivativesTracker(symbol)
+                seed_fresh_feeds(fresh[symbol], now_utc_ms())
+            stack.enter_context(patch.dict(derivatives_engine.trackers, fresh))
             yield registry

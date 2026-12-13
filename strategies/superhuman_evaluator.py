@@ -16,6 +16,7 @@ from math import isfinite
 from typing import Dict, List, Optional
 from config.settings import settings
 from config.currency import currency_service
+from paper.slippage import taker_round_trip_bps
 from core.clock import now_utc_ms, ms_to_iso
 from core.contracts import DerivativesState, OrderbookSnapshot, CandidateRecord
 from storage.registry import StrategyDefinition, StrategyStatus, strategy_registry
@@ -38,8 +39,11 @@ def evaluate_superhuman_macro_regime(deriv: DerivativesState, ob: OrderbookSnaps
     cand_id = f"CAND-SH1-{deriv.symbol}-{now_ms}"
     rejections = []
 
-    spread_bps = ob.spread_bps
-    friction_bps = 8.0 + spread_bps + 2.0  # Taker 8 bps + spread + 2 bps slip
+    try:
+        friction_bps = taker_round_trip_bps(ob.spread_bps)
+    except (AttributeError, TypeError, ValueError):
+        rejections.append("REJECT_INVALID_SPREAD")
+        friction_bps = taker_round_trip_bps(0.0)
     cvd_z = deriv.cvd_notional_usd_zscore
     regime = deriv.regime
 
@@ -732,6 +736,11 @@ class SuperhumanEvaluator:
             tracker = derivatives_engine.trackers.get(upper)
 
             now_ms = now_utc_ms()
+            reason = tracker.entry_feed_rejection(now_ms)
+            if reason:
+                logger.warning("Skipping OVERMIND cycle on %s: %s", upper, reason)
+                sqlite_store.record_paper_evaluation_cycle(cycle, "OVERMIND", upper, "MISSING_DERIVATIVES")
+                continue
             c1 = evaluate_superhuman_macro_regime(deriv, ob, tracker=tracker)
             # SH2 (CROSS_VENUE): Modernized & Active in Shadow Forward-Walk Discovery Mode (Auditor Amendments 1 & 5)
             # Evaluates basis convergence in the 5.0 to 12.0 bps sweet spot, logging negative proofs to SQLite ledger

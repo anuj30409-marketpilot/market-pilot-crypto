@@ -82,7 +82,7 @@ class TestMakerMigrationAndPruning(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fill_macro.fee_usdt, 1000.0 * (MAKER_FEE_BPS / 10000.0))
 
     async def test_03_take_profit_uses_executable_exit_fee(self):
-        """Test 3: Resting TAKE_PROFIT exits are billed as MAKER (2.0 bps, 0 slippage) (Amendment 2)."""
+        """Test 3: Executable take-profit fills incur taker fees and measured mid-to-bid slippage."""
         pos_id = "test_pos_tp_001"
         pos = PaperPosition(
             position_id=pos_id,
@@ -107,7 +107,9 @@ class TestMakerMigrationAndPruning(unittest.IsolatedAsyncioTestCase):
                                                  orderbooks={"BTCUSDT": fresh_book("BTCUSDT", 81600, 81601)})
         expected_exit_fee = (2000.0 / 80000.0) * 81600 * TAKER_FEE_BPS / 10000.0
         self.assertAlmostEqual(res["exit_fee_usdt"], expected_exit_fee, places=4)
-        self.assertIsNone(res["exit_slippage_bps"])
+        self.assertAlmostEqual(res["exit_slippage_bps"], 0.5 / 81600.5 * 10000)
+        self.assertAlmostEqual(res["exit_slippage_usdt"], 0.025 * 0.5)
+        self.assertIsNone(res["exit_gap_usdt"])
         self.assertEqual(res["exit_price"], 81600.0)
 
     async def test_04_defensive_stops_remain_taker(self):

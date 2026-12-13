@@ -1,62 +1,66 @@
-"""Capital Readiness & Promotion Gate Evaluation Service (INV-CRYPTO-001).
+"""Evaluate isolated paper desks. Only the active entry cohort can qualify for review."""
+from math import isfinite
+from datetime import datetime, timezone
+from typing import Dict, Any, List
+from core.epochs import ACTIVE_EPOCH, EPOCH_BOUNDS, normalize_horizon, is_market_paper_trade, paper_desk
+from storage.sqlite_store import sqlite_store
 
-Evaluates whether either the Strong Quant desk or Superhuman AI desk
-satisfies the 16-Gate Statistical Maturity Framework to unlock real capital trading.
 
-Auditor Amendments Implemented:
-1. Rolling Window Capital Lockout Invariant: Rolling 100-trade window is strictly diagnostic;
-   ready_for_real_capital is strictly False and max_capital_allowed_usd is strictly $0.00.
-2. Chronological Ordering & Walk-Forward Efficiency Bug Fix: Closed trades are sorted
-   chronologically (opened_at_ms ASC) before splitting, ensuring WFE divides recent
-   out-of-sample expectancy by older in-sample expectancy. Query limit expanded to 2000.
-3. Strict Entry Epoch Filter: Epoch 2 filtered strictly on opened_at_ms >= 1793095000000
-   (2026-10-27 09:56:40 UTC, commit 6c62475: Maker Post-Only & Alpha Pruning).
-4. API Backward Compatibility: Preserves top-level quant/superhuman/overall_status keys
-   for frontend-v3 CryptoCapitalReadinessBanner while exposing multi-horizon payloads.
-"""
-from typing import Dict, Any, List, Optional
-from storage.sqlite_store import sqlite_store, EPOCH_2_START_MS, EPOCH_3_START_MS, EPOCH_4_START_MS
+def _numeric(value):
+    return isinstance(value, (float, int)) and isfinite(value)
+
+
+def _extra_execution_cost(row):
+    """Incremental cost of doubling adverse execution, never charge the base fill twice."""
+    entry = row.get("entry_slippage_bps")
+    notional = row.get("notional_usdt")
+    exit_cost = row.get("exit_slippage_usdt")
+    gap = row.get("exit_gap_usdt") if row.get("exit_reason") in ("STOP_LOSS", "RATCHET_PROFIT_LOCK") else 0
+    if not all(_numeric(v) for v in (entry, notional, row.get("exit_slippage_bps"), exit_cost, gap)):
+        return None
+    if not 0 <= entry < 10000 or notional <= 0 or row.get("direction") not in ("LONG", "SHORT"):
+        return None
+    # The entry fill stores absolute bps relative to the mid and the executed quote value.
+    sign = 1 if row["direction"] == "LONG" else -1
+    entry_cost = notional * entry / (10000 + sign * entry)
+    return entry_cost + max(0, exit_cost) + max(0, gap)
 
 
 class CapitalReadinessService:
     """Evaluates readiness flags for Strong Quant and Superhuman AI desks across horizons."""
 
-    def evaluate_desk(self, desk_name: str, epoch: str = "EPOCH_3") -> Dict[str, Any]:
-        norm_epoch = (epoch or "EPOCH_3").strip().upper()
-        if norm_epoch in ("ALL", "ALL_TIME", "ROLLING_100"):
-            store_epoch = None
-        elif norm_epoch in ("EPOCH_4", "EPOCH_3", "EPOCH_2", "EPOCH_1"):
-            store_epoch = norm_epoch
-        else:
-            store_epoch = "EPOCH_3"
-
-        # Amendment 2: Fetch with expanded limit (2000) to eliminate silent position truncation
-        positions = sqlite_store.get_paper_positions(
-            desk=desk_name,
+    @staticmethod
+    def _closed_by_desk(epoch=None):
+        desks = {"QUANT": [], "SUPERHUMAN": []}
+        for p in sqlite_store.get_paper_positions(
             execution_mode="LIVE_PAPER",
             exclude_test=True,
-            limit=2000,
-            epoch=store_epoch,
-        )
+            limit=-1,  # SQLite unlimited. Never truncate a historical cohort at 2,000 entries.
+            epoch=epoch,
+        ):
+            desk = paper_desk(p.get("desk"))
+            if desk in desks and p.get("status") in ("CLOSED", "LIQUIDATED"):
+                desks[desk].append(p)
+        return desks
 
-        closed_trades = [
-            p for p in positions
-            if p.get("status") in ("CLOSED", "LIQUIDATED")
-            and p.get("execution_mode", "LIVE_PAPER") == "LIVE_PAPER"
-            and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
-        ]
-
-        # Amendment 2: Sort strictly in chronological sequence (opened_at_ms ASC)
-        closed_trades.sort(key=lambda p: int(p.get("opened_at_ms") or 0))
-
-        # Handle rolling 100-trade window
-        if norm_epoch == "ROLLING_100" and len(closed_trades) > 100:
-            closed_trades = closed_trades[-100:]
-
-        return self.evaluate_trades(closed_trades, norm_epoch, desk_name)
+    def evaluate_desk(self, desk_name: str, epoch: str = ACTIVE_EPOCH) -> Dict[str, Any]:
+        norm_epoch = normalize_horizon(epoch)
+        desks = self._closed_by_desk(norm_epoch if norm_epoch in EPOCH_BOUNDS else None)
+        return self.evaluate_trades(desks[paper_desk(desk_name)], norm_epoch, desk_name)
 
     def evaluate_trades(self, closed_trades: List[dict], norm_epoch: str, desk_name: str) -> dict:
-        """Evaluates 16 Statistical Capital Readiness Gates against an arbitrary closed trades sample."""
+        """Enforce identical entry boundaries for SQL-backed and supplied trade samples."""
+        norm_epoch = normalize_horizon(norm_epoch)
+        start, end = EPOCH_BOUNDS.get(norm_epoch, (None, None))
+        closed_trades = sorted(
+            (p for p in closed_trades
+             if is_market_paper_trade(p)
+             and (start is None or int(p.get("opened_at_ms") or 0) >= start)
+             and (end is None or int(p.get("opened_at_ms") or 0) < end)),
+            key=lambda p: (int(p.get("opened_at_ms") or 0), p.get("position_id") or ""),
+        )
+        if norm_epoch == "ROLLING_100":
+            closed_trades = closed_trades[-100:]
         total_trades = len(closed_trades)
 
         unmet = []
@@ -130,25 +134,20 @@ class CapitalReadinessService:
             else:
                 unmet.append(f"Walk-Forward Efficiency below 0.65: {wfe:.2f}")
 
-            # Gate 7: Cost Stress Test (2.0x fees)
-            stressed_pnls = [
-                ((p.get("realised_pnl") or 0.0) + (p.get("total_fees_usdt") or 0.0)) - ((p.get("total_fees_usdt") or 0.0) * 2.0)
-                for p in closed_trades
-            ]
-            if (sum(stressed_pnls) / total_trades) > 0:
+            # Gate 7: realised P&L already contains both fee legs and funding.
+            legs = [(p.get("entry_fee_usdt"), p.get("exit_fee_usdt")) for p in closed_trades]
+            if not all(_numeric(v) and v > 0 for pair in legs for v in pair):
+                unmet.append("Fee stress unavailable: missing or invalid fee leg")
+            elif sum(pnls) > sum(a + b for a, b in legs):
                 passed_gates += 1
             else:
                 unmet.append("2.0x Fee Stress Expectancy <= $0.00")
 
-            # Gate 8: Slippage Stress Test (2.0x round-trip entry and exit slippage)
-            slip_stressed = [
-                (p.get("realised_pnl") or 0.0) - (
-                    (p.get("notional_usdt") or 0.0)
-                    * (((p.get("entry_slippage_bps") or 0.0) + (p.get("exit_slippage_bps") or 0.0)) / 10000.0)
-                )
-                for p in closed_trades
-            ]
-            if (sum(slip_stressed) / total_trades) > 0:
+            # Gate 8: missing quotes on historical fills cannot demonstrate resilience.
+            extra = [_extra_execution_cost(p) for p in closed_trades]
+            if None in extra:
+                unmet.append("Slippage stress unavailable: incomplete execution or stop gap evidence")
+            elif sum(pnls) > sum(extra):
                 passed_gates += 1
             else:
                 unmet.append("2.0x Slippage Stress Expectancy <= $0.00")
@@ -187,25 +186,28 @@ class CapitalReadinessService:
                 unmet.append("Bootstrap 95% lower bound: Insufficient sample size (<10 trades)")
 
             # Gate 12: Paper Reality Ratio (PRR >= 0.70)
-            expected_sum = sum(abs(p.get("expected_edge_bps") or 25.0) for p in closed_trades)
-            realized_bps_list = []
-            for p in closed_trades:
-                pnl = p.get("realised_pnl") or 0.0
-                notional = p.get("notional_usdt") or 4000.0
-                realized_bps_list.append((pnl / notional) * 10000.0)
-            realized_sum = sum(realized_bps_list)
-            prr = (realized_sum / expected_sum) if expected_sum > 0 else 0.0
-            if prr >= 0.70:
-                passed_gates += 1
+            if not all(_numeric(p.get(k)) and p[k] > 0 for p in closed_trades
+                       for k in ("expected_edge_bps", "notional_usdt")):
+                unmet.append("Paper Reality Ratio unavailable: invalid edge or notional")
             else:
-                unmet.append(f"Paper Reality Ratio (PRR) below 0.70: {prr:.2f}")
+                expected_sum = sum(p["expected_edge_bps"] for p in closed_trades)
+                realized_sum = sum(net * 10000 / p["notional_usdt"] for net, p in zip(pnls, closed_trades))
+                prr = realized_sum / expected_sum
+                if prr >= 0.70:
+                    passed_gates += 1
+                else:
+                    unmet.append(f"Paper Reality Ratio (PRR) below 0.70: {prr:.2f}")
 
-            # Gate 13: Cross-Venue Parity (Avg entry slippage <= 5.0 bps)
-            avg_slip = sum(abs(p.get("entry_slippage_bps") or 0.0) for p in closed_trades) / total_trades
-            if avg_slip <= 5.0:
-                passed_gates += 1
+            # Gate 13 measures entry slippage only.
+            if not all(_numeric(p.get("entry_slippage_bps")) and p["entry_slippage_bps"] >= 0
+                       for p in closed_trades):
+                unmet.append("Entry slippage unavailable")
             else:
-                unmet.append(f"Avg entry slippage {avg_slip:.2f} bps > 5.0 bps")
+                avg_slip = sum(p["entry_slippage_bps"] for p in closed_trades) / total_trades
+                if avg_slip <= 5.0:
+                    passed_gates += 1
+                else:
+                    unmet.append(f"Avg entry slippage {avg_slip:.2f} bps > 5.0 bps")
 
             # Gate 14: Directional Balance
             long_count = sum(1 for p in closed_trades if p.get("direction") == "LONG")
@@ -257,14 +259,13 @@ class CapitalReadinessService:
         else:
             unmet.append("No closed trades yet recorded in paper ledger for this horizon")
 
-        # ── Amendment 1: Rolling Window Capital Lockout Invariant ────────────────
-        if norm_epoch == "ROLLING_100":
+        if norm_epoch != ACTIVE_EPOCH:
             ready = False
-            max_capital_allowed_usd = 0.0
-            badge_text = f"ROLLING OBSERVATION ({total_trades}/100 trades · {passed_gates}/{total_gates} gates)"
+            label = "ROLLING OBSERVATION" if norm_epoch == "ROLLING_100" else "HISTORICAL OBSERVATION"
+            badge_text = f"{label} ({total_trades} trades · {passed_gates}/{total_gates} gates)"
             badge_color = "blue"
         else:
-            ready = (total_trades >= 120 and passed_gates >= 16)
+            ready = total_trades >= trades_required and passed_gates == total_gates
             badge_text = "READY FOR L1 PILOT ($500)" if ready else f"NOT READY ({total_trades}/120 trades · {passed_gates}/{total_gates} gates)"
             badge_color = "green" if ready else "amber"
 
@@ -278,7 +279,8 @@ class CapitalReadinessService:
             "trades_required": trades_required,
             "gates_passed": passed_gates,
             "gates_total": total_gates,
-            "max_capital_allowed_usd": max_capital_allowed_usd if norm_epoch == "ROLLING_100" else (500.0 if ready else 0.0),
+            "max_capital_allowed_usd": 500.0 if ready else 0.0,
+            "diagnostic_only": norm_epoch != ACTIVE_EPOCH,
             "unmet_conditions": unmet,
             "metrics": {
                 "net_expectancy_usd": round(net_exp, 4),
@@ -291,36 +293,42 @@ class CapitalReadinessService:
 
     @staticmethod
     def _epoch_metadata(norm_epoch: str) -> Dict[str, Any]:
-        """Describes the evaluated epoch (EPOCH_4 restarts the FM-5 N>=100 sample at the Nov 6 deploy)."""
-        if norm_epoch == "EPOCH_4":
-            return {
-                "epoch_id": "EPOCH_4_COMPLETED_BAR_TREND_FILTER",
-                "epoch_start_ms": EPOCH_4_START_MS,
-                "epoch_start_iso": "2026-11-06T05:47:10Z",
-                "trades_required": 120,
-                "description": "Completed-15m-bar trend filters + Track 1-3 hardening (commit bd6f78c); FM-5 N>=100 sample restarts here",
-            }
-        if norm_epoch == "EPOCH_3":
-            return {
-                "epoch_id": "EPOCH_3_RISK_QUANTIZED",
-                "epoch_start_ms": EPOCH_3_START_MS,
-                "epoch_start_iso": "2026-10-29T05:30:00Z",
-                "trades_required": 120,
-                "description": "Floor-quantized sizing, unfloored theoretical risk, binary horizon ratchets, and immutable runner ceiling",
-            }
+        start, end = EPOCH_BOUNDS.get(norm_epoch, (None, None))
+        epoch_id, description = {
+            "EPOCH_1": ("EPOCH_1", "Legacy trades before maker routing"),
+            "EPOCH_2": ("EPOCH_2_MAKER_POST_ONLY", "Maker routing and alpha pruning"),
+            "EPOCH_3": ("EPOCH_3_RISK_QUANTIZED", "Floor-quantized sizing and stationary ratchets"),
+            "EPOCH_4": ("EPOCH_4_COMPLETED_BAR_TREND_FILTER", "Completed 15-minute trend filters"),
+            "EPOCH_5": ("EPOCH_5", "S5 ATR exits, SH4 discovery and SH1/S5 taker breakouts"),
+            "ALL_TIME": ("ALL_TIME", "All paper trading cohorts"),
+            "ROLLING_100": ("ROLLING_100", "Latest 100 closed paper trades by entry time"),
+        }[norm_epoch]
+
+        def iso(ms):
+            return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ms is not None else None
+
         return {
-            "epoch_id": "EPOCH_2_MAKER_POST_ONLY",
-            "epoch_start_ms": EPOCH_2_START_MS,
-            "epoch_start_iso": "2026-10-27T09:56:40Z",
-            "trades_required": 120,
-            "description": "Floor-quantized sizing, unfloored theoretical risk, binary horizon ratchets, and immutable runner ceiling",
+            "epoch_id": epoch_id,
+            "epoch_start_ms": start,
+            "epoch_start_iso": iso(start),
+            "epoch_end_ms_exclusive": end,
+            "epoch_end_iso_exclusive": iso(end),
+            "trades_required": 100 if norm_epoch == "ROLLING_100" else 120,
+            "description": description,
         }
 
-    def get_readiness_report(self, epoch: str = "EPOCH_3") -> Dict[str, Any]:
-        """Returns readiness report enforcing the 4 auditor amendments (Amendment 4)."""
-        norm_epoch = (epoch or "EPOCH_3").strip().upper()
-        quant_eval = self.evaluate_desk("QUANT", epoch=norm_epoch)
-        superhuman_eval = self.evaluate_desk("SUPERHUMAN", epoch=norm_epoch)
+    def get_readiness_report(self, epoch: str = ACTIVE_EPOCH) -> Dict[str, Any]:
+        norm_epoch = normalize_horizon(epoch)
+        # One ledger snapshot keeps overlapping diagnostic views internally consistent.
+        desks = self._closed_by_desk()
+        horizons = {}
+        for name in dict.fromkeys((norm_epoch, ACTIVE_EPOCH, "EPOCH_4", "EPOCH_3", "EPOCH_2", "ROLLING_100", "ALL_TIME")):
+            horizons[name.lower()] = {
+                "quant": self.evaluate_trades(desks["QUANT"], name, "QUANT"),
+                "superhuman": self.evaluate_trades(desks["SUPERHUMAN"], name, "SUPERHUMAN"),
+            }
+        quant_eval = horizons[norm_epoch.lower()]["quant"]
+        superhuman_eval = horizons[norm_epoch.lower()]["superhuman"]
 
         any_ready = quant_eval["ready_for_real_capital"] or superhuman_eval["ready_for_real_capital"]
 
@@ -328,30 +336,14 @@ class CapitalReadinessService:
             "overall_status": "READY_FOR_RESTRICTED_PILOT" if any_ready else "LOCKED",
             "overall_mode": "RESTRICTED_PILOT" if any_ready else "PAPER_SIMULATION_ONLY",
             "promotion_policy": "INV-CRYPTO-001 (Human Managing Partner signoff + 16 Gates required on active Epoch)",
-            "active_epoch": norm_epoch,
+            "active_epoch": norm_epoch,  # Existing dashboard key for the requested view.
+            "current_epoch": ACTIVE_EPOCH,
             "epoch_metadata": self._epoch_metadata(norm_epoch),
             "quant": quant_eval,
             "superhuman": superhuman_eval,
         }
 
-        # Embed alternate horizons for complete UI visibility
-        report["rolling_100"] = {
-            "quant": self.evaluate_desk("QUANT", epoch="ROLLING_100"),
-            "superhuman": self.evaluate_desk("SUPERHUMAN", epoch="ROLLING_100"),
-        }
-        report["epoch_4"] = {
-            "quant": self.evaluate_desk("QUANT", epoch="EPOCH_4"),
-            "superhuman": self.evaluate_desk("SUPERHUMAN", epoch="EPOCH_4"),
-        }
-        report["epoch_2"] = {
-            "quant": self.evaluate_desk("QUANT", epoch="EPOCH_2"),
-            "superhuman": self.evaluate_desk("SUPERHUMAN", epoch="EPOCH_2"),
-        }
-        report["all_time"] = {
-            "quant": self.evaluate_desk("QUANT", epoch="ALL_TIME"),
-            "superhuman": self.evaluate_desk("SUPERHUMAN", epoch="ALL_TIME"),
-        }
-
+        report.update(horizons)
         return report
 
 

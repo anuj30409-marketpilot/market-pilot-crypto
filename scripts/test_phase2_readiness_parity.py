@@ -10,6 +10,7 @@ Verifies:
 7. Gate 16 verifies operational integrity against recovery quarantine and reconciliation engine.
 """
 from core.readiness import CapitalReadinessService
+from core.epochs import EPOCH_5_START_MS
 
 
 def test_empty_ledger_handling():
@@ -29,7 +30,7 @@ def test_gate_parity_with_mock_trades():
 
     # Generate 125 profitable trades to test gate calculations
     mock_trades = []
-    now_ms = 1_700_000_000_000
+    now_ms = EPOCH_5_START_MS
     for i in range(125):
         # 60% win rate, 2.5:1 payoff
         is_win = (i % 5 != 0)  # 80% win rate
@@ -44,7 +45,11 @@ def test_gate_parity_with_mock_trades():
             "stop_loss_price": 79500.0,
             "entry_slippage_bps": 1.0,
             "exit_slippage_bps": 1.0,
-            "total_fees_usdt": 1.60,
+            "entry_fee_usdt": 1.60,
+            "exit_fee_usdt": 1.60,
+            "total_fees_usdt": 3.20,
+            "exit_slippage_usdt": 0.4,
+            "exit_gap_usdt": 0.1 if pnl < 0 else None,
             "realised_pnl": pnl,
             "opened_at_ms": now_ms + (i * 3600_000),
             "closed_at_ms": now_ms + (i * 3600_000) + 7200_000,
@@ -58,12 +63,20 @@ def test_gate_parity_with_mock_trades():
     result = service.evaluate_trades(
         desk_name="QUANT",
         closed_trades=mock_trades,
-        norm_epoch="EPOCH_2",
+        norm_epoch="EPOCH_5",
     )
 
     assert result["trades_count"] == 125
     assert result["gates_passed"] == 16, f"Expected 16/16 gates passed for ideal dataset, got {result['gates_passed']} with unmet: {result['unmet_conditions']}"
     assert result["ready_for_real_capital"] is True
+    for horizon in ("EPOCH_4", "ALL_TIME"):
+        historical = [dict(t, opened_at_ms=t["opened_at_ms"] - 7 * 86400000,
+                           closed_at_ms=t["closed_at_ms"] - 7 * 86400000) for t in mock_trades]
+        observation = service.evaluate_trades(historical, horizon, "QUANT")
+        assert observation["gates_passed"] == 16
+        assert observation["ready_for_real_capital"] is False
+        assert observation["max_capital_allowed_usd"] == 0
+        assert observation["diagnostic_only"]
 
 
 def test_gate_6_wfe_negative_insample_rejection():
@@ -85,7 +98,11 @@ def test_gate_6_wfe_negative_insample_rejection():
             "entry_price": 80000.0,
             "entry_slippage_bps": 1.0,
             "exit_slippage_bps": 1.0,
-            "total_fees_usdt": 1.60,
+            "entry_fee_usdt": 1.60,
+            "exit_fee_usdt": 1.60,
+            "total_fees_usdt": 3.20,
+            "exit_slippage_usdt": 0.4,
+            "exit_gap_usdt": 0.1 if pnl < 0 else None,
             "realised_pnl": pnl,
             "opened_at_ms": now_ms + (i * 3600_000),
             "closed_at_ms": now_ms + (i * 3600_000) + 7200_000,

@@ -59,7 +59,8 @@ async def run_tests():
         # Ensure fresh spot telemetry for BTCUSDT and ETHUSDT so spot staleness gate doesn't mask mutex checks
         for sym in ("BTCUSDT", "ETHUSDT"):
             t = SymbolDerivativesTracker(sym)
-            t.last_spot_candle_time_ms = now_ms
+            from scripts._strategy_test_fixtures import seed_fresh_feeds
+            seed_fresh_feeds(t, now_ms)
             derivatives_engine.trackers[sym] = t
 
         # 1. Setup: QUANT desk opens a LIVE_PAPER position on BTCUSDT LONG

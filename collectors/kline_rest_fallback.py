@@ -156,7 +156,6 @@ class KlineRestFallback:
             received_ms = now_utc_ms()
             if not s_bars:
                 continue
-            tracker = derivatives_engine.trackers.get(symbol)
             for b in s_bars:
                 try:
                     open_time = int(b[0])
@@ -183,9 +182,7 @@ class KlineRestFallback:
                 except Exception as e:
                     logger.warning(f"Bad spot kline row {symbol}: {e}")
                     continue
-                if sqlite_store.upsert_candle(candle, source="BINANCE_REST") and (
-                    not tracker or candle.open_time_ms >= tracker.last_spot_candle_time_ms
-                ):
+                if sqlite_store.upsert_candle(candle, source="BINANCE_REST"):
                     derivatives_engine.handle_spot_candle_update(candle)
 
     async def run(self):

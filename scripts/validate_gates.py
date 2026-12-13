@@ -13,6 +13,7 @@ if str(ROOT_DIR) not in sys.path:
 from typing import Dict, List, Any
 from storage.sqlite_store import sqlite_store
 from core.readiness import capital_readiness_service
+from core.epochs import ACTIVE_EPOCH, EPOCH_BOUNDS, normalize_horizon
 
 
 class StatisticalGateValidator:
@@ -21,16 +22,18 @@ class StatisticalGateValidator:
     def __init__(self, strategy_id: str):
         self.strategy_id = strategy_id
 
-    def run_validation(self, epoch: str = "ALL") -> Dict[str, Any]:
+    def run_validation(self, epoch: str = ACTIVE_EPOCH) -> Dict[str, Any]:
+        epoch = normalize_horizon(epoch)
         positions = sqlite_store.get_paper_positions(
+            epoch=epoch if epoch in EPOCH_BOUNDS else None,
             execution_mode="LIVE_PAPER",
             exclude_test=True,
-            limit=2000,
+            limit=-1,
         )
         strat_positions = [
             p for p in positions 
             if p.get("strategy_id") == self.strategy_id 
-            and p.get("status") == "CLOSED"
+            and p.get("status") in ("CLOSED", "LIQUIDATED")
             and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
         ]
         strat_positions.sort(key=lambda p: int(p.get("opened_at_ms") or 0))

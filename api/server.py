@@ -22,6 +22,7 @@ from collectors.derivatives import derivatives_engine
 from core.contracts import CandidateRecord
 from storage.sqlite_store import sqlite_store
 from core.clock import now_utc_iso, now_utc_ms
+from core.epochs import ACTIVE_EPOCH, normalize_horizon
 from paper.paper_engine import paper_engine
 from config.currency import currency_service
 from storage.registry import StrategyRegistry, StrategyDefinition, StrategyStatus
@@ -313,11 +314,15 @@ async def open_paper_position(req: OpenPositionRequest):
 
 @app.get("/capital-readiness")
 def get_capital_readiness(
-    epoch: str = Query("EPOCH_3", description="EPOCH_4 | EPOCH_3 | EPOCH_2 | ALL_TIME | ROLLING_100")
+    epoch: str = Query(ACTIVE_EPOCH, description="EPOCH_1 through EPOCH_5 | ALL_TIME | ROLLING_100")
 ):
     """Returns real capital readiness flags for Strong Quant and Superhuman AI desks across horizons."""
     from core.readiness import capital_readiness_service
-    return capital_readiness_service.get_readiness_report(epoch=epoch)
+    try:
+        horizon = normalize_horizon(epoch)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return capital_readiness_service.get_readiness_report(epoch=horizon)
 
 
 from paper.trade_copilot import evaluate_crypto_copilot

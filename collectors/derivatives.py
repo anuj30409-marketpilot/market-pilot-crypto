@@ -8,6 +8,7 @@ Calculates:
 - Canonical CryptoDerivativesState record upserted into SQLite every 1m
 """
 import asyncio
+from bisect import bisect_left
 import logging
 from math import isfinite
 from typing import Any, Dict, List, Optional, Tuple
@@ -49,6 +50,10 @@ class SymbolDerivativesTracker:
         self.spot_cvd_notional_usd_1m: float = 0.0
         self.recent_spot_cvds: List[float] = []
         self.last_spot_candle_time_ms: int = 0
+        self.recent_spot_open_times: List[int] = []
+        # Latest validated final (exchange close, local receipt) per independent feed.
+        self.final_observations: Dict[str, Tuple[int, int]] = {}
+        self._spot_final_minutes = set()
         
         # Liquidation and price history for regime classification
         self.liquidation_notional_60s: float = 0.0
@@ -100,65 +105,79 @@ class SymbolDerivativesTracker:
             if len(self.recent_funding_rates) > 200:
                 self.recent_funding_rates.pop(0)
 
+    def entry_feed_rejection(self, now_ms: int) -> Optional[str]:
+        """Entry-only checks. A fresh provisional or late backfill cannot hide a frozen final."""
+        for market, limit in (("FUTURES", 90_000), ("SPOT", 120_000)):
+            close, received = self.final_observations.get(market, (0, 0))
+            if not (0 < close <= received <= now_ms and now_ms - close <= limit):
+                return f"REJECT_{market}_TELEMETRY_STALE"
+        if self.is_spot_telemetry_stale(now_ms):
+            return "REJECT_SPOT_TELEMETRY_STALE"
+        if not (isfinite(self.mark_price) and self.mark_price > 0
+                and self.mark_received_ms > 0 and self.mark_event_ms > 0
+                and 0 <= now_ms - self.mark_received_ms <= 5_000
+                and -1_000 <= now_ms - self.mark_event_ms <= 5_000):
+            return "REJECT_MARK_TELEMETRY_STALE"
+        return None
+
+    def _merge_flow(self, c: Candle1m) -> None:
+        """Insert/replace the minute in time order without replaying prior decisions."""
+        spot = c.market_type == "SPOT"
+        times = self.recent_spot_open_times if spot else self.recent_open_times
+        values = self.recent_spot_cvds if spot else self.recent_cvd_notionals
+        minute = c.open_time_ms
+        # Warmup may already know a final before the live storage writer sees it.
+        if minute in (self._spot_final_minutes if spot else self.recent_final_minutes):
+            return
+        if c.is_closed and (c.close_time_ms == minute + MINUTE_MS - 1
+                            and c.event_time_ms >= c.close_time_ms and c.received_at_ms >= c.close_time_ms
+                            and c.close_time_ms > self.final_observations.get(c.market_type, (0, 0))[0]):
+            self.final_observations[c.market_type] = (c.close_time_ms, c.received_at_ms)
+        idx = bisect_left(times, minute)
+        replace = idx < len(times) and times[idx] == minute
+        if not c.is_closed and times and minute < times[-1]:
+            return
+        # The CVD series is the last 60 entries of the longer futures OHLC history.
+        cvd_idx = idx - (len(times) - len(values))
+        buy = c.taker_buy_base_volume
+        flow = buy - max(0.0, c.volume - buy)
+        # Match historical warmup for finals. A later mark would leak future prices
+        # into recovered minutes. Preserve mark valuation on provisional updates.
+        notional = flow * (c.close if c.is_closed or self.mark_price <= 0 else self.mark_price)
+        if cvd_idx >= 0:
+            values[cvd_idx:cvd_idx + int(replace)] = [notional]
+            del values[:-60]
+        stop = idx + int(replace)
+        times[idx:stop] = [minute]
+        if spot:
+            if c.is_closed:
+                self._spot_final_minutes.add(minute)
+            if len(times) > 60:
+                self._spot_final_minutes.discard(times.pop(0))
+            if minute == times[-1]:
+                self.last_spot_candle_time_ms = minute
+                self.spot_cvd_1m = flow
+                self.spot_cvd_notional_usd_1m = notional
+            return
+
+        del times[:-500]
+        for column, value in ((self.recent_closes, c.close), (self.recent_highs, c.high),
+                              (self.recent_lows, c.low), (self.recent_volumes, c.volume),
+                              (self.recent_taker_buy_volumes, buy)):
+            column[idx:stop] = [value]
+            del column[:-500]
+        if minute == times[-1]:
+            self.last_candle_time_ms = minute
+            self.cvd_1m = flow
+            self.cvd_notional_usd_1m = notional
+            self.taker_buy_ratio_1m = buy / c.volume if c.volume else 0.5
+            if not self.mark_price:
+                self.mark_price = c.close
+            if not self.index_price:
+                self.index_price = c.close
+
     def update_from_candle(self, c: Candle1m):
-        """Updates flow metrics from completed or current 1m bar.
-        
-        Ensures recent_closes/highs/lows/volumes store true 1-minute historical bars
-        rather than sub-second websocket tick snapshots.
-        """
-        total_vol = c.volume
-        taker_buy = c.taker_buy_base_volume
-        taker_sell = max(0.0, total_vol - taker_buy)
-        self.cvd_1m = taker_buy - taker_sell
-        if self.mark_price == 0.0:
-            self.mark_price = c.close
-        if self.index_price == 0.0:
-            self.index_price = c.close
-        mark = self.mark_price
-        self.cvd_notional_usd_1m = self.cvd_1m * mark
-
-        self.taker_buy_ratio_1m = (taker_buy / total_vol) if total_vol > 0 else 0.5
-
-        is_new_candle = (c.open_time_ms > self.last_candle_time_ms)
-        self.last_candle_time_ms = c.open_time_ms
-
-        if is_new_candle or not self.recent_closes:
-            self.recent_cvd_notionals.append(self.cvd_notional_usd_1m)
-            self.recent_closes.append(c.close)
-            self.recent_highs.append(c.high)
-            self.recent_lows.append(c.low)
-            self.recent_volumes.append(c.volume)
-            self.recent_open_times.append(c.open_time_ms)
-            self.recent_taker_buy_volumes.append(taker_buy)
-        else:
-            # Update the in-progress 1m candle bar
-            if self.recent_cvd_notionals:
-                self.recent_cvd_notionals[-1] = self.cvd_notional_usd_1m
-            self.recent_closes[-1] = c.close
-            self.recent_highs[-1] = max(self.recent_highs[-1], c.high)
-            self.recent_lows[-1] = min(self.recent_lows[-1], c.low)
-            self.recent_volumes[-1] = c.volume
-            if self.recent_taker_buy_volumes:
-                self.recent_taker_buy_volumes[-1] = taker_buy
-            else:
-                self.recent_taker_buy_volumes.append(taker_buy)
-            if self.recent_open_times:
-                self.recent_open_times[-1] = c.open_time_ms
-            else:
-                self.recent_open_times.append(c.open_time_ms)
-
-        if len(self.recent_cvd_notionals) > 60:
-            self.recent_cvd_notionals.pop(0)
-        if len(self.recent_closes) > 500:
-            self.recent_closes.pop(0)
-            self.recent_highs.pop(0)
-            self.recent_lows.pop(0)
-            self.recent_volumes.pop(0)
-            if self.recent_open_times:
-                self.recent_open_times.pop(0)
-            if self.recent_taker_buy_volumes:
-                self.recent_taker_buy_volumes.pop(0)
-
+        self._merge_flow(c)
         self._update_1h_bar_from_1m(c)
 
     def record_final_minute(self, open_ms: int, close_ms: int, close: float, high: float,
@@ -239,27 +258,7 @@ class SymbolDerivativesTracker:
         )])
 
     def update_from_spot_candle(self, c: Candle1m):
-        """Updates spot flow metrics from completed or in-progress Spot 1m bar."""
-        total_vol = c.volume
-        taker_buy = c.taker_buy_base_volume
-        taker_sell = max(0.0, total_vol - taker_buy)
-        self.spot_cvd_1m = taker_buy - taker_sell
-        mark = self.mark_price if self.mark_price > 0 else c.close
-        self.spot_cvd_notional_usd_1m = self.spot_cvd_1m * mark
-
-        is_new_candle = (c.open_time_ms > self.last_spot_candle_time_ms)
-        self.last_spot_candle_time_ms = c.open_time_ms
-
-        if is_new_candle or not self.recent_spot_cvds:
-            self.recent_spot_cvds.append(self.spot_cvd_notional_usd_1m)
-        else:
-            if self.recent_spot_cvds:
-                self.recent_spot_cvds[-1] = self.spot_cvd_notional_usd_1m
-            else:
-                self.recent_spot_cvds.append(self.spot_cvd_notional_usd_1m)
-
-        if len(self.recent_spot_cvds) > 60:
-            self.recent_spot_cvds.pop(0)
+        self._merge_flow(c)
 
     def record_liquidation(self, notional_usd: float, timestamp_ms: Optional[int] = None):
         ts = timestamp_ms or now_utc_ms()
@@ -315,7 +314,7 @@ class SymbolDerivativesTracker:
         now = now_ms or now_utc_ms()
         if self.last_spot_candle_time_ms <= 0:
             return True
-        return (now - self.last_spot_candle_time_ms) > 120_000
+        return not 0 <= now - self.last_spot_candle_time_ms <= 120_000
 
     def compute_spot_perp_divergence_z(self, now_ms: Optional[int] = None) -> float:
         """Computes Spot CVD z-score minus Perp CVD z-score.
@@ -508,17 +507,40 @@ class DerivativesEngine:
                     self._record_mark_price_observation(
                         upper, event_ms, mark, index, funding, next_funding, received_ms=received_ms
                     )
-                else:
-                    mark = float(data.get("markPrice", 0.0))
-                    index = float(data.get("indexPrice", 0.0))
-                    funding = float(data.get("lastFundingRate", 0.0))
-                    next_funding = int(data.get("nextFundingTime", 0))
-                    if upper in self.trackers and mark > 0:
-                        self.trackers[upper].update_mark_price(mark, index, funding, next_funding)
                 return data
         except Exception as e:
             logger.warning(f"Failed to fetch premiumIndex for {symbol}: {e}")
         return {}
+
+    @staticmethod
+    def _seed_finals(tracker: SymbolDerivativesTracker, market: str, rows: list,
+                     requested_ms: int, received_ms: int) -> None:
+        """Merge only closed REST history without appending duplicates from concurrent WS."""
+        for row in rows:
+            try:
+                start, end = int(row[0]), int(row[6])
+                if (start <= 0 or start % MINUTE_MS or end != start + MINUTE_MS - 1
+                        or end >= requested_ms or received_ms < requested_ms):
+                    continue
+                op, high, low, close, volume = map(float, row[1:6])
+                buy = float(row[9])
+                if (not all(isfinite(v) for v in (op, high, low, close, volume, buy))
+                        or not 0 < low <= min(op, close) <= max(op, close) <= high
+                        or not 0 <= buy <= volume):
+                    continue
+                candle = Candle1m(
+                    symbol=tracker.symbol, market_type=market, open_time_ms=start,
+                    close_time_ms=end, open=op, high=high, low=low, close=close,
+                    volume=volume, quote_volume=float(row[7]), trades_count=int(row[8]),
+                    taker_buy_base_volume=buy, taker_buy_quote_volume=float(row[10]),
+                    event_time_ms=end, received_at_ms=received_ms, is_closed=True,
+                )
+            except (IndexError, KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if market == "SPOT":
+                tracker.update_from_spot_candle(candle)
+            elif start not in tracker.recent_final_minutes:
+                tracker.update_from_candle(candle)
 
     async def warmup_historical_candles(self, symbol: str):
         """Fetches last 300 1m candles from Binance REST to warm up 15m aggregated EMA, ADX, and pullbacks."""
@@ -532,26 +554,7 @@ class DerivativesEngine:
                 bars = resp.json()
                 tracker = self.trackers.get(symbol.upper())
                 if tracker and bars:
-                    for b in bars:
-                        open_time = int(b[0])
-                        h = float(b[2])
-                        l = float(b[3])
-                        c = float(b[4])
-                        v = float(b[5])
-                        if len(b) > 6 and int(b[6]) < requested_ms:
-                            tracker.record_final_minute(open_time, int(b[6]), c, h, l, v, received_ms)
-                        taker_buy = float(b[9]) if len(b) > 9 else (v * 0.5)
-                        taker_sell = max(0.0, v - taker_buy)
-                        cvd_1m = taker_buy - taker_sell
-                        tracker.recent_closes.append(c)
-                        tracker.recent_highs.append(h)
-                        tracker.recent_lows.append(l)
-                        tracker.recent_volumes.append(v)
-                        tracker.recent_open_times.append(open_time)
-                        tracker.recent_taker_buy_volumes.append(taker_buy)
-                        tracker.recent_cvd_notionals.append(cvd_1m * c)
-                    if len(tracker.recent_cvd_notionals) > 60:
-                        tracker.recent_cvd_notionals = tracker.recent_cvd_notionals[-60:]
+                    self._seed_finals(tracker, "FUTURES", bars, requested_ms, received_ms)
                     # Seed recent closed derivatives snapshots from SQLite (read-only) for ML basis/funding parity
                     try:
                         deriv_rows = sqlite_store.get_latest_derivatives_state(symbol.upper(), limit=320)
@@ -565,10 +568,6 @@ class DerivativesEngine:
                             tracker.recent_deriv_funding_rates = tracker.recent_deriv_funding_rates[-500:]
                     except Exception:
                         pass
-                    tracker.last_candle_time_ms = int(bars[-1][0])
-                    tracker.mark_price = float(bars[-1][4])
-                    if tracker.recent_cvd_notionals:
-                        tracker.cvd_notional_usd_1m = tracker.recent_cvd_notionals[-1]
                     logger.info(f"Warmed up {len(bars)} 1m historical candles (incl. CVD & UTC timestamps) for {symbol}")
 
             # Warm up only authoritative final hours. Never publish a provisional REST hour.
@@ -579,22 +578,14 @@ class DerivativesEngine:
 
             # Spot 1m klines warmup for Spot CVD baseline
             spot_url = f"{settings.BINANCE_SPOT_REST}/api/v3/klines?symbol={symbol}&interval=1m&limit=60"
+            requested_ms = now_utc_ms()
             s_resp = await client.get(spot_url, timeout=8.0)
+            received_ms = now_utc_ms()
             if s_resp.status_code == 200:
                 s_bars = s_resp.json()
                 tracker = self.trackers.get(symbol.upper())
                 if tracker and s_bars:
-                    for sb in s_bars:
-                        s_c = float(sb[4])
-                        s_v = float(sb[5])
-                        s_tb = float(sb[9]) if len(sb) > 9 else (s_v * 0.5)
-                        s_ts = max(0.0, s_v - s_tb)
-                        s_cvd = s_tb - s_ts
-                        tracker.recent_spot_cvds.append(s_cvd * s_c)
-                    if len(tracker.recent_spot_cvds) > 60:
-                        tracker.recent_spot_cvds = tracker.recent_spot_cvds[-60:]
-                    if tracker.recent_spot_cvds:
-                        tracker.spot_cvd_notional_usd_1m = tracker.recent_spot_cvds[-1]
+                    self._seed_finals(tracker, "SPOT", s_bars, requested_ms, received_ms)
                     logger.info(f"Warmed up {len(s_bars)} 1m Spot candles for {symbol} (Spot-Perp CVD baseline)")
         except Exception as e:
             logger.warning(f"Failed to warmup historical candles for {symbol}: {e}")
@@ -631,7 +622,8 @@ class DerivativesEngine:
                     if oi > 0:
                         tracker.update_open_interest(oi, now_utc_ms())
             else:
-                await self.poll_stale_mark_prices()
+                # At a 3s cadence a 3.5s threshold leaves every other poll outside the 5s gate.
+                await self.poll_stale_mark_prices(stale_after_ms=2_500)
 
     async def refresh_authoritative_closed_hours(self, symbol: str) -> int:
         tracker = self.trackers.get(symbol.upper())
@@ -649,10 +641,13 @@ class DerivativesEngine:
         return tracker.add_authoritative_1h(rows, requested_ms=requested_ms) if isinstance(rows, list) else 0
 
     def handle_late_candle_final(self, candle: Candle1m) -> None:
-        """A durably accepted late minute can complete an hourly bin, not rewind indicators."""
+        """Repair rolling history and hourly bins without revisiting earlier decisions."""
         tracker = self.trackers.get(candle.symbol.upper())
         if tracker and candle.is_closed:
-            tracker._update_1h_bar_from_1m(candle)
+            if candle.market_type == "SPOT":
+                tracker.update_from_spot_candle(candle)
+            else:
+                tracker.update_from_candle(candle)
 
     def _record_mark_price_observation(
         self,

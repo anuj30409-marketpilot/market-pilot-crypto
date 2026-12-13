@@ -28,6 +28,16 @@ ADVERSE_SELECTION_HAIRCUT_BPS = 1.0
 GAP_RISK_MULTIPLIER = 1.5
 
 
+def taker_round_trip_bps(spread_bps: float) -> float:
+    """Projected taker fees, two half spreads and SH1's existing 2 bps impact allowance.
+
+    Actual P&L uses executed prices and incurred fees. Stop gaps are separate.
+    """
+    if not isfinite(spread_bps) or spread_bps < 0:
+        raise ValueError("Invalid spread")
+    return 2 * TAKER_FEE_BPS + spread_bps + 2.0
+
+
 @dataclass
 class FillResult:
     avg_price: float          # Weighted average fill price

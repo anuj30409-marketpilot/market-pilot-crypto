@@ -14,10 +14,10 @@ from core.contracts import Candle1m, DerivativesState, CandidateRecord
 from core.state_machine import FeedStatus
 from core.clock import now_utc_ms
 
-EPOCH_2_START_MS = 1793095000000  # 2026-10-27 09:56:40 UTC (Commit 6c62475: Maker Post-Only & Alpha Pruning)
-EPOCH_3_START_MS = 1793233000000  # 2026-10-29 05:30:00 UTC (Audited v2.5: Risk Quantization & Stationary Ratchets)
-EPOCH_4_START_MS = 1793944030000  # 2026-11-06 05:47:10 UTC (Commit bd6f78c deploy: completed-15m-bar trend filters, Track 1-3 hardening; FM-5 sample restart)
-EPOCH_5_START_MS = 1796492000000  # 2026-12-05 17:33:20 UTC (Commit 24858a4 deploy: S5 ATR SL/TP, SH4 shadow, SH1/S5 taker breakouts)
+from core.epochs import (
+    EPOCH_2_START_MS, EPOCH_3_START_MS, EPOCH_4_START_MS, EPOCH_5_START_MS,
+    EPOCH_STARTS, EPOCH_BOUNDS, normalize_horizon,
+)
 
 
 class SQLiteStore:
@@ -908,6 +908,11 @@ class SQLiteStore:
                 position_id TEXT PRIMARY KEY,
                 reason TEXT NOT NULL
             );
+            -- Keep the prior release's two-column intent INSERT valid on rollback.
+            CREATE TABLE IF NOT EXISTS crypto_paper_stop_triggers (
+                position_id TEXT PRIMARY KEY,
+                stop_trigger REAL
+            );
             CREATE TABLE IF NOT EXISTS crypto_paper_exit_receipts (
                 position_id TEXT NOT NULL,
                 event_ms INTEGER NOT NULL,
@@ -918,6 +923,18 @@ class SQLiteStore:
                 fee REAL NOT NULL CHECK(fee >= 0),
                 levels_json TEXT NOT NULL,
                 PRIMARY KEY(position_id, event_ms, update_id)
+            );
+            -- Receipt keys and the original eight-column fill records stay unchanged.
+            -- No benchmark is invented for pre-migration fills.
+            CREATE TABLE IF NOT EXISTS crypto_paper_exit_quotes (
+                position_id TEXT NOT NULL,
+                event_ms INTEGER NOT NULL,
+                update_id INTEGER NOT NULL,
+                mid_price REAL NOT NULL CHECK(mid_price>0),
+                stop_trigger REAL,
+                PRIMARY KEY(position_id, event_ms, update_id),
+                FOREIGN KEY(position_id, event_ms, update_id)
+                    REFERENCES crypto_paper_exit_receipts(position_id, event_ms, update_id)
             );
 
             CREATE TABLE IF NOT EXISTS crypto_shadow_orders (
@@ -949,6 +966,8 @@ class SQLiteStore:
             """)
 
             # Run migrations for paper positions
+            self._add_column_if_missing(conn, "crypto_paper_positions", "exit_slippage_usdt", "REAL")
+            self._add_column_if_missing(conn, "crypto_paper_positions", "exit_gap_usdt", "REAL")
             self._add_column_if_missing(conn, "crypto_paper_positions", "defense_stress_streak_s", "INTEGER DEFAULT 0")
             self._add_column_if_missing(conn, "crypto_paper_positions", "defense_tier1_applied", "INTEGER DEFAULT 0")
             self._add_column_if_missing(conn, "crypto_paper_positions", "execution_mode", "TEXT DEFAULT 'LIVE_PAPER'")
@@ -1273,16 +1292,17 @@ class SQLiteStore:
                 clauses.append("opened_at_ms >= 1791268500000")
             elif version and version.upper() == "V1":
                 clauses.append("opened_at_ms < 1791268500000")
-            if epoch and epoch.upper() == "EPOCH_5":
-                clauses.append(f"opened_at_ms >= {EPOCH_5_START_MS}")
-            elif epoch and epoch.upper() == "EPOCH_4":
-                clauses.append(f"opened_at_ms >= {EPOCH_4_START_MS}")
-            elif epoch and epoch.upper() == "EPOCH_3":
-                clauses.append(f"opened_at_ms >= {EPOCH_3_START_MS}")
-            elif epoch and epoch.upper() == "EPOCH_2":
-                clauses.append(f"opened_at_ms >= {EPOCH_2_START_MS} AND opened_at_ms < {EPOCH_3_START_MS}")
-            elif epoch and epoch.upper() == "EPOCH_1":
-                clauses.append(f"opened_at_ms < {EPOCH_2_START_MS}")
+            if epoch is not None:
+                horizon = normalize_horizon(epoch)
+                if horizon == "ROLLING_100":
+                    raise ValueError("Rolling windows require closed-trade filtering in readiness")
+                start, end = EPOCH_BOUNDS.get(horizon, (None, None))
+                if start is not None:
+                    clauses.append("opened_at_ms >= ?")
+                    params.append(start)
+                if end is not None:
+                    clauses.append("opened_at_ms < ?")
+                    params.append(end)
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             params.append(limit)
             cur = conn.execute(

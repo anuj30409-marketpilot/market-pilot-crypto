@@ -61,7 +61,7 @@ class MockReadinessStore:
 
         # Return newest first as raw sqlite_store does
         res.sort(key=lambda x: int(x.get("opened_at_ms") or 0), reverse=True)
-        return res[:limit]
+        return res if limit < 0 else res[:limit]
 
 
 class TestEpochReadiness(unittest.TestCase):
@@ -228,3 +228,64 @@ class TestEpochReadiness(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_real_sqlite_cohorts_and_api_default(tmp_path, monkeypatch):
+    import inspect
+    import pytest
+    from fastapi import HTTPException
+    from api.server import get_capital_readiness
+    from core.epochs import EPOCH_STARTS, EPOCH_5_START_MS
+
+    ledger = SQLiteStore(tmp_path / "cohorts.db")
+    ledger.init_paper_tables()
+    monkeypatch.setattr("core.readiness.sqlite_store", ledger)
+    factory = TestEpochReadiness()._generate_synthetic_trade
+    expected = {f"EPOCH_{i}": set() for i in range(1, 6)}
+    for idx, start in enumerate(EPOCH_STARTS.values(), 2):
+        for offset in (-1, 0, 1):
+            pid = f"{idx}_{offset}"
+            expected[f"EPOCH_{idx if offset >= 0 else idx - 1}"].add(pid)
+            row = factory(pid, start + offset, "QUANT", 10)
+            ledger.upsert_paper_position(dict(row, funding_paid_usdt=0, stop_loss_price=79000,
+                                              take_profit_price=80500, last_funding_at_ms=start))
+    for horizon, ids in expected.items():
+        assert {r["position_id"] for r in ledger.get_paper_positions(epoch=horizon)} == ids
+        assert capital_readiness_service.evaluate_desk("QUANT", horizon)["trades_count"] == len(ids)
+    default = inspect.signature(get_capital_readiness).parameters["epoch"].default.default
+    assert default == "EPOCH_5"
+    report = get_capital_readiness(default)
+    assert report == capital_readiness_service.get_readiness_report()
+    assert report["active_epoch"] == report["current_epoch"] == "EPOCH_5"
+    assert report["epoch_metadata"]["epoch_start_ms"] == EPOCH_5_START_MS
+    assert report["epoch_metadata"]["epoch_start_iso"] == "2026-12-05T17:33:20Z"
+    assert report["quant"]["trades_count"] == 2
+    assert report["superhuman"]["trades_count"] == 0
+    assert report["all_time"]["quant"]["trades_count"] == 12
+    assert get_capital_readiness("epoch_4")["epoch_metadata"]["epoch_end_ms_exclusive"] == EPOCH_5_START_MS
+    for bad in ("EPOCH_50", "", "  "):
+        with pytest.raises(HTTPException) as exc:
+            get_capital_readiness(bad)
+        assert exc.value.status_code == 422
+        with pytest.raises(ValueError):
+            ledger.get_paper_positions(epoch=bad)
+        with pytest.raises(ValueError):
+            capital_readiness_service.evaluate_desk("QUANT", bad)
+
+
+def test_candidate_prefixes_aliases_and_liquidations(monkeypatch):
+    from core.epochs import EPOCH_5_START_MS
+    store = MockReadinessStore()
+    monkeypatch.setattr("core.readiness.sqlite_store", store)
+    factory = TestEpochReadiness()._generate_synthetic_trade
+    for i, candidate in enumerate(("test-dispatch", "CAND-TEST-001", "SYNTHETIC", " cand-synthetic-x")):
+        row = factory(f"excluded-{i}", EPOCH_5_START_MS, "QUANT", 999)
+        store.positions.append(dict(row, candidate_id=candidate))
+    for i, desk in enumerate(("OVERMIND", "OVERMIND_AI", "SUPERHUMAN", "UNKNOWN")):
+        row = factory(f"market-{i}", EPOCH_5_START_MS, desk, -7)
+        store.positions.append(dict(row, candidate_id="CAND-REAL", status="LIQUIDATED"))
+    report = capital_readiness_service.get_readiness_report()
+    assert report["quant"]["trades_count"] == 0
+    assert report["superhuman"]["trades_count"] == 3
+    assert report["superhuman"]["metrics"]["net_expectancy_usd"] == -7
+    assert capital_readiness_service.evaluate_desk("OVERMIND")["trades_count"] == 3

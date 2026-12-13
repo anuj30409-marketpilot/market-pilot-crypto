@@ -1367,3 +1367,78 @@ ow Forward-Walk Discovery Analytics Engine (Audited & Shipped)
   4. `scripts/test_audit_2026_12_05_fixes.py`, `scripts/test_strategy_runtime_authority.py`, `scripts/test_cross_desk_mutex.py`, `scripts/test_track1_execution_safety.py`: Added 5 regression tests and updated active Overmind test fixtures to `SH1`.
 - **Verification:** `deploy/run_offline_crypto_tests.py`: **302 passed, 0 failed**; `scripts/test_quant_invariants.py`: **7/7 invariants passed (100%)**.
 - **Deployment Status:** LOCAL ONLY, committed & pushed to GitHub `origin/main`, NOT DEPLOYED to VM2 per `INV-OPS-001`. Upon user `"deploy now"`, deploy to VM2 and reset Quant's tripped circuit breaker (`crypto_circuit_breakers` / equity peak baseline) so `S5` resumes trading cleanly.
+
+### 2026-12-13 — V4.0 Instruction 1, performance attribution and entry cohorts
+
+Local reporting changes only. The configured Epoch 5 boundary is 2026-12-05 17:33:20 UTC.
+VM2 revision, actual deployment time, current breakers, and December ledger remain unverified.
+The readiness API defaults to Epoch 5, rejects unknown horizons and treats every other
+horizon as diagnostic. All historical intervals use an exclusive upper bound by entry time.
+The paper simulator, execution policy, capital, risk limits and breaker state are unchanged.
+
+#### Reproducing the audit
+
+Run `python -m scripts.crypto_forensics PATH_TO_SNAPSHOT` on a consistent private SQLite
+snapshot. Optional `--start-ms` and `--end-ms` bound entry and decision time. The report
+uses outcomes available at snapshot time, so it can include closes after the window.
+Only terminal positions enter the P&L tables. Sum only the overall rows for portfolio
+totals. Each additional dimension subdivides the same trades. Review excluded rows,
+missing inputs and per-position exceptions before accepting any aggregate. Each group
+reports the number of trades with complete arithmetic inputs. Actual fills already include
+spread, price impact and gaps. Reconciliation checks the ledger and available receipts,
+without independently verifying exchange funding schedules or reconstructing missing books.
+Candidate counts cover recorded decisions. A missing receipt cannot establish a missed fill.
+Keep all per-position output and raw snapshots outside Git.
+
+#### Historical diagnostic only, September 30 through October 7 IST
+
+The older VM2 snapshot passed SQLite quick_check. It lacks execution_mode and receipt tables.
+Explicit --legacy-unverified was required. Of 202 closed rows, 10 TEST-DISPATCH candidates
+had ordinary exit labels. Excluding them left 192 trades. Net arithmetic matched within
+0.01 USDT per trade using executed prices, both fee legs and recorded funding (zero).
+The legacy total_fees_usdt column equaled entry fees alone in all 192 rows. Reconstructing
+fees changed the attribution, not the recorded net result.
+
+| Desk | Closed | Gross USDT | Fees USDT | Net USDT |
+| --- | ---: | ---: | ---: | ---: |
+| Quant | 103 | -7.71 | 224.58 | -232.28 |
+| Superhuman | 89 | 219.59 | 184.50 | 35.09 |
+| Combined, before rounding | 192 | 211.88 | 409.07 | -197.19 |
+
+Quant S4 contributed -176.13 USDT. SH1 contributed +54.01 USDT. Across desks,
+shorts were -193.18 USDT and longs -4.01 USDT. Low volatility contributed -129.35 USDT.
+These views overlap. They provide no basis for changing current parameters.
+Of 164,693 non-synthetic candidates, 2,093 had final ACCEPT and 162,600 final REJECT.
+Original signal and dispatch columns were absent. Rejection-stage attribution and
+receipt-confirmed fill rates remain unknown. Do not infer zero fills.
+
+Local verification passed all 315 offline tests and 7 quantitative invariants.
+
+### 2026-12-13 — V4.0 Instruction 2, paper execution and feed integrity
+
+The approved scope is local engineering only. No VM2 deployment, threshold relaxation,
+capital transfer or breaker reset. Preserve the existing 13 bps sizing reserve and
+10 bps dispatch hurdle. S5 and SH1 now project two 4 bps taker legs plus the spread
+and SH1's existing 2 bps impact allowance. This allowance is a model assumption.
+Actual paper fills still use executable depth, fees and funding. The dispatcher retains
+the approved quote ceiling when converting a target to lots. It checks the ceiling
+at the portfolio gate, then verifies actual fill risk and margin before persistence.
+
+Each paper exit receipt now has a separate midpoint reference when available. Exit
+slippage and the stop-to-mid gap are signed USDT costs. Only the stopped quantity
+contributes to the gap after a partial take-profit. The first trigger survives a restart.
+Missing references remain unknown. Readiness requires both fee legs and measured
+slippage, including gap evidence on stops. Stress charges one additional adverse cost
+against net results. Older rows without evidence can block readiness until reviewed.
+The additive migration preserved the economic fingerprint of 49 rows in an isolated
+local copy. The prior release's two-column intent insert also passed on that copy.
+
+New entries check independent finalized futures (90 s), spot (120 s) and mark (5 s)
+freshness at dispatch. Exits remain independent. The REST mark fallback checks for
+staleness after 2.5 seconds. Final flow uses that minute's close, provisional flow uses
+the current mark. Late data repairs retained windows without replaying decisions.
+These input and cost changes can affect signal eligibility. Compare post-deployment
+trades separately using the verified release time. No new epoch or counter reset
+has been applied. No performance gain has been established.
+
+Verification passed 338 offline tests and all 7 quantitative invariants.
