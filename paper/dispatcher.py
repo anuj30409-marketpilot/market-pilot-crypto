@@ -1,9 +1,9 @@
 """Institutional Autonomous Paper Dispatcher and Portfolio Risk Controller.
 
 Implements Phase 4 of the Quantitative Alpha OS:
-1. Risk defined as actual dollar loss (0.25% of equity / adverse stop-out move).
+1. Risk defined as actual dollar loss (0.50% of equity / adverse stop-out move).
 2. Strategy-specific lifecycles (S1: 8h, S2: 30m, S3: 60m).
-3. Portfolio-level constraints (200% max gross notional, 100% net directional, 2% daily DD circuit breaker).
+3. Portfolio-level constraints (200% max gross notional, 100% net directional, 2.5% daily DD circuit breaker).
 4. Orderbook-walk execution simulation with complete provenance linking to crypto_candidate_ledger.
 """
 import asyncio
@@ -11,13 +11,15 @@ import logging
 import math
 from typing import Dict, List, Optional, Tuple, Any
 from core.clock import now_utc_ms
+from core.epochs import EPOCH_5_START_MS
+from paper.equity import desk_equity, is_market_position, drawdown_basis
 from core.contracts import CandidateRecord
 from collectors.orderbook import BoundedOrderbook
 from paper.paper_engine import paper_engine, PAPER_CAPITAL_USDT, DEFAULT_LEVERAGE, normalize_desk
 from execution import get_crypto_broker, OrderRequest, BaseCryptoBroker
 from execution.broker_base import OrderStatus
 from storage.sqlite_store import sqlite_store
-from paper.risk_commit import LIMITS
+from paper.risk_commit import LIMITS, correlated_pair, exposure_rejection
 from storage.registry import strategy_registry
 
 logger = logging.getLogger("paper_dispatcher")
@@ -105,74 +107,109 @@ class PortfolioRiskController:
         self.circuit_breaker_until_ms: Dict[str, int] = {"QUANT": 0, "OVERMIND": 0, "ALL": 0}
         self.strategy_cooldowns: Dict[str, int] = {}
         self.startup_reconciliation_completed: bool = True
+        self._persistence_fault = False
         self._hydrate_circuit_breakers()
 
     def _get_store(self):
         if self.store is not None:
             return self.store
-        from storage.sqlite_store import sqlite_store
         return sqlite_store
 
-    def _hydrate_circuit_breakers(self) -> None:
-        """Loads persisted circuit-breaker states from SQLite on boot."""
+    def _sync_breakers(self, now_ms=None):
+        store = self._get_store()
+        records = store.get_circuit_breakers()
+        if now_ms is not None and any(
+            r["is_active"] and 0 < r["until_ms"] <= now_ms for r in records.values()
+        ):
+            store.expire_circuit_breakers(now_ms)
+            records = store.get_circuit_breakers()
+        # Honor durable legacy aliases without allowing an inactive alias to
+        # overwrite an active lock held under the canonical desk name.
+        for key in self.circuit_breaker_active:
+            locks = [r for name, r in records.items()
+                     if normalize_desk(name) == key and r.get("is_active")]
+            record = max(locks, key=lambda r: r["until_ms"] or math.inf, default={})
+            if record.get("is_active") and record["until_ms"] < 0:
+                raise ValueError("Invalid breaker deadline")
+            self.circuit_breaker_active[key] = bool(record.get("is_active"))
+            self.circuit_breaker_reason[key] = record.get("reason", "")
+            self.circuit_breaker_until_ms[key] = record.get("until_ms", 0)
+
+    def _lock_on_fault(self):
+        self._persistence_fault = True
+        self.circuit_breaker_active["ALL"] = True
+        self.circuit_breaker_reason["ALL"] = "DB_PERSISTENCE_FAILED_FAIL_CLOSED"
+        self.circuit_breaker_until_ms["ALL"] = 0
+        logger.exception("Circuit breaker state unverified. All new entries blocked.")
+
+    def _hydrate_circuit_breakers(self):
         try:
-            store = self._get_store()
-            persisted = store.get_circuit_breakers()
-            for desk, data in persisted.items():
-                if data.get("is_active"):
-                    self.circuit_breaker_active[desk] = True
-                    self.circuit_breaker_reason[desk] = data.get("reason", "")
-                    self.circuit_breaker_until_ms[desk] = data.get("until_ms", 0)
-                    logger.warning("Hydrated active circuit breaker from SQLite: desk=%s, reason=%s", desk, data.get("reason"))
-        except Exception as e:
-            logger.critical("FAIL-CLOSED: Failed to hydrate circuit breakers from SQLite: %s. Locking firm.", e)
-            self.circuit_breaker_active["ALL"] = True
-            self.circuit_breaker_reason["ALL"] = f"DB_HYDRATION_FAILED_FAIL_CLOSED: {e}"
+            self._sync_breakers()
+        except Exception:
+            self._lock_on_fault()
 
     def set_circuit_breaker(self, desk: str, is_active: bool, reason: str = "", until_ms: int = 0) -> None:
-        """Sets circuit breaker state in memory and transactionally in SQLite."""
         desk_norm = normalize_desk(desk)
-        self.circuit_breaker_active[desk_norm] = is_active
-        self.circuit_breaker_reason[desk_norm] = reason if is_active else ""
-        self.circuit_breaker_until_ms[desk_norm] = until_ms if is_active else 0
         try:
-            store = self._get_store()
-            store.set_circuit_breaker(desk_norm, is_active, reason, until_ms)
-        except Exception as e:
-            logger.critical("FAIL-CLOSED: Failed to persist circuit breaker to SQLite: %s. Enforcing firm lockout.", e)
-            self.circuit_breaker_active["ALL"] = True
-            self.circuit_breaker_reason["ALL"] = f"DB_PERSISTENCE_FAILED_FAIL_CLOSED: {e}"
+            self._get_store().set_circuit_breaker(desk_norm, is_active, reason, until_ms)
+            if desk_norm == "ALL" and not is_active:
+                self._persistence_fault = False
+            self._sync_breakers()
+        except Exception:
+            self._lock_on_fault()
 
     def is_healthy(self, now_ms: int, desk: str = "ALL") -> Tuple[bool, str]:
-        # Fail-closed transactional verification: query SQLite to ensure persistence hasn't failed
+        if self._persistence_fault:
+            return False, "CIRCUIT_BREAKER_DB_ERROR_FAIL_CLOSED"
         try:
-            store = self._get_store()
-            persisted = store.get_circuit_breakers()
-            for d, data in persisted.items():
-                if data.get("is_active") and (data.get("until_ms", 0) == 0 or now_ms < data.get("until_ms", 0)):
-                    self.circuit_breaker_active[d] = True
-                    self.circuit_breaker_reason[d] = data.get("reason", "")
-                    self.circuit_breaker_until_ms[d] = data.get("until_ms", 0)
-        except Exception as e:
-            logger.critical("FAIL-CLOSED: Database error during circuit breaker health check: %s", e)
-            return False, f"CIRCUIT_BREAKER_DB_ERROR_FAIL_CLOSED: {e}"
-
-        desk_norm = normalize_desk(desk)
-        # 1. Firm-wide breaker check
-        if self.circuit_breaker_active.get("ALL", False):
-            if self.circuit_breaker_until_ms.get("ALL", 0) == 0 or now_ms < self.circuit_breaker_until_ms.get("ALL", 0):
-                return False, f"CIRCUIT_BREAKER_ACTIVE_ALL: {self.circuit_breaker_reason.get('ALL', '')}"
-            else:
-                self.set_circuit_breaker("ALL", False, "")
-
-        # 2. Desk-specific breaker check (INV-CRYPTO-010 complete isolation)
-        if self.circuit_breaker_active.get(desk_norm, False):
-            if self.circuit_breaker_until_ms.get(desk_norm, 0) == 0 or now_ms < self.circuit_breaker_until_ms.get(desk_norm, 0):
-                return False, f"CIRCUIT_BREAKER_ACTIVE_{desk_norm}: {self.circuit_breaker_reason.get(desk_norm, '')}"
-            else:
-                self.set_circuit_breaker(desk_norm, False, "")
-
+            self._sync_breakers(now_ms)
+        except Exception:
+            logger.exception("Unable to verify circuit breaker state")
+            return False, "CIRCUIT_BREAKER_DB_ERROR_FAIL_CLOSED"
+        for key in ("ALL", normalize_desk(desk)):
+            if self.circuit_breaker_active[key]:
+                return False, f"CIRCUIT_BREAKER_ACTIVE_{key}: {self.circuit_breaker_reason[key]}"
         return True, "HEALTHY"
+
+    @staticmethod
+    def _peak_start(desk, now_ms):
+        return EPOCH_5_START_MS if desk == "QUANT" and now_ms >= EPOCH_5_START_MS else None
+
+    def observe_equity(self, desk, now_ms, equity, *, realized_peak=None, fallback_day=None):
+        """Shared entry and marked-equity decision. No effect on the exit path."""
+        desk = normalize_desk(desk)
+        if self._persistence_fault:
+            return False, "CIRCUIT_BREAKER_DB_ERROR_FAIL_CLOSED"
+        try:
+            evidence = self._get_store().get_paper_equity_evidence(
+                desk, now_ms, since_ms=self._peak_start(desk, now_ms), current_equity=equity)
+            day = evidence["verified_24h_delta"]
+            if day is None:
+                day = fallback_day
+            marks = [x for x in (equity, realized_peak, evidence["peak"]) if x is not None]
+            if not all(math.isfinite(x) for x in marks) or (day is not None and not math.isfinite(day)):
+                raise ValueError("Non-finite equity evidence")
+            peak = max(marks)
+        except Exception:
+            logger.exception("Paper equity evidence unavailable for %s", desk)
+            return False, "RISK_REJECT_UNVERIFIED_EQUITY"
+        drawdown = 100 * (peak - equity) / peak if peak > 0 else 100.0
+        if drawdown >= TOTAL_DRAWDOWN_LIMIT_PCT:
+            code, days = "TOTAL_DD", 7
+            reason = (f"Peak-to-trough Drawdown limit hit on {desk} "
+                      f"({drawdown:.2f}%, Peak: ${peak:.2f}, Current: ${equity:.2f})")
+        elif day is not None and day <= -equity * DAILY_DRAWDOWN_LIMIT_PCT / 100:
+            code, days = "DAILY_DD", 1
+            reason = f"24h Drawdown limit hit on {desk} (${day:.2f})"
+        else:
+            return True, "ACCEPT"
+        try:
+            self._get_store().trip_drawdown_breaker(desk, reason, now_ms, days * 86_400_000)
+            self._sync_breakers()
+        except Exception:
+            self._lock_on_fault()
+            return False, "CIRCUIT_BREAKER_DB_ERROR_FAIL_CLOSED"
+        return False, f"RISK_REJECT_CIRCUIT_BREAKER_{code} ({reason})"
 
     def check_portfolio_limits(
         self,
@@ -194,156 +231,44 @@ class PortfolioRiskController:
         if not healthy:
             return False, reason
 
-        # 1. Total concurrent positions check
-        if len(open_positions) >= MAX_CONCURRENT_POSITIONS:
-            return False, f"RISK_REJECT_MAX_CONCURRENT_EXCEEDED ({len(open_positions)}/{MAX_CONCURRENT_POSITIONS})"
-
-        # 2. Cross-Desk Asset Mutex (MAX_POSITIONS_PER_SYMBOL = 1 across ALL desks)
-        merged_open: Dict[str, dict] = {}
+        # Re-read both desks. Newer persisted receipts prevail over stale caller snapshots.
         try:
-            db_open = sqlite_store.get_paper_positions(status="OPEN", desk="ALL", execution_mode="ALL", exclude_test=True)
+            store = self._get_store()
+            merged = {p.get("position_id") or ("caller", i): p for i, p in enumerate(open_positions)}
+            for status in ("OPEN", "EXIT_PENDING"):
+                rows = store.get_paper_positions(
+                    status=status, desk="ALL", execution_mode="ALL", exclude_test=True, limit=-1)
+                for i, p in enumerate(rows):
+                    merged[p.get("position_id") or (status, i)] = p
+            rejection = exposure_rejection(
+                merged.values(), desk_norm, symbol, direction, candidate_notional,
+                candidate_notional / DEFAULT_LEVERAGE, account_equity)
         except Exception:
             logger.exception("Cross-desk paper exposure is unverified")
             return False, "RISK_REJECT_UNVERIFIED_CROSS_DESK_EXPOSURE"
-        for idx, p in enumerate(list(db_open) + list(open_positions)):
-            pid = p.get("position_id") or f"__anon_{idx}_{p.get('symbol')}_{p.get('desk')}_{p.get('direction')}"
-            merged_open[pid] = p
-        all_open = list(merged_open.values())
+        if rejection:
+            return False, rejection
 
-        sym_positions = [p for p in all_open if p.get("symbol") == symbol.upper()]
-        if len(sym_positions) >= MAX_POSITIONS_PER_SYMBOL:
-            holding_desk = sym_positions[0].get("desk", "OTHER")
-            return False, f"RISK_REJECT_SYMBOL_CONCURRENCY_EXCEEDED (Symbol {symbol} already held on {holding_desk} desk: {len(sym_positions)}/{MAX_POSITIONS_PER_SYMBOL})"
-
-        # 2b. Cross-Asset Directional Beta Mutex (BTC/ETH Correlation Protection)
-        # Prevents opening BTC LONG + ETH LONG or BTC SHORT + ETH SHORT simultaneously (rho ~ 0.88).
-        if symbol.upper() in ("BTCUSDT", "ETHUSDT"):
-            other_sym = "ETHUSDT" if symbol.upper() == "BTCUSDT" else "BTCUSDT"
-            correlated_same_dir = [
-                p for p in all_open
-                if p.get("symbol") == other_sym and p.get("direction") == direction
-            ]
-            if correlated_same_dir:
-                return False, f"RISK_REJECT_CORRELATED_BETA_EXPOSURE ({symbol} {direction} blocked: {other_sym} already {direction})"
-
-        # 3. Gross exposure check
-        current_gross = sum(p["notional_usdt"] for p in open_positions)
-        new_gross = current_gross + candidate_notional
-        max_gross_allowed = account_equity * (MAX_GROSS_NOTIONAL_PCT / 100.0)
-        if new_gross > max_gross_allowed:
-            return False, f"RISK_REJECT_GROSS_NOTIONAL_EXCEEDED (${new_gross:.1f} > ${max_gross_allowed:.1f})"
-
-        # 4. Net directional exposure check
-        current_longs = sum(p["notional_usdt"] for p in open_positions if p["direction"] == "LONG")
-        current_shorts = sum(p["notional_usdt"] for p in open_positions if p["direction"] == "SHORT")
-        if direction == "LONG":
-            new_longs = current_longs + candidate_notional
-            new_net = abs(new_longs - current_shorts)
-        else:
-            new_shorts = current_shorts + candidate_notional
-            new_net = abs(current_longs - new_shorts)
-        
-        max_net_allowed = account_equity * (MAX_NET_DIRECTIONAL_PCT / 100.0)
-        if new_net > max_net_allowed:
-            return False, f"RISK_REJECT_NET_DIRECTIONAL_EXCEEDED (${new_net:.1f} > ${max_net_allowed:.1f})"
-
-        # 5. Daily Drawdown Circuit Breaker Check (last 24 hours, sanitized)
-        one_day_ago_ms = now_ms - (24 * 3600 * 1000)
-        recent_closed = [
-            p for p in closed_positions
-            if (p.get("closed_at_ms") or 0) >= one_day_ago_ms
-            and p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
-            and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
-        ]
-        realised_24h = sum(p.get("realised_pnl") or 0.0 for p in recent_closed)
-        unrealised_24h = sum(
-            p.get("unrealised_pnl") or 0.0 for p in open_positions
-            if p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
-        )
-        net_24h_pnl = realised_24h + unrealised_24h
-        from storage.sqlite_store import EPOCH_5_START_MS
-        dd_since_ms = EPOCH_5_START_MS if (desk_norm == "QUANT" and now_ms >= EPOCH_5_START_MS) else None
-        try:
-            marked = sqlite_store.get_paper_equity_evidence(desk_norm, now_ms, since_ms=dd_since_ms)
-        except Exception:
-            logger.warning("Persisted paper equity evidence not available for %s", desk_norm)
-            marked = {"peak": None, "verified_24h_delta": None}
-        if marked["verified_24h_delta"] is not None:
-            # Never relax the existing stop on the basis of a lagging mark snapshot.
-            net_24h_pnl = min(net_24h_pnl, marked["verified_24h_delta"])
-
-
-        max_daily_loss = -(account_equity * (DAILY_DRAWDOWN_LIMIT_PCT / 100.0))
-        if net_24h_pnl < max_daily_loss:
-            reason = f"24h Drawdown limit hit on {desk_norm} (${net_24h_pnl:.2f} < ${max_daily_loss:.2f})"
-            until_ms = now_ms + (24 * 3600 * 1000)
-            self.set_circuit_breaker(desk_norm, True, reason, until_ms)
-            logger.critical("PORTFOLIO CIRCUIT BREAKER TRIGGERED FOR %s: %s", desk_norm, reason)
-            return False, f"RISK_REJECT_CIRCUIT_BREAKER_DAILY_DD ({reason})"
-
-        # 5b. Total Peak-to-Trough Drawdown Circuit Breaker Check (8.0% firm limit - Auditor Mandate)
-        # Calculates true peak-to-trough drawdown from high-water mark across full equity trajectory
-        desk_initial_capital = PAPER_CAPITAL_USDT  # $10,000 USDT per desk
-        valid_closed = [
-            p for p in closed_positions
-            if p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
-            and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
-        ]
-        chronological_closed = sorted(
-            valid_closed,
-            key=lambda x: (int(x.get("closed_at_ms") or 0), str(x.get("position_id") or ""))
-        )
-
-        running_equity = desk_initial_capital
-        high_water_mark = desk_initial_capital
-        if dd_since_ms is not None:
-            # Anchor Epoch 5 high-water mark to actual realized equity at EPOCH_5_START_MS (zero phantom capital)
-            for p in chronological_closed:
-                if int(p.get("closed_at_ms") or 0) < dd_since_ms:
-                    running_equity += (p.get("realised_pnl") or 0.0)
-            high_water_mark = running_equity
-            for p in chronological_closed:
-                if int(p.get("closed_at_ms") or 0) >= dd_since_ms:
-                    running_equity += (p.get("realised_pnl") or 0.0)
-                    if running_equity > high_water_mark:
-                        high_water_mark = running_equity
-        else:
-            for p in chronological_closed:
-                running_equity += (p.get("realised_pnl") or 0.0)
-                if running_equity > high_water_mark:
-                    high_water_mark = running_equity
-
-        open_unrealised = sum(
-            (p.get("unrealised_pnl") or 0.0) - (p.get("entry_fee_usdt") or 0.0) - (p.get("funding_paid_usdt") or 0.0)
-            for p in open_positions
-            if p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
-        )
-        current_equity = running_equity + open_unrealised
-        if current_equity > high_water_mark:
-            high_water_mark = current_equity
-
-        if marked["peak"] is not None:
-            high_water_mark = max(high_water_mark, marked["peak"])
-        peak_drawdown_usd = high_water_mark - current_equity
-        peak_drawdown_pct = (peak_drawdown_usd / high_water_mark * 100.0) if high_water_mark > 0 else 0.0
-
-        if peak_drawdown_pct >= TOTAL_DRAWDOWN_LIMIT_PCT:
-            reason = (
-                f"Peak-to-trough Drawdown limit hit on {desk_norm} "
-                f"({peak_drawdown_pct:.2f}% >= {TOTAL_DRAWDOWN_LIMIT_PCT:.1f}%, Peak: ${high_water_mark:.2f}, Current: ${current_equity:.2f})"
-            )
-            until_ms = now_ms + (7 * 24 * 3600 * 1000)
-            self.set_circuit_breaker(desk_norm, True, reason, until_ms)
-            logger.critical("TOTAL DRAWDOWN CIRCUIT BREAKER TRIGGERED FOR %s: %s", desk_norm, reason)
-            return False, f"RISK_REJECT_CIRCUIT_BREAKER_TOTAL_DD ({reason})"
-
-        # 6. Consecutive Loss Circuit Breaker Check (Sanitized against non-market artifacts)
+        # Reconstruct the realized path from the full history. Keep prior P&L
+        # in capital at the Quant cutover but reset only its peak comparison.
+        since = self._peak_start(desk_norm, now_ms)
         valid_market_closed = [
-            p for p in closed_positions
-            if p.get("closed_at_ms")
-            and p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
-            and p.get("exit_reason") not in ("TEST_CLOSE", "TEST_DISPATCH", "ADMIN_PURGE")
+            p for p in closed_positions if is_market_position(p)
+            and normalize_desk(p.get("desk", desk_norm)) == desk_norm
         ]
+        owned_open = [p for p in open_positions if normalize_desk(p.get("desk", desk_norm)) == desk_norm]
+        try:
+            if any(not p.get("closed_at_ms") for p in valid_market_closed):
+                raise ValueError("Missing close time")
+            current, peak, day = drawdown_basis(
+                PAPER_CAPITAL_USDT, owned_open, valid_market_closed, now_ms, since)
+        except (ArithmeticError, KeyError, ValueError, TypeError):
+            return False, "RISK_REJECT_UNVERIFIED_EQUITY"
+        ok, reason = self.observe_equity(desk_norm, now_ms, current, realized_peak=peak, fallback_day=day)
+        if not ok:
+            return False, reason
+
+        # Existing cooldowns use the same sanitized market history.
         sorted_closed = sorted(
             valid_market_closed,
             key=lambda x: x.get("closed_at_ms", 0),
@@ -365,7 +290,7 @@ class PortfolioRiskController:
 
         # 7. Differentiated Post-Exit Symbol Cooldown Check (Sanitized)
         recent_sym_closed = [
-            p for p in closed_positions
+            p for p in valid_market_closed
             if p.get("symbol") == symbol.upper()
             and p.get("closed_at_ms")
             and p.get("execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
@@ -411,7 +336,7 @@ class PaperDispatcher:
         desk: Optional[str] = None,
         atr_1h_bps: Optional[float] = None,
     ) -> Tuple[float, float, float, int]:
-        """Calculates notional size where total stopped-out dollar loss == 0.25% of equity.
+        """Calculates notional size where total stopped-out dollar loss == 0.50% of equity.
 
         Returns:
             (notional_usdt, sl_pct, tp_pct, max_hold_ms)
@@ -554,11 +479,24 @@ class PaperDispatcher:
         strat_id = candidate.strategy_id
 
         # 1. Fetch current portfolio state (Strict Per-Desk Isolation per AGENTS.md Operating Rule 3)
-        summary = paper_engine.get_summary(desk=desk)
-        account_equity = summary["capital_usdt"] + summary["net_pnl"]
-        # Query open positions scoped to this desk so OVERMIND and QUANT maintain independent $10,000 books
-        desk_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk=desk, execution_mode="ALL", exclude_test=True)
-        closed_positions = sqlite_store.get_paper_positions(status="TERMINATED", desk=desk, execution_mode="ALL", exclude_test=True, limit=2000)
+        # Read one snapshot so a concurrent close cannot appear in both lists.
+        try:
+            if not paper_engine._ledger_hydrated:
+                raise ValueError("Paper ledger not fully hydrated")
+            summary = paper_engine.get_summary(desk=desk)
+            account_equity = summary["capital_usdt"] + summary["net_pnl"]
+            rows = sqlite_store.get_paper_positions(desk=desk, execution_mode="ALL", exclude_test=True, limit=-1)
+            desk_open_positions = [r for r in rows if r["status"] in ("OPEN", "EXIT_PENDING")]
+            closed_positions = [r for r in rows if r["status"] in ("CLOSED", "LIQUIDATED")]
+            ledger_equity = desk_equity(PAPER_CAPITAL_USDT, desk_open_positions, closed_positions)
+            if not all(math.isfinite(x) and x > 0 for x in (ledger_equity, account_equity)):
+                raise ValueError("Invalid desk equity")
+            account_equity = min(account_equity, ledger_equity)
+        except Exception:
+            logger.exception("Cannot verify %s ledger", desk)
+            reason = "RISK_REJECT_UNVERIFIED_EQUITY"
+            self._record_dispatch_rejection(candidate.candidate_id, reason)
+            return {"status": "REJECTED", "reason": reason}
 
         # 2. Get live orderbook
         if symbol not in orderbooks:
@@ -648,38 +586,36 @@ class PaperDispatcher:
                 }
 
 
-        # 4a. Cross-Desk Symbol Mutex (MAX_POSITIONS_PER_SYMBOL = 1 across ALL desks)
-        # Prevents QUANT and OVERMIND from opening conflicting/overlapping positions in the same asset
-        all_firm_open_positions = sqlite_store.get_paper_positions(status="OPEN", desk="ALL", execution_mode="ALL", exclude_test=True)
-        for pos in all_firm_open_positions:
-            pos_desk = normalize_desk(pos.get("desk", "QUANT"))
-            if pos.get("symbol") == symbol:
-                logger.info(
-                    "Paper dispatcher rejected %s: Cross-desk symbol concurrency on %s already held by %s desk",
-                    candidate.candidate_id, symbol, pos_desk
-                )
-                reason = f"REJECT_CROSS_DESK_SYMBOL_MUTEX ({symbol} already held by {pos_desk} desk)"
-                self._record_dispatch_rejection(candidate.candidate_id, reason)
-                return {
-                    "status": "REJECTED",
-                    "reason": reason
-                }
-
-        # 4b. Live Exchange Exposure Check: verify exchange does not already hold this symbol
-        if broker is not None and hasattr(broker, "get_positions"):
-            try:
-                live_positions = await broker.get_positions(execution_mode="ALL") if asyncio.iscoroutinefunction(broker.get_positions) else broker.get_positions(execution_mode="ALL")
-                matching_live = [p for p in live_positions if p.symbol.upper() == symbol.upper() and p.qty_base > 0.0]
-                if matching_live:
-                    logger.warning("Paper dispatcher rejected %s: Live exchange position already exists on %s (qty=%.4f)", candidate.candidate_id, symbol, matching_live[0].qty_base)
-                    reason = f"RISK_REJECT_EXCHANGE_POSITION_ALREADY_EXISTS (Exchange already holds {matching_live[0].qty_base:.4f} contracts of {symbol})"
-                    self._record_dispatch_rejection(candidate.candidate_id, reason)
-                    return {
-                        "status": "REJECTED",
-                        "reason": reason
-                    }
-            except Exception as e:
-                logger.warning("Could not verify live exchange positions during dispatch: %s", e)
+        # Reject existing symbol claims before taking a lease. The portfolio
+        # gate and the commit guard also include outstanding exits.
+        reason = None
+        try:
+            active = sqlite_store.get_paper_positions(
+                status="OPEN", desk="ALL", execution_mode="ALL", exclude_test=True, limit=-1)
+            for pos in active:
+                if is_market_position(pos) and pos["symbol"].upper() == symbol:
+                    reason = f"REJECT_CROSS_DESK_SYMBOL_MUTEX ({symbol} already held by {pos['desk']} desk)"
+                    break
+            if not reason and broker is not None and hasattr(broker, "get_positions"):
+                positions = (await broker.get_positions(execution_mode="ALL")
+                             if asyncio.iscoroutinefunction(broker.get_positions)
+                             else broker.get_positions(execution_mode="ALL"))
+                for pos in positions:
+                    if not math.isfinite(pos.qty_base):
+                        raise ValueError("Invalid broker position size")
+                    if not pos.qty_base:
+                        continue
+                    if pos.symbol.upper() == symbol:
+                        reason = f"RISK_REJECT_EXCHANGE_POSITION_ALREADY_EXISTS ({symbol})"
+                        break
+                    if pos.symbol.upper() == correlated_pair(symbol) and pos.direction.upper() == direction:
+                        reason = f"RISK_REJECT_CORRELATED_BETA_EXPOSURE ({pos.symbol} already {direction})"
+        except Exception:
+            logger.exception("Cannot verify firm exposure during dispatch")
+            reason = "RISK_REJECT_UNVERIFIED_CROSS_DESK_EXPOSURE"
+        if reason:
+            self._record_dispatch_rejection(candidate.candidate_id, reason)
+            return {"status": "REJECTED", "reason": reason}
 
         # 4c. Distributed Symbol Reservation lease across processes and VMs
         acquired, res_msg = sqlite_store.acquire_symbol_reservation(

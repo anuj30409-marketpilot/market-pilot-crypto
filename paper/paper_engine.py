@@ -28,6 +28,10 @@ from paper.slippage import (
 )
 from storage.sqlite_store import sqlite_store
 from paper.exit_ledger import exit_state, settle_exit
+from paper.equity import (
+    desk_equity, drawdown_basis, is_market_position, open_mark_pnl, open_net_pnl,
+    partial_realised_pnl, remaining_margin, remaining_notional,
+)
 from paper.slippage import walk_base_quantity, walk_lotted_entry
 from paper.passive_entry import observe_limit_fill
 from paper.risk_commit import check_paper_entry
@@ -137,8 +141,7 @@ class PaperPosition:
 
     @property
     def partial_realised(self) -> float:
-        sign = 1 if self.direction == "LONG" else -1
-        return sign * (self.exit_receipt_notional - self.exited_qty_base * self.entry_price) - self.exit_receipt_fees
+        return partial_realised_pnl(vars(self))
 
     def update_mark(self, mark: float):
         self.mark_price = mark
@@ -146,11 +149,13 @@ class PaperPosition:
         self.unrealised_pnl = sign * (mark - self.entry_price) * self.remaining_qty_base
 
     def equity(self) -> float:
-        """Current margin equity = initial margin + unrealised PnL - fees paid."""
-        return self.margin_usdt + self.unrealised_pnl - self.total_fees_usdt - self.funding_paid_usdt
+        """Collateral plus net P&L, including any partial exits exactly once."""
+        if self.status in ("CLOSED", "LIQUIDATED"):
+            return self.margin_usdt + (self.realised_pnl or 0.0)
+        return self.margin_usdt + open_net_pnl(vars(self))
 
     def is_liquidated(self) -> bool:
-        return self.equity() < self.notional_usdt * MAINTENANCE_MARGIN_RATIO
+        return self.equity() < remaining_notional(vars(self)) * MAINTENANCE_MARGIN_RATIO
 
     @property
     def qty_base(self) -> float:
@@ -163,10 +168,13 @@ class PaperPosition:
             "symbol": self.symbol,
             "direction": self.direction,
             "qty_base": self.qty_base,
-            "remaining_qty_base": self.remaining_qty_base if self.status == "OPEN" else 0.0,
+            "remaining_qty_base": self.remaining_qty_base if self.status in ("OPEN", "EXIT_PENDING") else 0.0,
+            "remaining_notional_usdt": remaining_notional(vars(self)),
             "pending_exit_reason": self.pending_exit_reason,
             "exited_qty_base": self.exited_qty_base,
-            "partial_realised_pnl": self.partial_realised if self.status == "OPEN" else 0.0,
+            "partial_realised_pnl": self.partial_realised if self.status in ("OPEN", "EXIT_PENDING") else 0.0,
+            "exit_receipt_notional": self.exit_receipt_notional,
+            "exit_receipt_fees": self.exit_receipt_fees,
             "notional_usdt": self.notional_usdt,
             "leverage": self.leverage,
             "entry_price": self.entry_price,
@@ -248,8 +256,9 @@ class PaperEngine:
 
     def hydrate_from_db(self):
         """Hydrates in-memory positions from SQLite database on startup or restart."""
+        self._ledger_hydrated = False
         try:
-            rows = sqlite_store.get_paper_positions(execution_mode="ALL", limit=50000)
+            rows = sqlite_store.get_paper_positions(execution_mode="ALL", limit=-1)
             for r in rows:
                 pid = r.get("position_id")
                 if pid and pid not in self._positions:
@@ -295,12 +304,14 @@ class PaperEngine:
                         exit_overshoot_bps=float(r["exit_overshoot_bps"]) if r.get("exit_overshoot_bps") is not None else None,
                     )
                     self._positions[pos.position_id] = pos
-                    if pos.status == "OPEN":
+                    if pos.status in ("OPEN", "EXIT_PENDING"):
                         with sqlite_store._get_connection() as conn:
                             pos.pending_exit_reason, pos.exited_qty_base, pos.exit_receipt_notional, pos.exit_receipt_fees = exit_state(conn, pid)
                         pos.update_mark(pos.mark_price)
-                        self._open_position_ids.add(pos.position_id)
+                        if pos.status == "OPEN":
+                            self._open_position_ids.add(pos.position_id)
             self._synced_positions_len = len(self._positions)
+            self._ledger_hydrated = True
             logger.info("Hydrated %d positions from SQLite into memory (%d open).", len(self._positions), len(self._open_position_ids))
         except Exception as e:
             logger.warning("Failed to hydrate positions from SQLite: %s", e)
@@ -352,6 +363,8 @@ class PaperEngine:
         existing = sqlite_store.paper_entry_receipt(intent, fingerprint)
         if existing is not None:
             return existing
+        if execution_mode == "LIVE_PAPER" and not self._ledger_hydrated:
+            return {"error": "RISK_REJECT_LEDGER_NOT_HYDRATED"}
         if order_type.upper() == "MAKER":
             ob = (orderbooks or {}).get(symbol)
             if ob is None:
@@ -540,25 +553,21 @@ class PaperEngine:
 
     def _calc_summary(self, positions_list: List[PaperPosition], capital: float, desk_label: str) -> dict:
         # Exclude synthetic test positions from production summary calculations
-        sanitized = [
-            p for p in positions_list
-            if getattr(p, "execution_mode", "LIVE_PAPER") in ("LIVE_PAPER", "LIVE_EXCHANGE")
-            and p.exit_reason not in ("TEST_CLOSE", "TEST_DISPATCH")
-        ]
-        open_pos = [p for p in sanitized if p.status == "OPEN"]
+        sanitized = [p for p in positions_list if is_market_position(vars(p))]
+        open_pos = [p for p in sanitized if p.status in ("OPEN", "EXIT_PENDING")]
         # Include LIQUIDATED trades alongside CLOSED trades so losses are never hidden
         closed_pos = [p for p in sanitized if p.status in ("CLOSED", "LIQUIDATED")]
 
         # Open equity nets already incurred entry fees and accrued funding
-        total_unrealised = sum(p.unrealised_pnl - p.entry_fee_usdt - p.funding_paid_usdt for p in open_pos)
+        total_unrealised = sum(open_mark_pnl(vars(p)) for p in open_pos)
         total_realised = sum(p.realised_pnl or 0.0 for p in closed_pos) + sum(p.partial_realised for p in open_pos)
         # Legacy total_fees_usdt sometimes combined funding with execution fees.
         total_fees = sum(p.entry_fee_usdt + (p.exit_fee_usdt if p.exit_fee_usdt is not None else p.exit_receipt_fees)
                          for p in sanitized)
         total_funding = sum(p.funding_paid_usdt for p in sanitized)
-        margin_used = sum(p.margin_usdt for p in open_pos)
+        margin_used = sum(remaining_margin(vars(p)) for p in open_pos)
         
-        current_equity = capital + total_realised + total_unrealised
+        current_equity = desk_equity(capital, map(vars, open_pos), map(vars, closed_pos))
         margin_free = max(0.0, current_equity - margin_used)
 
         win_positions = [p for p in closed_pos if (p.realised_pnl or 0.0) > 0]
@@ -592,7 +601,7 @@ class PaperEngine:
             "total_fees_paid_usdt": round(total_fees, 4),
             "total_funding_paid_usdt": round(total_funding, 4),
             "funding_coverage": "RECORDED_ONLY_GAPS_POSSIBLE",
-            "net_pnl": round(total_realised + total_unrealised, 4),
+            "net_pnl": round(current_equity - capital, 4),
         }
 
     def get_summary(self, desk: str = "ALL", version: str = "ALL") -> dict:
@@ -607,7 +616,7 @@ class PaperEngine:
             all_positions = raw_positions
 
         quant_positions = [p for p in all_positions if p.desk == "QUANT"]
-        overmind_positions = [p for p in all_positions if p.desk in ("OVERMIND", "SUPERHUMAN")]
+        overmind_positions = [p for p in all_positions if normalize_desk(p.desk) == "OVERMIND"]
 
         quant_summary = self._calc_summary(quant_positions, QUANT_CAPITAL_USDT, "QUANT")
         overmind_summary = self._calc_summary(overmind_positions, OVERMIND_CAPITAL_USDT, "OVERMIND")
@@ -668,12 +677,12 @@ class PaperEngine:
                         self._last_equity_sample_bucket = now // 60_000
 
     def _record_verified_equity_marks(self, now):
-        from math import isfinite
-
-        active = self._get_open_positions_unlocked()
-        if any(p.execution_mode == "LIVE_EXCHANGE" and p.status not in ("CLOSED", "LIQUIDATED")
-               for p in self._positions.values()):
+        from paper.dispatcher import PortfolioRiskController, paper_dispatcher
+        if not self._ledger_hydrated:
             return
+        controller = paper_dispatcher.risk_controller
+        if controller._get_store() is not sqlite_store:
+            controller = PortfolioRiskController(store=sqlite_store)
         for desk in ("QUANT", "OVERMIND"):
             def verified(p):
                 tracker = derivatives_engine.trackers.get(p.symbol)
@@ -685,10 +694,21 @@ class PaperEngine:
                     and event == self._managed_mark_events.get(p.position_id)
                     and isfinite(p.mark_price) and p.mark_price > 0
                 )
-            desk_open = [p for p in active if p.execution_mode == "LIVE_PAPER" and normalize_desk(p.desk) == desk]
+            rows = [p for p in self._positions.values()
+                    if DESK_ALIAS_MAP.get(p.desk.upper()) == desk and is_market_position(vars(p))]
+            if any(p.status == "EXIT_PENDING" or (p.execution_mode == "LIVE_EXCHANGE" and p.status == "OPEN")
+                   for p in rows):
+                continue
+            desk_open = [p for p in rows if p.status == "OPEN"]
             if all(verified(p) for p in desk_open):
-                summary = self.get_summary(desk=desk)
-                sqlite_store.record_verified_paper_equity(desk, now, summary["equity_usdt"])
+                closed = [vars(p) for p in rows if p.status in ("CLOSED", "LIQUIDATED")]
+                if any(not p["closed_at_ms"] or p["realised_pnl"] is None for p in closed):
+                    continue
+                equity, peak, day = drawdown_basis(
+                    PAPER_CAPITAL_USDT, map(vars, desk_open), closed, now, controller._peak_start(desk, now)
+                )
+                sqlite_store.record_verified_paper_equity(desk, now, equity)
+                controller.observe_equity(desk, now, equity, realized_peak=peak, fallback_day=day)
 
     async def run_funding_charger(self):
         """Backfill recent settled public observations, never estimate missing funding."""

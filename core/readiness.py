@@ -2,6 +2,7 @@
 from math import isfinite
 from datetime import datetime, timezone
 from typing import Dict, Any, List
+from core.clock import now_utc_ms
 from core.epochs import ACTIVE_EPOCH, EPOCH_BOUNDS, normalize_horizon, is_market_paper_trade, paper_desk
 from storage.sqlite_store import sqlite_store
 
@@ -97,22 +98,20 @@ class CapitalReadinessService:
             else:
                 unmet.append(f"Profit Factor below 1.35: {pf:.2f}")
 
-            # Drawdown Calculation
-            cum = 0.0
-            peak = 0.0
-            max_dd = 0.0
-            for p in pnls:
-                cum += p
-                if cum > peak:
-                    peak = cum
-                dd = peak - cum
-                if dd > max_dd:
-                    max_dd = dd
-            max_dd_pct = (max_dd / 10000.0) * 100.0
-            if max_dd_pct <= 8.0:
+            # Cohort P&L is realized in exit order. Marked account drawdown
+            # is enforced separately by the persisted desk and firm breakers.
+            from paper.paper_engine import PAPER_CAPITAL_USDT
+            from paper.dispatcher import TOTAL_DRAWDOWN_LIMIT_PCT
+            running = peak = PAPER_CAPITAL_USDT
+            for trade in sorted(closed_trades, key=lambda p: (
+                    p.get("closed_at_ms") or 0, p.get("position_id") or "")):
+                running += trade.get("realised_pnl") or 0.0
+                peak = max(peak, running)
+                max_dd_pct = max(max_dd_pct, 100 * (peak - running) / peak)
+            if max_dd_pct < TOTAL_DRAWDOWN_LIMIT_PCT:
                 passed_gates += 1
             else:
-                unmet.append(f"Max Drawdown exceeded: {max_dd_pct:.2f}% > 8.0%")
+                unmet.append(f"Max Drawdown reached: {max_dd_pct:.2f}% >= {TOTAL_DRAWDOWN_LIMIT_PCT:.2f}%")
 
             # Regime Coverage
             regimes = set(p.get("regime", "RANGE") for p in closed_trades)
@@ -251,7 +250,23 @@ class CapitalReadinessService:
             from reconciliation.engine import reconciliation_engine
             has_quarantined_orders = order_recovery_engine.quarantined_count > 0
             has_critical_discrepancies = reconciliation_engine.critical_discrepancies > 0
-            if not has_quarantined_orders and not has_critical_discrepancies:
+            risk_blocked = False
+            if norm_epoch == ACTIVE_EPOCH:
+                desk = paper_desk(desk_name)
+                now = now_utc_ms()
+                try:
+                    # Read only. A readiness query must never release a breaker.
+                    records = sqlite_store.get_circuit_breakers()
+                    risk_blocked = any(
+                        record["is_active"] and (record["until_ms"] <= 0 or record["until_ms"] > now)
+                        for key, record in records.items()
+                        if key == "ALL" or paper_desk(key) == desk or desk not in ("QUANT", "SUPERHUMAN")
+                    )
+                except Exception:
+                    risk_blocked = True
+            if risk_blocked:
+                unmet.append("Active or unverifiable circuit breaker")
+            elif not has_quarantined_orders and not has_critical_discrepancies:
                 passed_gates += 1
             else:
                 unmet.append(f"Operational integrity warning: {order_recovery_engine.quarantined_count} quarantined orders, {reconciliation_engine.critical_discrepancies} critical discrepancies")
@@ -287,6 +302,7 @@ class CapitalReadinessService:
                 "profit_factor": round(pf, 2),
                 "win_rate_pct": round(win_rate * 100.0, 1),
                 "max_drawdown_pct": round(max_dd_pct, 2),
+                "drawdown_basis": "closed_cohort_exit_order",
                 "total_trades": total_trades,
             },
         }

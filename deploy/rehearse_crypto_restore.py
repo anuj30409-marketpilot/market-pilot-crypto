@@ -26,7 +26,14 @@ target = (Path.cwd() / 'data' / 'crypto_research.db').resolve()
 assert Path(settings.DB_FILE).resolve() == target
 assert Path(sqlite_store.db_path).resolve() == target
 expected_pos = int(sys.argv[1])
-assert len(paper_engine._positions) == expected_pos, 'Position hydration did not match backup'
+# Engine hydration deliberately omits test closures. The economic fingerprint
+# still covers every row, including omitted tests, before and after each startup.
+with sqlite_store._get_connection() as conn:
+    stored = conn.execute("SELECT position_id,exit_reason FROM crypto_paper_positions").fetchall()
+assert len(stored) == expected_pos, 'Stored position count did not match backup'
+expected_ids = {pid for pid, reason in stored if reason not in ('TEST_CLOSE', 'TEST_DISPATCH')}
+assert set(paper_engine._positions) == expected_ids, 'Position hydration did not match eligible ledger IDs'
+assert getattr(paper_engine, '_ledger_hydrated', True), 'Incomplete paper ledger hydration'
 """
 
 
@@ -54,6 +61,8 @@ def paper_economic_fingerprint(path, *, standalone=True):
         # absent are equivalent; loss or alteration of any booked receipt is not.
         ledgers = {
             "crypto_paper_equity_high_water": ("desk, high_water_usdt, observed_at_ms", "desk"),
+            "crypto_paper_epoch_high_water": ("desk, epoch_start_ms, high_water_usdt, observed_at_ms",
+                                               "desk, epoch_start_ms"),
             "crypto_paper_equity_marks": ("desk, observed_bucket_ms, equity_usdt", "desk, observed_bucket_ms"),
             "crypto_paper_entry_receipts": ("intent_id, fingerprint, position_id, receipt_json", "intent_id"),
             "crypto_paper_exit_intents": ("position_id, reason", "position_id"),
@@ -102,4 +111,5 @@ def exercise_restore(extract, prior_archive, candidate_archive, backup, python_b
         return {"verified_startups": ["candidate", "prior_on_migrated_copy"],
                 "position_rows": before[0], "position_economic_sha256": before[1],
                 "verified_evidence": ["position_economics", "entry_receipts", "exit_intents",
-                                      "partial_exit_receipts", "funding_receipts", "verified_equity_marks"]}
+                                      "partial_exit_receipts", "funding_receipts", "verified_equity_marks",
+                                      "epoch_equity_peaks"]}

@@ -885,6 +885,13 @@ class SQLiteStore:
                 high_water_usdt REAL NOT NULL,
                 observed_at_ms INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS crypto_paper_epoch_high_water (
+                desk TEXT NOT NULL,
+                epoch_start_ms INTEGER NOT NULL,
+                high_water_usdt REAL NOT NULL,
+                observed_at_ms INTEGER NOT NULL,
+                PRIMARY KEY(desk, epoch_start_ms)
+            );
 
             CREATE TABLE IF NOT EXISTS crypto_paper_entry_receipts (
                 intent_id TEXT PRIMARY KEY,
@@ -1263,6 +1270,7 @@ class SQLiteStore:
         limit: int = 100,
         epoch: Optional[str] = None,
     ) -> List[dict]:
+        """Pass limit=-1 for complete ledger accounting, independent of UI pagination."""
         with self._get_connection() as conn:
             clauses = []
             params: list = []
@@ -1284,7 +1292,7 @@ class SQLiteStore:
             if desk and desk.upper() != "ALL":
                 d_up = desk.upper()
                 if d_up in ("OVERMIND", "OVERMIND_AI", "SUPERHUMAN"):
-                    clauses.append("desk IN ('OVERMIND', 'SUPERHUMAN')")
+                    clauses.append("desk IN ('OVERMIND', 'SUPERHUMAN', 'OVERMIND_AI')")
                 else:
                     clauses.append("desk = ?")
                     params.append(d_up)
@@ -1307,7 +1315,16 @@ class SQLiteStore:
             params.append(limit)
             cur = conn.execute(
                 f"""SELECT p.*,
-                    CASE WHEN p.status='OPEN' THEN max(0.0,
+                    CASE WHEN p.status IN ('OPEN','EXIT_PENDING') THEN COALESCE((SELECT SUM(r.qty)
+                        FROM crypto_paper_exit_receipts r WHERE r.position_id=p.position_id),0)
+                        ELSE 0.0 END AS exited_qty_base,
+                    CASE WHEN p.status IN ('OPEN','EXIT_PENDING') THEN COALESCE((SELECT SUM(r.notional)
+                        FROM crypto_paper_exit_receipts r WHERE r.position_id=p.position_id),0)
+                        ELSE 0.0 END AS exit_receipt_notional,
+                    CASE WHEN p.status IN ('OPEN','EXIT_PENDING') THEN COALESCE((SELECT SUM(r.fee)
+                        FROM crypto_paper_exit_receipts r WHERE r.position_id=p.position_id),0)
+                        ELSE 0.0 END AS exit_receipt_fees,
+                    CASE WHEN p.status IN ('OPEN','EXIT_PENDING') THEN max(0.0,
                         COALESCE(NULLIF(p.qty_base,0), p.notional_usdt / NULLIF(p.entry_price,0), 0)
                         - COALESCE((SELECT SUM(r.qty) FROM crypto_paper_exit_receipts r WHERE r.position_id=p.position_id),0))
                     ELSE 0.0 END AS remaining_qty_base
@@ -1317,14 +1334,49 @@ class SQLiteStore:
             )
             return [dict(r) for r in cur.fetchall()]
 
+    @staticmethod
+    def _record_epoch_peak(conn, desk, observed_ms, equity_usdt):
+        start = max((s for s in EPOCH_STARTS.values() if s <= observed_ms), default=0)
+        conn.execute("""
+            INSERT INTO crypto_paper_epoch_high_water VALUES (?,?,?,?)
+            ON CONFLICT(desk,epoch_start_ms) DO UPDATE SET
+                high_water_usdt=excluded.high_water_usdt, observed_at_ms=excluded.observed_at_ms
+            WHERE excluded.high_water_usdt > crypto_paper_epoch_high_water.high_water_usdt
+        """, (desk, start, equity_usdt, observed_ms))
+
     def record_verified_paper_equity(self, desk, observed_ms, equity_usdt):
+        desk = "OVERMIND" if desk in ("OVERMIND_AI", "SUPERHUMAN") else desk
         if (desk not in ("QUANT", "OVERMIND") or type(observed_ms) is not int
                 or observed_ms <= 0 or not isfinite(equity_usdt)):
             raise ValueError("Verified paper equity requires a finite value and exact desk and clock")
         bucket = observed_ms // 60000 * 60000
+        cutoff = bucket - 8 * 86400000
         with self._get_connection() as conn:
             conn.execute("INSERT OR IGNORE INTO crypto_paper_equity_marks VALUES (?,?,?)",
                          (desk, bucket, equity_usdt))
+            # Preserve exact intraminute peaks, even below a prior epoch's lifetime record.
+            self._record_epoch_peak(conn, desk, observed_ms, equity_usdt)
+            # Protect legacy evidence before either lifetime replacement or mark pruning.
+            prior = conn.execute("""
+                SELECT observed_at_ms,high_water_usdt FROM crypto_paper_equity_high_water
+                WHERE desk=? AND high_water_usdt < ?
+            """, (desk, equity_usdt)).fetchone()
+            if prior:
+                self._record_epoch_peak(conn, desk, *prior)
+            expiring = conn.execute("""
+                SELECT observed_bucket_ms,equity_usdt FROM crypto_paper_equity_marks
+                WHERE desk=? AND observed_bucket_ms<?
+            """, (desk, cutoff))
+            legacy_peaks = {}
+            for stamp, value in expiring:
+                # A legacy minute spanning a release has no exact epoch attribution.
+                if any(stamp < s < stamp + 60000 for s in EPOCH_STARTS.values()):
+                    continue
+                start = max((s for s in EPOCH_STARTS.values() if s <= stamp), default=0)
+                if start not in legacy_peaks or value > legacy_peaks[start][1]:
+                    legacy_peaks[start] = (stamp, value)
+            for stamp, value in legacy_peaks.values():
+                self._record_epoch_peak(conn, desk, stamp, value)
             conn.execute("""
                 INSERT INTO crypto_paper_equity_high_water VALUES (?,?,?)
                 ON CONFLICT(desk) DO UPDATE SET
@@ -1333,10 +1385,13 @@ class SQLiteStore:
             """, (desk, equity_usdt, observed_ms))
             # Bound our new telemetry only. All trades and receipts remain untouched.
             conn.execute("DELETE FROM crypto_paper_equity_marks WHERE desk=? AND observed_bucket_ms<?",
-                         (desk, bucket - 8 * 86400000))
+                         (desk, cutoff))
             conn.commit()
 
-    def get_paper_equity_evidence(self, desk, now_ms, since_ms: Optional[int] = None):
+    def get_paper_equity_evidence(self, desk, now_ms, since_ms: Optional[int] = None, current_equity=None):
+        desk = "OVERMIND" if desk in ("OVERMIND_AI", "SUPERHUMAN") else desk
+        if current_equity is not None and not isfinite(current_equity):
+            raise ValueError("Current paper equity must be finite")
         day_anchor = now_ms - 86400000
         with self._get_connection() as conn:
             if since_ms is None:
@@ -1354,7 +1409,11 @@ class SQLiteStore:
                     SELECT MAX(equity_usdt) FROM crypto_paper_equity_marks
                     WHERE desk=? AND observed_bucket_ms>=? AND observed_bucket_ms<=?
                 """, (desk, since_ms, now_ms)).fetchone()
-                vals = [v for v in (hw_row[0] if hw_row else None, mark_row[0] if mark_row else None) if v is not None]
+                epoch_row = conn.execute("""
+                    SELECT MAX(high_water_usdt) FROM crypto_paper_epoch_high_water
+                    WHERE desk=? AND observed_at_ms BETWEEN ? AND ?
+                """, (desk, since_ms, now_ms)).fetchone()
+                vals = [r[0] for r in (hw_row, mark_row, epoch_row) if r and r[0] is not None]
                 peak_val = max(vals) if vals else None
             anchor = conn.execute("""
                 SELECT equity_usdt FROM crypto_paper_equity_marks
@@ -1366,8 +1425,9 @@ class SQLiteStore:
                 WHERE desk=? AND observed_bucket_ms BETWEEN ? AND ?
                 ORDER BY observed_bucket_ms DESC LIMIT 1
             """, (desk, now_ms - 120000, now_ms)).fetchone()
+        current = current_equity if current_equity is not None else latest[0] if latest else None
         return {"peak": peak_val,
-                "verified_24h_delta": latest[0] - anchor[0] if latest and anchor else None}
+                "verified_24h_delta": current - anchor[0] if current is not None and anchor else None}
 
     def paper_funding_symbols(self, cutoff_ms):
         with self._get_connection() as conn:
@@ -1453,6 +1513,33 @@ class SQLiteStore:
                     (limit,)
                 )
             return [dict(r) for r in cur.fetchall()]
+
+    def trip_drawdown_breaker(self, desk, reason, now_ms, duration_ms):
+        """Never shorten an operator lock or slide a running timeout on each mark."""
+        with self._get_connection() as conn:
+            conn.execute("""
+                INSERT INTO crypto_risk_circuit_breakers
+                    (desk,is_active,reason,until_ms,tripped_at_ms,updated_at_ms)
+                VALUES (?,1,?,?,?,?)
+                ON CONFLICT(desk) DO UPDATE SET
+                    is_active=1, reason=excluded.reason, until_ms=excluded.until_ms,
+                    tripped_at_ms=excluded.tripped_at_ms, updated_at_ms=excluded.updated_at_ms
+                WHERE is_active=0 OR (until_ms>0 AND (
+                    until_ms<=excluded.tripped_at_ms OR
+                    (reason LIKE '24h Drawdown%' AND excluded.reason LIKE 'Peak-to-trough%'
+                     AND until_ms<excluded.until_ms)))
+            """, (desk, reason, now_ms + duration_ms, now_ms, now_ms))
+            conn.commit()
+
+    def expire_circuit_breakers(self, now_ms):
+        """A stale reader must not clear another process's newer lock."""
+        with self._get_connection() as conn:
+            conn.execute("""
+                UPDATE crypto_risk_circuit_breakers
+                   SET is_active=0, reason='', until_ms=0, updated_at_ms=?
+                 WHERE is_active=1 AND until_ms>0 AND until_ms<=?
+            """, (now_ms, now_ms))
+            conn.commit()
 
     def set_circuit_breaker(self, desk: str, is_active: bool, reason: str = "", until_ms: int = 0) -> None:
         """Persists circuit breaker state transactionally in SQLite."""

@@ -1442,3 +1442,52 @@ trades separately using the verified release time. No new epoch or counter reset
 has been applied. No performance gain has been established.
 
 Verification passed 338 offline tests and all 7 quantitative invariants.
+
+### 2026-12-13 — V4.0 Instruction 3, portfolio risk and accounting
+
+Base a168c58. Paper-only, with 10,000 USDT per desk and unchanged 0.50% entry
+risk and 13 bps sizing reserve. This local change does not reset breakers or peaks.
+
+- Position equity, summaries, drawdown and admission share receipt-based accounting.
+  Partial exits realize only the filled quantity. Residual exposure stays marked and
+  the original margin stays reserved through settlement. The lower of ledger and
+  in-memory equity limits sizing. Closed P&L already includes fees and funding.
+- Keep the existing Quant Epoch 5 peak boundary and prior realized loss carry.
+  Superhuman retains its lifetime peak. Persist observed per-epoch peaks before
+  rolling off eight-day marks. Previously deleted observations cannot be recovered.
+- Evaluate drawdown on verified minute samples and before entry. Compare current
+  equity with a verified 24-hour anchor when available. Otherwise use recent realized
+  P&L plus open net P&L, an approximation for positions spanning the window.
+  Reaching 2.5% now trips the daily lock at equality. At 8% peak drawdown, the
+  seven-day lock takes precedence. Repeated samples do not extend an active timeout.
+  The close-order readiness statistic measures a cohort separately from account
+  drawdown. Active or unverified breakers prevent readiness.
+- Check per-desk exposure and firmwide symbol and same-direction BTC/ETH limits
+  before dispatch and under the entry write lock. Pending exits retain claims.
+  Failed startup hydration blocks new paper fills. No exit gate was added.
+
+Use a consistent VM2 backup for release verification before any authorized deployment.
+The local regression snapshot is historical and cannot establish current performance.
+
+Local checks passed 366 offline tests and all seven quantitative risk invariants.
+
+Restore rehearsal correction. The standalone local snapshot contains 49 rows, including
+38 TEST_CLOSE rows excluded by the engine's existing startup filter. Verify total row
+count and the full financial fingerprint independently of exact eligible position IDs.
+Both startup directions loaded the 11 eligible positions and preserved all 49 records.
+
+## 2026-12-13 · Approved Stage 4 · Exploratory strategy research
+
+See CRYPTO_RESEARCH_V4.md for the snapshot fingerprint, reproduction command and paired results.
+All nine strategies were screened. The historical ledger lost 197.19 USDT after both fee legs.
+Flag 33 legacy direction conflicts. SH1 is sensitive to overlap and entry day. S5 has only three
+complete pairs. Under nine days available with gaps. No independent holdout or promotion.
+Research CLI and seven tests only. Offline suite passed 373 tests with two warnings and all
+quantitative and risk invariants passed. No runtime changes or deployment in Stage 4.
+
+## 2026-12-13 · Stage 5 · Offline portfolio selection
+
+Compared S5 and historical SH1 separately and together using shared exposure rules and a
+stricter single-position scenario. See CRYPTO_RESEARCH_V4.md. No complete shared S5 paths.
+Single-position SH1 +2.18 USDT on 21 complete paths fell to −24.43 under stress.
+Selection deferred pending independent validation. No runtime or remote changes.
